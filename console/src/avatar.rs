@@ -1,18 +1,22 @@
 //! Loading the signed-in profile's Xbox avatar and saving what the console
-//! hands back, so that the code that draws it can be written against it.
+//! hands back, which `flux_core::avatar` draws.
 //!
 //! The start-up values and the five texture callbacks are the ones the
 //! console's own dashboard passes.
+//!
+//! The avatar system is started once and left running, and the memory it was
+//! given is never taken back: freeing the buffers and shutting it down after
+//! an export crashed the console.
 
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use flux_core::xenos::{self, Texture};
 use xbox360::sys::xam::{self, Overlapped, UserIndex};
-use xbox360::sys::xboxkrnl::{self, MemoryRegion, PageProtection};
+use xbox360::sys::xboxkrnl::{self, PageProtection};
 
 const VERSION: u32 = 4;
 const COORDINATE_SYSTEM: u32 = 1;
@@ -25,19 +29,14 @@ const PENDING: u32 = 997;
 /// Far more than an avatar needs; guards against a nonsense size.
 const SIZE_LIMIT: u32 = 64 << 20;
 
-/// What the callbacks were asked, for the log: they run on the system's
+/// How often the system called back, for the log: the callbacks run on its
 /// threads, where writing a file is not safe.
-const RECORDS: usize = 96;
 static CALLS: AtomicU32 = AtomicU32::new(0);
-static RECORD: [[AtomicU32; 6]; RECORDS] = [const { [const { AtomicU32::new(0) }; 6] }; RECORDS];
+/// The avatar system is running.
+static STARTED: AtomicBool = AtomicBool::new(false);
 
-fn record(values: [u32; 6]) {
-    let index = CALLS.fetch_add(1, Ordering::Relaxed) as usize;
-    if let Some(slot) = RECORD.get(index) {
-        for (to, value) in slot.iter().zip(values) {
-            to.store(value, Ordering::Relaxed);
-        }
-    }
+fn record() {
+    CALLS.fetch_add(1, Ordering::Relaxed);
 }
 
 extern "C" fn tile(
@@ -50,7 +49,7 @@ extern "C" fn tile(
     source: *const u8,
     destination: *mut u8,
 ) -> u32 {
-    record([0, format, width, height, level, capacity]);
+    record();
     let Some(texture) = Texture::new(format | xenos::TILED, width, height) else { return 0 };
     if texture.required_bytes(level) > capacity || source.is_null() || destination.is_null() {
         return 0;
@@ -71,7 +70,7 @@ extern "C" fn untile(
     source: *const u8,
     destination: *mut u8,
 ) -> u32 {
-    record([1, format, width, height, level, capacity]);
+    record();
     // The destination is the linear form; the source is tiled.
     let (Some(linear), Some(tiled)) =
         (Texture::new(format & !xenos::TILED, width, height), Texture::new(format | xenos::TILED, width, height))
@@ -95,7 +94,7 @@ extern "C" fn level_info(
     row_pitch: *mut u32,
     rows: *mut u32,
 ) {
-    record([2, format, width, height, level, 0]);
+    record();
     let info = Texture::new(format, width, height).map_or((0, 0, 0), |t| t.level_info(level));
     for (to, value) in [(row_bytes, info.0), (row_pitch, info.1), (rows, info.2)] {
         if !to.is_null() {
@@ -106,12 +105,12 @@ extern "C" fn level_info(
 }
 
 extern "C" fn mip_bytes(format: u32, width: u32, height: u32, levels: u32) -> u32 {
-    record([3, format, width, height, levels, 0]);
+    record();
     Texture::new(format, width, height).map_or(0, |t| t.mip_bytes(levels))
 }
 
 extern "C" fn mip_offset(format: u32, width: u32, height: u32, level: u32) -> u32 {
-    record([4, format, width, height, level, 0]);
+    record();
     Texture::new(format, width, height).map_or(0, |t| t.mip_offset(level))
 }
 
@@ -122,7 +121,7 @@ xbox360::sys::bridged!(level_info_entry, level_info);
 xbox360::sys::bridged!(mip_bytes_entry, mip_bytes);
 xbox360::sys::bridged!(mip_offset_entry, mip_offset);
 
-/// A block of physical memory, freed when dropped.
+/// A block of physical memory. It is never freed: see the top of the file.
 struct Physical {
     address: u32,
     size: u32,
@@ -150,13 +149,6 @@ impl Physical {
     fn bytes(&self) -> &[u8] {
         // SAFETY: the allocation is `size` initialised bytes.
         unsafe { core::slice::from_raw_parts(self.pointer(), self.size as usize) }
-    }
-}
-
-impl Drop for Physical {
-    fn drop(&mut self) {
-        // SAFETY: the address came from the allocation above.
-        unsafe { xboxkrnl::MmFreePhysicalMemory(MemoryRegion::CurrentProcess, self.address) };
     }
 }
 
@@ -222,12 +214,23 @@ pub fn export(slot: UserIndex, folder: &Path) -> Result<(), String> {
 
 fn load(slot: UserIndex, folder: &Path, log: &mut Log) -> Result<(), String> {
     CALLS.store(0, Ordering::Relaxed);
+    if !STARTED.load(Ordering::Relaxed) {
+        start(log)?;
+        STARTED.store(true, Ordering::Relaxed);
+    }
+    let outcome = fetch(slot, folder, log);
+    log.line(&format!("texture calls: {}", CALLS.load(Ordering::Relaxed)));
+    outcome
+}
+
+fn start(log: &mut Log) -> Result<(), String> {
     let work = Physical::new(WORK_BYTES)?;
-    let functions: [unsafe extern "C" fn(); 5] =
-        [tile_entry, untile_entry, level_info_entry, mip_bytes_entry, mip_offset_entry];
+    // The system keeps the table of functions.
+    let functions: &'static [unsafe extern "C" fn(); 5] =
+        Box::leak(Box::new([tile_entry, untile_entry, level_info_entry, mip_bytes_entry, mip_offset_entry]));
     log.line("XamAvatarInitialize");
     // SAFETY: the functions have the signatures the system calls, and they
-    // and the work buffer outlive it: it is shut down below.
+    // and the work buffer are there for as long as the program runs.
     let status = unsafe {
         xam::XamAvatarInitialize(VERSION, COORDINATE_SYSTEM, PROCESSOR, functions.as_ptr(), work.pointer(), WORK_BYTES)
     };
@@ -235,20 +238,7 @@ fn load(slot: UserIndex, folder: &Path, log: &mut Log) -> Result<(), String> {
     if status < 0 {
         return Err(format!("the avatar system did not start ({status:#x})"));
     }
-
-    let outcome = fetch(slot, folder, log);
-
-    let calls = CALLS.load(Ordering::Relaxed);
-    log.line(&format!("texture calls: {calls} (function format width height level capacity)"));
-    for slot in RECORD.iter().take(calls as usize) {
-        let v = slot.each_ref().map(|v| v.load(Ordering::Relaxed));
-        log.line(&format!("  {} {:#x} {} {} {} {}", v[0], v[1], v[2], v[3], v[4], v[5]));
-    }
-    log.line("XamAvatarShutdown");
-    // SAFETY: nothing is in flight: every call above was waited for.
-    let status = unsafe { xam::XamAvatarShutdown() };
-    log.line(&format!("returned {status:#x}"));
-    outcome
+    Ok(())
 }
 
 fn fetch(slot: UserIndex, folder: &Path, log: &mut Log) -> Result<(), String> {
@@ -283,13 +273,7 @@ fn fetch(slot: UserIndex, folder: &Path, log: &mut Log) -> Result<(), String> {
     let status = unsafe {
         xam::XamAvatarGetAssets(metadata.pointer(), COMPONENTS, 0, result.pointer(), gpu.pointer(), &mut *overlapped)
     };
-    if let Err(error) = finish(status, overlapped, log) {
-        // A call that never finished may still be writing.
-        if error.contains("did not answer") {
-            core::mem::forget((result, gpu, metadata));
-        }
-        return Err(error);
-    }
+    finish(status, overlapped, log)?;
     // The addresses, to follow the pointers inside on another machine.
     save("info.txt", format!("result={:#x} {cpu_size}\ngpu={:#x} {gpu_size}\n", result.address, gpu.address).as_bytes())?;
     save("assets.bin", result.bytes())?;

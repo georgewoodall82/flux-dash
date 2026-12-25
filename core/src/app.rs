@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use xbox360_draw::draw::{DrawList, TextureId};
 use xbox360_draw::texture::TextureStore;
 
-use crate::art::Art;
+use crate::art::{Art, Picture};
 use crate::assets::{Assets, Icon};
 use crate::canvas::Canvas;
 use crate::config::{Config, ThemeKind};
@@ -22,6 +22,8 @@ pub const HEIGHT: f32 = 720.0;
 const TOAST_SECONDS: f32 = 3.5;
 /// How often temperatures and the clock are read.
 const POLL_SECONDS: f32 = 5.0;
+/// Of the avatar, in the 720p layout the themes draw in.
+const AVATAR_HEIGHT: u32 = 340;
 
 /// A set of games.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +124,8 @@ pub struct Model {
     pub profile: Option<Profile>,
     /// The profile's gamer picture, once decoded.
     pub gamerpic: Option<TextureId>,
+    /// The exported avatar, once drawn.
+    pub avatar: Option<Picture>,
     pub clock: (u8, u8),
     /// Drives still to be scanned.
     pub scanning: Option<(Scanner, Vec<Volume>)>,
@@ -261,6 +265,8 @@ pub struct App<P: Platform> {
     pub assets: Assets,
     art: Art,
     input: Input,
+    /// The avatar's files are still to be read.
+    avatar_pending: bool,
     poll: f32,
 }
 
@@ -283,10 +289,11 @@ impl<P: Platform> App<P> {
             info,
             profile: None,
             gamerpic: None,
+            avatar: None,
             clock,
             scanning: None,
         };
-        let mut app = Self { platform, model, assets: Assets::new(store), art: Art::default(), input: Input::default(), poll: 0.0 };
+        let mut app = Self { platform, model, assets: Assets::new(store), art: Art::default(), input: Input::default(), avatar_pending: true, poll: 0.0 };
         app.rescan();
         app.read_profile(store);
         app
@@ -307,6 +314,20 @@ impl<P: Platform> App<P> {
             .and_then(|image| store.create_texture(image).ok());
         self.model.profile = profile;
         true
+    }
+
+    /// Draws the avatar from the exported files, if there are any.
+    fn load_avatar(&mut self, store: &mut dyn TextureStore) {
+        self.avatar_pending = false;
+        if let Some(old) = self.model.avatar.take() {
+            let _ = store.destroy_texture(old.texture);
+        }
+        let folder = self.platform.home_dir().join("avatar");
+        self.model.avatar = crate::avatar::load(&folder, AVATAR_HEIGHT).and_then(|image| {
+            let (width, height) = (image.width().get() as f32, image.height().get() as f32);
+            let texture = store.create_texture(image).ok()?;
+            Some(Picture { texture, width, height })
+        });
     }
 
     fn rescan(&mut self) {
@@ -437,7 +458,10 @@ impl<P: Platform> App<P> {
                 }
             }
             Action::ExportAvatar => match self.platform.export_avatar() {
-                Ok(message) => model.show(message),
+                Ok(message) => {
+                    model.show(message);
+                    self.avatar_pending = true;
+                }
                 Err(error) => model.show(format!("Avatar: {error}")),
             },
             Action::NextRest => {
@@ -571,6 +595,9 @@ impl<P: Platform> App<P> {
                 }
                 self.model.show(result);
             }
+        } else if self.avatar_pending && self.model.config.avatar {
+            self.load_avatar(store);
+            redraw = Redraw::Yes;
         } else if self.scan_step(store) || self.art.load_one(&self.model.games, store) {
             redraw = Redraw::Yes;
         }

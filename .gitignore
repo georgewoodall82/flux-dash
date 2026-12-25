@@ -18,3 +18,5 @@ __pycache__/
 *.pe
 dash.s
 /console/src/scaler_data.rs
+# Your own exported avatar
+/avatar/

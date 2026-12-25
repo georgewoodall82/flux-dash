@@ -82,17 +82,21 @@ Emulators, Favourites, Recently Played), the disc, the file manager, Coverflow
 and settings. A opens a library; B returns.
 
 The profile card shows your gamertag, gamerscore and gamer picture, or signs
-you in. The figure in front of the cards is a placeholder: your Xbox avatar is
-not drawn yet.
+you in. Your Xbox avatar stands in front of the cards once it has been
+exported; until then there is a silhouette.
 
-## Exporting your avatar
+## Your avatar
 
-Drawing your Xbox avatar is not written yet. To write it against the real
-thing, the dashboard can save what the console loads for it: sign in, then
-Start, Settings, **Export avatar data**. It writes an `avatar` folder beside
-the dashboard (`log.txt`, `metadata.bin`, `assets.bin`, `gpu.bin`,
-`info.txt`). If the console stops while doing it, the last line of `log.txt`
-says where. It has not yet run on a console.
+Sign in, then Start, Settings, **Export avatar data**. It writes an `avatar`
+folder beside the dashboard (`log.txt`, `metadata.bin`, `assets.bin`,
+`gpu.bin`, `info.txt`), and the dashboard draws the figure from those files,
+then and at every later start. Export again after changing your avatar.
+
+The figure is posed and drawn once on the CPU, and does not move. Of the
+features drawn over the face, only eyebrows, eyes and mouth are handled: facial
+hair, face paint and the like are left out. It has been tried with one avatar.
+
+If the console stops during an export, the last line of `log.txt` says where.
 
 ## Controls
 
@@ -132,7 +136,7 @@ measured.
 - Menu sounds and FTP.
 - Renaming in the file manager.
 - Summer time: the clock uses the console's time zone only.
-- Your Xbox avatar.
+- Avatar animation, and the face layers listed above.
 
 ## Development
 

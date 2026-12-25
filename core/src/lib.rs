@@ -4,6 +4,7 @@ pub mod anim;
 pub mod app;
 pub mod art;
 pub mod assets;
+pub mod avatar;
 pub mod canvas;
 pub mod config;
 pub mod files;

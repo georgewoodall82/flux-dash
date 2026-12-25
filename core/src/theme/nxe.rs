@@ -6,7 +6,7 @@ use xbox360_draw::draw::TextureId;
 
 use crate::anim::Smooth;
 use crate::app::{Action, Filter, HEIGHT, MenuKind, Model, WIDTH};
-use crate::art::Art;
+use crate::art::{Art, Picture};
 use crate::assets::{Face, Icon};
 use crate::canvas::{Canvas, Color, Rect};
 use crate::config::ThemeKind;
@@ -695,13 +695,28 @@ fn orb(canvas: &mut Canvas, accent: Option<Palette>) {
     canvas.glow(x, y - 13.0, 44.0, 26.0, Color::WHITE.alpha(0.90));
 }
 
-/// Stands where the console's avatar goes.
-fn avatar(canvas: &mut Canvas, alpha: f32) {
-    let (x, feet, size) = (790.0, 547.0, 300.0);
+/// The profile's avatar, or a silhouette until one has been exported.
+fn avatar(canvas: &mut Canvas, picture: Option<Picture>, alpha: f32) {
+    let (x, feet) = (790.0, 556.0);
     canvas.opacity = alpha;
-    canvas.glow(x, feet, 170.0, 30.0, Color::BLACK.alpha(0.55));
-    let at = Rect::new(x - size / 2.0, feet - size * 0.95, size, size);
-    canvas.icon_in(Icon::Silhouette, at, Color::rgb(0x14263a), Color::rgb(0x1b2f46), false);
+    match picture {
+        Some(picture) => {
+            let (w, h) = (picture.width, picture.height);
+            canvas.glow(x, feet - 6.0, w * 1.5, 30.0, Color::BLACK.alpha(0.50));
+            // A faint reflection in the floor, then the figure.
+            let mirror = Rect::new((x - w / 2.0).round(), feet - 4.0, w, h * 0.22);
+            let uv = [0.0, 1.0, 1.0, 0.78];
+            canvas.image_part(mirror, picture.texture, uv, Color::WHITE.alpha(0.22), Color::WHITE.alpha(0.0));
+            let at = Rect::new((x - w / 2.0).round(), feet - h, w, h);
+            canvas.image(at, picture.texture, Color::WHITE);
+        }
+        None => {
+            let size = 300.0;
+            canvas.glow(x, feet - 9.0, 170.0, 30.0, Color::BLACK.alpha(0.55));
+            let at = Rect::new(x - size / 2.0, feet - 9.0 - size * 0.95, size, size);
+            canvas.icon_in(Icon::Silhouette, at, Color::rgb(0x14263a), Color::rgb(0x1b2f46), false);
+        }
+    }
     canvas.opacity = 1.0;
 }
 
@@ -741,7 +756,7 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
     }
 
     if model.config.avatar && state.avatar.value > 0.0 {
-        avatar(canvas, state.avatar.value);
+        avatar(canvas, model.avatar, state.avatar.value);
     }
     section_names(canvas, model, state.vpos.value + depth);
     gamer_card(canvas, model, model.gamerpic);
