@@ -1,0 +1,9 @@
+[package]
+name = "flux-preview"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+flux-core = { path = "../core" }
+xbox360-draw = { path = "../xenon-forge/src/crates/xbox360-draw" }
+xbox360-raster = { path = "../xenon-forge/src/crates/xbox360-raster" }

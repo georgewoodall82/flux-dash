@@ -1,0 +1,226 @@
+//! Flux on the console.
+
+#![no_main]
+
+mod avatar;
+mod bootlog;
+mod console;
+mod presenter;
+mod profile;
+mod scaler_data;
+
+use std::time::{Duration, Instant};
+
+use flux_core::{App, Redraw};
+use xbox360_draw::draw::DrawList;
+use xbox360::sys::mmio::GpuRegisters;
+use xbox360::sys::xboxkrnl::{self, DisplayInformation};
+use xbox360_gpu::Gpu;
+use xbox360_video::{Display, FrameView};
+
+use crate::bootlog::BootLog;
+use crate::console::{Console, Leave};
+use crate::presenter::Presenter;
+
+/// How long the loop sleeps when there is nothing to draw: often enough for
+/// the controller to feel immediate.
+const IDLE_SLEEP: Duration = Duration::from_millis(16);
+/// Extra sleep between idle animation frames, for half the frame rate.
+const AMBIENT_SLEEP: Duration = Duration::from_millis(15);
+/// The title's first thread can have as little as 16 KiB of stack, which
+/// drawing overflows, so the dashboard runs on a thread of its own.
+const STACK: usize = 1 << 20;
+/// Frames that needed drawing again that are noted in `boot.log`, at most.
+const REDRAWS_NOTED: u32 = 20;
+/// The blue of the screen shown while starting: red in the low byte.
+const START_COLOR: u32 = 0x00a0_4000;
+/// How long the GPU may take over the first frame before it counts as stopped.
+const FIRST_FRAME_LIMIT: Duration = Duration::from_secs(5);
+
+extern "C" fn main(_context: u32) -> u32 {
+    run();
+    xbox360::title::terminate()
+}
+
+xbox360::sys::bridged!(#[unsafe(no_mangle)] pub _start, main);
+
+/// Writes what the kernel says about the screen: the output mode, and the
+/// surface and window it keeps for it.
+fn log_screen(log: &mut BootLog, when: &str) {
+    let mut mode = [0u32; 12];
+    let mut information = DisplayInformation::new();
+    // SAFETY: the blocks have the 0x30 and 0x58 bytes the kernel fills.
+    unsafe {
+        xboxkrnl::VdQueryVideoMode(mode.as_mut_ptr());
+        xboxkrnl::VdGetCurrentDisplayInformation(information.as_mut_ptr());
+    }
+    // SAFETY: the block is 22 words of plain data.
+    let words: [u32; 22] = unsafe { std::mem::transmute(information) };
+    log.line(&format!("{when}: video mode {}", hex(&mode)));
+    log.line(&format!("{when}: display {}", hex(&words)));
+}
+
+fn hex(words: &[u32]) -> String {
+    words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Logs the registers that decide what the TV is sent, and three entries of
+/// the colour lookup table: all zero there means a black screen.
+fn log_registers(log: &mut BootLog, when: &str) {
+    let registers = GpuRegisters::get();
+    let read = |index: u16| registers.register(index).read();
+    // D1CRTC control and blank, the graphics plane from enable to its end
+    // corner, the scaler's enable, and the register D3D unblanks with.
+    let crtc = [read(0x1820), read(0x1821)];
+    log.line(&format!("{when}: crtc {}", hex(&crtc)));
+    let plane: [u32; 16] = std::array::from_fn(|offset| read(0x1840 + offset as u16));
+    log.line(&format!("{when}: plane {}", hex(&plane)));
+    log.line(&format!("{when}: scaler enable {:x}, blank {:x}", read(0x1964), read(0x1e4e)));
+    let lut = [0u32, 128, 255].map(|entry| {
+        // SAFETY: selects which table entry the next read returns.
+        unsafe { registers.register(0x1922).write(entry) };
+        read(0x1925)
+    });
+    log.line(&format!("{when}: lookup table {}", hex(&lut)));
+}
+
+/// The size of the picture the console sends the TV, width then height.
+fn output_size() -> (u32, u32) {
+    let mut information = DisplayInformation::new();
+    // SAFETY: the block is 0x58 writable bytes.
+    unsafe { xboxkrnl::VdGetCurrentDisplayInformation(information.as_mut_ptr()) };
+    // SAFETY: the block is 22 words of plain data.
+    let words: [u32; 22] = unsafe { std::mem::transmute(information) };
+    // Offsets 0x48 and 0x4a, where D3D reads them.
+    (words[18] >> 16, words[18] & 0xffff)
+}
+
+/// Puts a plain colour on screen without the GPU renderer: a console that
+/// stays blue got as far as the display, and stopped after it.
+fn start_screen(display: &mut Display) {
+    let size = display.size();
+    let pixels = vec![START_COLOR; size.width as usize * size.height as usize];
+    if let Some(frame) = FrameView::new(&pixels, size, size.width) {
+        display.present(frame);
+        display.finish_flip();
+    }
+}
+
+/// Waits for the GPU to finish the first frame. A GPU that never does would
+/// leave the dashboard waiting on it for ever.
+fn check_first_frame(display: &mut Display, log: &mut BootLog) {
+    let sent = Instant::now();
+    while !display.ring().pipeline_drained() {
+        if sent.elapsed() > FIRST_FRAME_LIMIT {
+            log.line("the GPU never finished the first frame; leaving");
+            // Dropping the display would wait for the GPU as well.
+            xbox360::title::return_to_dashboard();
+        }
+        std::thread::sleep(IDLE_SLEEP);
+    }
+    // The copy to the screen's buffer can still be on its way to memory.
+    std::thread::sleep(Duration::from_millis(100));
+    log.line(&format!("GPU finished the first frame, {} of 1024 sampled pixels written", display.sample_shown()));
+}
+
+/// Shows the dashboard until something else is to be started, then shuts the
+/// display down.
+fn dashboard() -> Result<Leave, String> {
+    let mut log = BootLog::append();
+    log_screen(&mut log, "before");
+    log_registers(&mut log, "before");
+    let (width, height) = output_size();
+    let scaler = scaler_data::for_output(width, height);
+    log.line(&format!("opening the display for {width}x{height}, scaler {}", if scaler.is_some() { "ready" } else { "not known" }));
+    let mut display = Display::new(scaler).map_err(|e| format!("display: {e}"))?;
+    let size = display.size();
+    log.line(&format!("display open, {}x{}", size.width, size.height));
+    start_screen(&mut display);
+    // The flip and the packets after it run on the graphics chip.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    log_screen(&mut log, "after");
+    log_registers(&mut log, "after");
+    if let Some(took) = display.takeover() {
+        let previous = took.previous;
+        log.line(&format!("scaler: {} dwords", took.scaler_dwords));
+        log.line(&format!("held picture: {:#x} {:#x} {:#x} {:#x}", took.kept, previous[0], previous[1], previous[2]));
+    }
+    log.line("blue start screen sent");
+    let mut gpu = Gpu::new().map_err(|e| format!("GPU: {e}"))?;
+    log.line("renderer ready; reading settings and artwork");
+    let mut app = App::new(Console::new(), &mut gpu);
+    let mut list = DrawList::new();
+
+    // The first picture comes before any drive is scanned.
+    log.line("drawing the first frame");
+    app.draw(&mut list, size.width, size.height);
+    gpu.render(&mut display, &list).map_err(|e| format!("frame: {e}"))?;
+    log.line("first frame sent to the GPU");
+    check_first_frame(&mut display, &mut log);
+    // Shown again the way every later frame is, so that it surely arrives.
+    let mut presenter = Presenter::new();
+    presenter.show(&mut display, &mut gpu, &list).map_err(|e| format!("frame: {e}"))?;
+
+    let mut redraws_noted = 0;
+    let mut last = Instant::now();
+    let mut scanning = None;
+    let mut scanned = false;
+    loop {
+        let now = Instant::now();
+        // A long stall must not become a long jump.
+        let dt = (now - last).as_secs_f32().min(0.05);
+        last = now;
+
+        if !scanned {
+            match &app.model.scanning {
+                Some((_, pending)) => {
+                    let next = pending.last().map(|v| v.name.clone());
+                    if next.is_some() && next != scanning {
+                        log.line(&format!("scanning {}", next.as_deref().unwrap_or_default()));
+                        scanning = next;
+                    }
+                }
+                None => {
+                    log.line(&format!("running, {} games found", app.model.games.len()));
+                    scanned = true;
+                }
+            }
+        }
+
+        let pad = console::controller();
+        let redraw = app.update(&pad, dt, &mut gpu);
+        if let Some(leave) = app.platform.leave.take() {
+            return Ok(leave);
+        }
+        if redraw == Redraw::No {
+            std::thread::sleep(IDLE_SLEEP);
+            continue;
+        }
+        app.draw(&mut list, size.width, size.height);
+        // Waits for the previous frame to reach the screen, which paces the
+        // loop at the refresh rate.
+        let attempts = presenter.show(&mut display, &mut gpu, &list).map_err(|e| format!("frame: {e}"))?;
+        if attempts > 1 && redraws_noted < REDRAWS_NOTED {
+            redraws_noted += 1;
+            log.line(&format!("a frame took {attempts} attempts"));
+        }
+        if redraw == Redraw::Ambient {
+            std::thread::sleep(AMBIENT_SLEEP);
+        }
+    }
+}
+
+fn run() {
+    BootLog::create().line("Flux started");
+    std::panic::set_hook(Box::new(|info| BootLog::append().line(&format!("panic: {info}"))));
+    let ran = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(dashboard)
+        .map_err(|e| format!("thread: {e}"))
+        .and_then(|thread| thread.join().map_err(|_| "the dashboard stopped unexpectedly".to_string())?);
+    match ran {
+        // The display and GPU are gone by now.
+        Ok(leave) => leave.go(),
+        Err(error) => BootLog::append().line(&error),
+    }
+}

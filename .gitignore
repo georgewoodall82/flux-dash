@@ -1,0 +1,20 @@
+# Build output
+/buck-out/
+/target/
+/preview/out/
+__pycache__/
+
+# Local copies of Xenia and Xvfb
+/tools/xenia/
+/tools/xvfb/
+
+# Files brought back from the console, and stray logs
+/boot.log
+/*.mp4
+/stdout
+
+# Microsoft's dashboard and what is made from it: never publish
+/dash.xex
+*.pe
+dash.s
+/console/src/scaler_data.rs

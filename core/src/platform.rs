@@ -1,0 +1,93 @@
+//! What the dashboard needs from the machine beyond files and sockets, which
+//! it reaches through the standard library.
+
+use std::path::{Path, PathBuf};
+
+/// A storage device.
+#[derive(Clone, Debug)]
+pub struct Volume {
+    pub name: String,
+    pub root: PathBuf,
+    pub total: u64,
+    pub free: u64,
+}
+
+/// How a game or program is started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchKind {
+    /// An Xbox 360 executable.
+    Xex,
+    /// An original Xbox executable, run by the console's emulator.
+    Xbe,
+    /// A content package (Games on Demand or Arcade) holding `default.xex`.
+    Package,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    XboxDashboard,
+    Restart,
+    PowerOff,
+}
+
+/// Temperatures in degrees Celsius.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Temperatures {
+    pub cpu: f32,
+    pub gpu: f32,
+    pub memory: f32,
+    pub board: f32,
+    /// Fan speed the system controller asks for, in percent.
+    pub fan: u8,
+}
+
+/// The profile signed in on the console.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    pub gamerscore: u32,
+    /// The gamer picture, as a PNG.
+    pub picture: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SystemInfo {
+    pub console: String,
+    pub kernel: String,
+    pub address: Option<[u8; 4]>,
+    pub temperatures: Option<Temperatures>,
+}
+
+pub trait Platform {
+    fn volumes(&self) -> Vec<Volume>;
+
+    /// The folder the dashboard runs from: settings, covers.
+    fn home_dir(&self) -> PathBuf;
+
+    /// Starts `path`. On the console this only returns when it failed.
+    fn launch(&mut self, path: &Path, kind: LaunchKind) -> Result<(), String>;
+
+    fn set_tray(&mut self, open: bool) -> Result<(), String>;
+
+    /// Where the files of the disc in the drive appear.
+    fn disc_root(&self) -> Option<PathBuf>;
+
+    fn system_info(&self) -> SystemInfo;
+
+    /// Who is signed in, if anyone.
+    fn profile(&mut self) -> Option<Profile>;
+
+    /// Opens the console's sign-in screen.
+    fn sign_in(&mut self) -> Result<(), String>;
+
+    /// Saves the signed-in profile's avatar, as the console loads it, to
+    /// files. Returns what to tell the user.
+    fn export_avatar(&mut self) -> Result<String, String>;
+
+    /// Hour (0-23) and minute.
+    fn local_time(&self) -> (u8, u8);
+
+    /// Leaves the dashboard. On the console this only returns when it
+    /// failed.
+    fn exit(&mut self, how: Exit) -> Result<(), String>;
+}

@@ -1,0 +1,11 @@
+[package]
+name = "flux-core"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+xbox360-draw = { path = "../xenon-forge/src/crates/xbox360-draw" }
+xbox360-image = { path = "../xenon-forge/src/crates/xbox360-image" }

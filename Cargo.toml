@@ -1,0 +1,8 @@
+# Host builds: tests and screenshots. The console build uses buck2.
+[workspace]
+members = ["core", "preview"]
+resolver = "3"
+exclude = ["xenon-forge"]
+
+[profile.dev]
+opt-level = 2

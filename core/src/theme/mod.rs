@@ -1,0 +1,368 @@
+//! What the themes share: colours, the button legend, cover art, menus.
+
+pub mod coverflow;
+pub mod nxe;
+
+use crate::app::{HEIGHT, Model, Overlay, WIDTH};
+use crate::art::Art;
+use crate::assets::{Face, Icon};
+use crate::canvas::{Canvas, Color, Rect};
+use crate::config::ThemeKind;
+use crate::files::{self, FileManager};
+use crate::library::{Category, Game};
+
+struct Accent {
+    name: &'static str,
+    /// Light, middle and dark shades.
+    shades: [u32; 3],
+}
+
+const ACCENT_TABLE: [Accent; 7] = [
+    Accent { name: "Theme default", shades: [0, 0, 0] },
+    Accent { name: "Green", shades: [0xbfe04a, 0x7ab51d, 0x3f6d0c] },
+    Accent { name: "Blue", shades: [0x6fd0f5, 0x1b86d1, 0x0b3f7a] },
+    Accent { name: "Violet", shades: [0xbb9cff, 0x6f4bd8, 0x2b1a6e] },
+    Accent { name: "Orange", shades: [0xffc24d, 0xf07c12, 0x8a3a04] },
+    Accent { name: "Crimson", shades: [0xff8094, 0xd1203f, 0x6b0a1c] },
+    Accent { name: "Graphite", shades: [0xb4bcc6, 0x66707c, 0x252a31] },
+];
+
+pub const ACCENTS: usize = ACCENT_TABLE.len();
+
+pub fn accent_name(accent: u8) -> &'static str {
+    ACCENT_TABLE[usize::from(accent) % ACCENTS].name
+}
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub light: Color,
+    pub base: Color,
+    pub dark: Color,
+}
+
+pub fn palette(theme: ThemeKind, accent: u8) -> Palette {
+    let mut index = usize::from(accent) % ACCENTS;
+    if index == 0 {
+        index = match theme {
+            ThemeKind::Nxe => 1,
+            ThemeKind::Coverflow => 3,
+        };
+    }
+    let [light, base, dark] = ACCENT_TABLE[index].shades.map(Color::rgb);
+    Palette { light, base, dark }
+}
+
+pub fn category_icon(category: Category) -> Icon {
+    match category {
+        Category::Xbox360 => Icon::Disc,
+        Category::Arcade => Icon::Arcade,
+        Category::Originals => Icon::Classic,
+        Category::Homebrew => Icon::Homebrew,
+        Category::Emulators => Icon::Emulator,
+    }
+}
+
+/// A colour that is the same every time for the same name.
+fn name_colour(name: &str) -> Color {
+    const HUES: [u32; 10] = [0x2f6fb0, 0x8a3fa8, 0xb8433c, 0x2f8a6a, 0xb5741c, 0x4753b5, 0x9a2f66, 0x3d7d2c, 0x22778f, 0x6a5a4a];
+    let hash = name.bytes().fold(2166136261u32, |h, b| (h ^ u32::from(b)).wrapping_mul(16777619));
+    Color::rgb(HUES[hash as usize % HUES.len()])
+}
+
+/// Splits `text` into at most `lines` lines no wider than `width`.
+pub fn wrap(canvas: &Canvas, face: Face, text: &str, width: f32, lines: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let joined = out.last().map(|line| format!("{line} {word}"));
+        match joined {
+            Some(joined) if canvas.measure(face, &joined) <= width => *out.last_mut().expect("a line") = joined,
+            _ if out.len() < lines => out.push(word.to_string()),
+            _ => {
+                let line = out.last_mut().expect("a line");
+                *line = format!("{line} {word}");
+            }
+        }
+    }
+    out.iter().map(|line| canvas.fit(face, line, width)).collect()
+}
+
+/// The cover of `game` filling `rect`: its picture, or one made from its
+/// name.
+pub fn cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect) {
+    let picture = art.get(index, game);
+    if let Some(picture) = picture {
+        let aspect = picture.width / picture.height;
+        // A portrait picture is a cover; a full wrap has the front on the
+        // right.
+        if aspect < 0.95 {
+            canvas.image(rect, picture.texture, Color::WHITE);
+            return;
+        }
+        if (1.3..1.7).contains(&aspect) {
+            canvas.image_part(rect, picture.texture, [0.525, 0.0, 1.0, 1.0], Color::WHITE, Color::WHITE);
+            return;
+        }
+    }
+
+    let colour = name_colour(&game.name);
+    canvas.gradient_v(rect, colour.mix(Color::WHITE, 0.22), colour.mix(Color::BLACK, 0.62));
+    let unit = rect.w / 220.0;
+    canvas.icon(Icon::Rings, rect.right() - 30.0 * unit, rect.y + 40.0 * unit, 190.0 * unit, Color::WHITE.alpha(0.10));
+    match picture {
+        // A small square picture, as packages carry.
+        Some(picture) => {
+            let side = rect.w * 0.6;
+            let height = side * picture.height / picture.width;
+            let at = Rect::centered(rect.cx(), rect.y + rect.h * 0.40, side, height.min(side));
+            canvas.shadow(at.offset(0.0, 6.0), 8.0, 18.0 * unit, 0.45);
+            canvas.image(at, picture.texture, Color::WHITE);
+        }
+        None => canvas.icon(category_icon(game.category), rect.cx(), rect.y + rect.h * 0.40, rect.w * 0.58, Color::WHITE.alpha(0.85)),
+    }
+    canvas.rect(Rect::new(rect.x, rect.y + rect.h * 0.68, rect.w, rect.h * 0.32), Color::BLACK.alpha(0.30));
+    let face = if rect.w >= 170.0 { Face::Heading } else { Face::Label };
+    let lines = wrap(canvas, face, &game.name, rect.w - 20.0, 3);
+    let line_height = canvas.assets.line_height(face) * 0.9;
+    let mut y = rect.y + rect.h * 0.84 - line_height * lines.len() as f32 / 2.0;
+    for line in &lines {
+        canvas.text_center(rect.cx(), y, face, Color::WHITE, line);
+        y += line_height;
+    }
+}
+
+/// The flipped, fading image of `rect`'s cover on a glossy floor.
+pub fn reflection(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, strength: f32) {
+    let below = Rect::new(rect.x, rect.bottom() + 4.0, rect.w, rect.h * 0.34);
+    let top = Color::WHITE.alpha(strength);
+    let bottom = Color::WHITE.alpha(0.0);
+    match art.get(index, game) {
+        Some(picture) if picture.width / picture.height < 0.95 => {
+            canvas.image_part(below, picture.texture, [0.0, 1.0, 1.0, 0.62], top, bottom);
+        }
+        Some(picture) if (1.3..1.7).contains(&(picture.width / picture.height)) => {
+            canvas.image_part(below, picture.texture, [0.525, 1.0, 1.0, 0.62], top, bottom);
+        }
+        _ => {
+            let colour = name_colour(&game.name).mix(Color::BLACK, 0.4);
+            canvas.gradient_v(below, colour.alpha(strength), colour.alpha(0.0));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Key {
+    A,
+    B,
+    X,
+    Y,
+    Start,
+    Bumpers,
+    UpDown,
+}
+
+/// A row of button hints starting at (`x`, `y`), the middle of the row.
+pub fn legend(canvas: &mut Canvas, x: f32, y: f32, colour: Color, hints: &[(Key, &str)]) {
+    let mut x = x;
+    for &(key, label) in hints {
+        let (letter, fill) = match key {
+            Key::A => ("A", 0x5ba313),
+            Key::B => ("B", 0xc8321e),
+            Key::X => ("X", 0x1464c8),
+            Key::Y => ("Y", 0xe0a40c),
+            Key::Start => ("", 0x6c737b),
+            Key::Bumpers => ("LB RB", 0x6c737b),
+            Key::UpDown => ("", 0x6c737b),
+        };
+        let fill = Color::rgb(fill);
+        let width = if letter.len() > 1 { canvas.measure(Face::Label, letter) + 18.0 } else { 26.0 };
+        let badge = Rect::new(x, y - 13.0, width, 26.0);
+        canvas.round_gradient(badge, 13.0, fill.mix(Color::WHITE, 0.3), fill);
+        match key {
+            Key::Start => {
+                for line in [-5.0, 0.0, 5.0] {
+                    canvas.rect(Rect::new(badge.cx() - 6.0, y + line - 1.0, 12.0, 2.0), Color::WHITE);
+                }
+            }
+            Key::UpDown => {
+                canvas.polygon(&[[badge.cx(), y - 8.0], [badge.cx() + 5.0, y - 2.0], [badge.cx() - 5.0, y - 2.0]], Color::WHITE);
+                canvas.polygon(&[[badge.cx() - 5.0, y + 2.0], [badge.cx() + 5.0, y + 2.0], [badge.cx(), y + 8.0]], Color::WHITE);
+            }
+            _ => canvas.text_center(badge.cx(), y - 12.0, Face::Label, Color::WHITE, letter),
+        }
+        x += width + 8.0;
+        x += canvas.text(x, y - 13.0, Face::Small, colour, label) + 24.0;
+    }
+}
+
+fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
+}
+
+fn dim(canvas: &mut Canvas) {
+    canvas.rect(Rect::new(0.0, 0.0, WIDTH, HEIGHT), Color::BLACK.alpha(0.55));
+}
+
+/// The frame of a dialog: shadow, body and title band.
+fn window(canvas: &mut Canvas, rect: Rect, title: &str, palette: Palette) {
+    canvas.shadow(rect.offset(0.0, 12.0), 16.0, 36.0, 0.55);
+    canvas.round_gradient(rect, 14.0, Color::rgb(0xf4f6f8), Color::rgb(0xdde1e6));
+    let band = Rect::new(rect.x + 8.0, rect.y + 8.0, rect.w - 16.0, 56.0);
+    canvas.round_gradient(band, 9.0, palette.base, palette.dark);
+    canvas.glow(band.x + band.w * 0.7, band.y, band.w * 0.8, 70.0, palette.light.alpha(0.35));
+    let title = canvas.fit(Face::Heading, title, band.w - 40.0);
+    canvas.text_shadowed(band.x + 20.0, band.y + 9.0, Face::Heading, Color::WHITE, &title);
+}
+
+const INK: Color = Color::rgb(0x2b3138);
+const INK_DIM: Color = Color::rgb(0x6d757f);
+
+fn row(canvas: &mut Canvas, rect: Rect, selected: bool, palette: Palette) -> (Color, Color) {
+    if selected {
+        canvas.round_gradient(rect, 7.0, palette.base.mix(palette.light, 0.45), palette.base);
+        (Color::WHITE, Color::WHITE)
+    } else {
+        (INK, INK_DIM)
+    }
+}
+
+fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::MenuItem], selected: usize) {
+    let palette = palette(model.config.theme, model.config.accent);
+    let height = 92.0 + items.len() as f32 * 48.0;
+    let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, 520.0, height);
+    window(canvas, rect, title, palette);
+    for (i, item) in items.iter().enumerate() {
+        let line = Rect::new(rect.x + 12.0, rect.y + 76.0 + i as f32 * 48.0, rect.w - 24.0, 44.0);
+        let (ink, ink_dim) = row(canvas, line, i == selected, palette);
+        canvas.icon(item.icon, line.x + 28.0, line.cy(), 26.0, ink);
+        canvas.text(line.x + 56.0, line.y + 7.0, Face::Body, ink, &item.label);
+        if !item.value.is_empty() {
+            canvas.text_right(line.right() - 18.0, line.y + 10.0, Face::Small, ink_dim, &item.value);
+        }
+    }
+}
+
+fn file_window(canvas: &mut Canvas, model: &Model, manager: &FileManager) {
+    let palette = palette(model.config.theme, model.config.accent);
+    let rect = Rect::new(190.0, 64.0, 900.0, 592.0);
+    let title = manager.dir.as_ref().map_or_else(|| "File Manager".to_string(), |d| d.display().to_string());
+    window(canvas, rect, &title, palette);
+    if let Some(error) = &manager.error {
+        canvas.text_center(rect.cx(), rect.y + 260.0, Face::Body, INK_DIM, error);
+    } else if manager.entries.is_empty() {
+        canvas.text_center(rect.cx(), rect.y + 260.0, Face::Body, INK_DIM, "This folder is empty");
+    }
+    for (i, entry) in manager.entries.iter().enumerate().skip(manager.scroll).take(files::ROWS) {
+        let y = rect.y + 74.0 + (i - manager.scroll) as f32 * 42.0;
+        let line = Rect::new(rect.x + 12.0, y, rect.w - 36.0, 40.0);
+        let (ink, ink_dim) = row(canvas, line, i == manager.cursor, palette);
+        let icon = match (manager.dir.is_none(), entry.is_dir) {
+            (true, _) => Icon::Hdd,
+            (false, true) => Icon::Folder,
+            (false, false) => Icon::File,
+        };
+        canvas.icon(icon, line.x + 26.0, line.cy(), 26.0, ink);
+        let name = canvas.fit(Face::Body, &entry.name, line.w - 200.0);
+        canvas.text(line.x + 54.0, line.y + 5.0, Face::Body, ink, &name);
+        if entry.size > 0 {
+            canvas.text_right(line.right() - 14.0, line.y + 8.0, Face::Small, ink_dim, &size_text(entry.size));
+        }
+    }
+    if manager.entries.len() > files::ROWS {
+        let track = Rect::new(rect.right() - 18.0, rect.y + 74.0, 6.0, files::ROWS as f32 * 42.0 - 2.0);
+        canvas.round_rect(track, 3.0, INK.alpha(0.12));
+        let total = manager.entries.len() as f32;
+        let thumb = Rect::new(track.x, track.y + track.h * manager.scroll as f32 / total, 6.0, track.h * files::ROWS as f32 / total);
+        canvas.round_rect(thumb, 3.0, palette.base);
+    }
+    legend(canvas, rect.x + 24.0, rect.bottom() - 26.0, INK, &[(Key::A, "Open"), (Key::Y, "Options"), (Key::B, "Back")]);
+}
+
+fn system_window(canvas: &mut Canvas, model: &Model) {
+    let palette = palette(model.config.theme, model.config.accent);
+    let rect = Rect::new(240.0, 90.0, 800.0, 540.0);
+    window(canvas, rect, "System Information", palette);
+    let info = &model.info;
+    let mut y = rect.y + 82.0;
+    let address = info.address.map_or_else(|| "Not connected".to_string(), |[a, b, c, d]| format!("{a}.{b}.{c}.{d}"));
+    for (label, value) in [("Console", info.console.as_str()), ("Kernel", &info.kernel), ("Network", &address)] {
+        canvas.text(rect.x + 32.0, y, Face::Body, INK_DIM, label);
+        canvas.text(rect.x + 200.0, y, Face::Body, INK, value);
+        y += 36.0;
+    }
+    y += 8.0;
+    if let Some(t) = info.temperatures {
+        for (i, (label, value)) in [("CPU", t.cpu), ("GPU", t.gpu), ("Memory", t.memory), ("Board", t.board)].iter().enumerate() {
+            let tile = Rect::new(rect.x + 32.0 + i as f32 * 188.0, y, 172.0, 92.0);
+            canvas.round_rect(tile, 10.0, Color::WHITE);
+            canvas.text(tile.x + 14.0, tile.y + 8.0, Face::Small, INK_DIM, label);
+            let colour = if *value >= 75.0 { Color::rgb(0xc8321e) } else { INK };
+            canvas.text(tile.x + 14.0, tile.y + 30.0, Face::Title, colour, &format!("{value:.0}°"));
+        }
+        y += 106.0;
+        canvas.text(rect.x + 32.0, y, Face::Small, INK_DIM, &format!("Fan {}%", t.fan));
+        y += 30.0;
+    }
+    for volume in model.volumes.iter().take(4) {
+        canvas.text(rect.x + 32.0, y, Face::Body, INK, &volume.name);
+        if volume.total > 0 {
+            let bar = Rect::new(rect.x + 200.0, y + 9.0, 340.0, 12.0);
+            canvas.round_rect(bar, 6.0, INK.alpha(0.12));
+            let used = 1.0 - volume.free as f32 / volume.total as f32;
+            canvas.round_rect(Rect { w: (bar.w * used).max(12.0), ..bar }, 6.0, palette.base);
+            let text = format!("{} free of {}", size_text(volume.free), size_text(volume.total));
+            canvas.text(bar.right() + 16.0, y + 3.0, Face::Small, INK_DIM, &text);
+        }
+        y += 34.0;
+    }
+}
+
+fn copy_window(canvas: &mut Canvas, model: &Model, job: &files::CopyJob) {
+    let palette = palette(model.config.theme, model.config.accent);
+    let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, 560.0, 200.0);
+    window(canvas, rect, "Copying", palette);
+    let name = canvas.fit(Face::Body, &job.name, rect.w - 60.0);
+    canvas.text(rect.x + 30.0, rect.y + 80.0, Face::Body, INK, &name);
+    let bar = Rect::new(rect.x + 30.0, rect.y + 122.0, rect.w - 60.0, 14.0);
+    canvas.round_rect(bar, 7.0, INK.alpha(0.12));
+    let fraction = if job.total == 0 { 0.0 } else { job.done as f32 / job.total as f32 };
+    canvas.round_rect(Rect { w: (bar.w * fraction).max(14.0), ..bar }, 7.0, palette.base);
+    let text = format!("{} of {}", size_text(job.done), size_text(job.total));
+    canvas.text(rect.x + 30.0, rect.y + 150.0, Face::Small, INK_DIM, &text);
+    legend(canvas, rect.right() - 110.0, rect.bottom() - 30.0, INK, &[(Key::B, "Stop")]);
+}
+
+pub fn draw_overlays(canvas: &mut Canvas, model: &Model) {
+    // Only the topmost window and what it was opened from are drawn.
+    for (depth, overlay) in model.overlays.iter().enumerate() {
+        let top = depth + 1 == model.overlays.len();
+        if !top && matches!(overlay, Overlay::Menu { .. }) {
+            continue;
+        }
+        dim(canvas);
+        match overlay {
+            Overlay::Menu { kind, selected } => {
+                menu(canvas, model, &model.menu_title(kind), &model.menu_items(kind), *selected);
+            }
+            Overlay::Files(manager) => file_window(canvas, model, manager),
+            Overlay::SystemInfo => system_window(canvas, model),
+            Overlay::Copy(job) => copy_window(canvas, model, job),
+        }
+    }
+    if let Some((message, left)) = &model.toast {
+        let width = canvas.measure(Face::Body, message) + 90.0;
+        let rect = Rect::centered(WIDTH / 2.0, 610.0, width, 48.0);
+        canvas.opacity = (left * 3.0).min(1.0);
+        canvas.shadow(rect.offset(0.0, 6.0), 24.0, 18.0, 0.45);
+        canvas.round_rect(rect, 24.0, Color::rgb(0x262b31).alpha(0.96));
+        canvas.icon(Icon::Info, rect.x + 30.0, rect.cy(), 24.0, Color::WHITE);
+        canvas.text(rect.x + 54.0, rect.y + 9.0, Face::Body, Color::WHITE, message);
+        canvas.opacity = 1.0;
+    }
+}

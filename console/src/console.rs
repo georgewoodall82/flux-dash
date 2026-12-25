@@ -1,0 +1,252 @@
+//! The console as `flux_core` sees it.
+
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
+
+use flux_core::input::PadState;
+use flux_core::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Temperatures, Volume};
+use xbox360::sys::xam::{self, UserIndex, XnCaller};
+use xbox360::sys::xboxkrnl::{self, FirmwareRequest};
+use xbox360::xam::user::{self, SigninKind};
+
+use crate::{avatar, profile};
+
+/// The drives looked at, by kernel object name.
+const DRIVES: [(&str, &str); 5] = [
+    ("Hard drive", r"\Device\Harddisk0\Partition1\"),
+    ("USB 1", r"\Device\Mass0\"),
+    ("USB 2", r"\Device\Mass1\"),
+    ("USB 3", r"\Device\Mass2\"),
+    ("Memory unit", r"\Device\Mu0\"),
+];
+const DISC: &str = r"\Device\Cdrom0\";
+/// Where the dashboard was started from.
+const HOME: &str = r"game:\";
+
+/// What to do once the dashboard has let go of the screen.
+pub enum Leave {
+    Title(CString),
+    Dashboard,
+    Restart,
+    PowerOff,
+}
+
+impl Leave {
+    pub fn go(self) {
+        match self {
+            Self::Title(path) => xbox360::title::launch(&path),
+            Self::Dashboard => xbox360::title::return_to_dashboard(),
+            Self::Restart => xbox360::console::return_to_firmware(FirmwareRequest::Reboot),
+            Self::PowerOff => xbox360::console::return_to_firmware(FirmwareRequest::PowerDown),
+        }
+    }
+}
+
+/// The first connected controller.
+pub fn controller() -> PadState {
+    [UserIndex::User0, UserIndex::User1, UserIndex::User2, UserIndex::User3]
+        .into_iter()
+        .find_map(|user| xbox360::xam::input::state(user).ok().flatten())
+        .map(|state| PadState {
+            buttons: state.gamepad.buttons.bits(),
+            left_x: state.gamepad.thumb_left_x,
+            left_y: state.gamepad.thumb_left_y,
+            left_trigger: state.gamepad.left_trigger,
+            right_trigger: state.gamepad.right_trigger,
+        })
+        .unwrap_or_default()
+}
+
+/// Total and free bytes of the volume holding `root`.
+fn space(root: &str) -> Option<(u64, u64)> {
+    let size = xbox360::directory::Directory::open(root.as_bytes()).ok()?.volume_size().ok()?;
+    let unit = u64::from(size.sectors_per_allocation_unit) * u64::from(size.bytes_per_sector);
+    Some((size.total_allocation_units * unit, size.available_allocation_units * unit))
+}
+
+/// The path as the loader takes it.
+/// The first controller slot with a profile.
+fn signed_in() -> Option<UserIndex> {
+    [UserIndex::User0, UserIndex::User1, UserIndex::User2, UserIndex::User3].into_iter().find(|&slot| {
+        matches!(user::signin_state(slot).kind(), Some(SigninKind::SignedInLocally | SigninKind::SignedInToLive))
+    })
+}
+
+fn c_path(text: &str) -> Result<CString, String> {
+    CString::new(text).map_err(|_| "The path cannot be used to start a game".to_string())
+}
+
+/// The title loader takes drive paths such as `game:\default.xex`, so a file
+/// named by its device is reached through a drive mapped to its folder.
+fn loader_path(text: &str) -> Result<CString, String> {
+    const LINK: &[u8] = b"\\??\\flux-run:";
+    match text.rsplit_once('\\') {
+        Some((folder, file)) if text.starts_with(r"\Device\") => {
+            // Left over from an earlier attempt that did not start.
+            let _ = xbox360::title::unmap_drive(LINK);
+            xbox360::title::map_drive(LINK, folder.as_bytes()).map_err(|e| format!("The drive would not map: {e}"))?;
+            c_path(&format!(r"flux-run:\{file}"))
+        }
+        _ => c_path(text),
+    }
+}
+
+#[derive(Default)]
+pub struct Console {
+    pub leave: Option<Leave>,
+    /// The last profile read, by XUID: reading it again is not free.
+    profile: Option<(u64, Profile)>,
+}
+
+impl Console {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Platform for Console {
+    fn volumes(&self) -> Vec<Volume> {
+        let mut volumes: Vec<Volume> = DRIVES
+            .iter()
+            .filter_map(|&(name, root)| {
+                let (total, free) = space(root)?;
+                Some(Volume { name: name.into(), root: root.into(), total, free })
+            })
+            .collect();
+        // Games can also sit in a folder beside the dashboard.
+        let beside = PathBuf::from(HOME).join("Library");
+        if beside.is_dir() {
+            volumes.push(Volume { name: "Dashboard folder".into(), root: beside, total: 0, free: 0 });
+        }
+        volumes
+    }
+
+    fn home_dir(&self) -> PathBuf {
+        PathBuf::from(HOME)
+    }
+
+    fn launch(&mut self, path: &Path, kind: LaunchKind) -> Result<(), String> {
+        if !path.is_file() {
+            return Err("The game is no longer there. Scan the drives again.".into());
+        }
+        let text = path.to_str().ok_or("The path cannot be used to start a game")?;
+        match kind {
+            LaunchKind::Xex | LaunchKind::Xbe => {
+                self.leave = Some(Leave::Title(loader_path(text)?));
+                Ok(())
+            }
+            LaunchKind::Package => {
+                let target = c_path(text)?;
+                // SAFETY: both strings are NUL-terminated and outlive the call.
+                let status = unsafe {
+                    xam::XamContentLaunchImageFromFileInternal(target.as_ptr().cast(), c"default.xex".as_ptr().cast())
+                };
+                if status == 0 { Ok(()) } else { Err(format!("The package would not start (error {status:#x})")) }
+            }
+        }
+    }
+
+    fn set_tray(&mut self, open: bool) -> Result<(), String> {
+        // SAFETY: takes no pointers.
+        unsafe { xboxkrnl::HalOpenCloseODDTray(u32::from(open)) };
+        Ok(())
+    }
+
+    fn disc_root(&self) -> Option<PathBuf> {
+        Some(PathBuf::from(DISC))
+    }
+
+    fn system_info(&self) -> SystemInfo {
+        let version = xbox360::console::kernel_version();
+        let temperatures = xbox360::smc::temperatures().ok().and_then(|t| {
+            let degrees = |v: xbox360::smc::Temperature| f32::from(v.whole_degrees()) + f32::from(v.fraction()) / 256.0;
+            let read = Temperatures {
+                // The order the homebrew scene has always read them in.
+                cpu: degrees(t.temperature0),
+                gpu: degrees(t.temperature1),
+                memory: degrees(t.edram),
+                board: degrees(t.temperature3),
+                fan: t.fan_speed_percent,
+            };
+            // Emulators answer with nonsense; a running console is in here.
+            [read.cpu, read.gpu].iter().all(|v| (1.0..130.0).contains(v)).then_some(read)
+        });
+        SystemInfo {
+            console: "Xbox 360".into(),
+            kernel: format!("{}.{}.{}.{}", version.major, version.minor, version.build, version.qfe_number()),
+            address: address(),
+            temperatures,
+        }
+    }
+
+    fn profile(&mut self) -> Option<Profile> {
+        let slot = signed_in()?;
+        // 3: offline and online accounts alike.
+        let xuid = user::xuid(slot, 3).ok()?;
+        match &self.profile {
+            Some((known, profile)) if *known == xuid => Some(profile.clone()),
+            _ => {
+                let profile = profile::read(slot)?;
+                self.profile = Some((xuid, profile.clone()));
+                Some(profile)
+            }
+        }
+    }
+
+    fn sign_in(&mut self) -> Result<(), String> {
+        xbox360::xam::ui::show_signin(1, xam::SigninFlags::from_bits_retain(0))
+            .map_err(|e| format!("The sign-in screen did not open (error {})", e.code()))
+    }
+
+    fn export_avatar(&mut self) -> Result<String, String> {
+        let slot = signed_in().ok_or("Sign in first")?;
+        avatar::export(slot, &self.home_dir().join("avatar"))?;
+        Ok("Avatar saved in the dashboard's avatar folder".into())
+    }
+
+    fn local_time(&self) -> (u8, u8) {
+        let mut now = 0u64;
+        // SAFETY: a live local of the FILETIME's size.
+        unsafe { xboxkrnl::KeQuerySystemTime(&mut now) };
+        // A FILETIME counts 100 ns units from a midnight.
+        let minutes = (now / 600_000_000) as i64 - i64::from(time_zone_bias());
+        let minutes = minutes.rem_euclid(24 * 60);
+        ((minutes / 60) as u8, (minutes % 60) as u8)
+    }
+
+    fn exit(&mut self, how: Exit) -> Result<(), String> {
+        self.leave = Some(match how {
+            Exit::XboxDashboard => Leave::Dashboard,
+            Exit::Restart => Leave::Restart,
+            Exit::PowerOff => Leave::PowerOff,
+        });
+        Ok(())
+    }
+}
+
+/// Reads a setting of the console's configuration block.
+fn config_u32(category: u16, setting: u16) -> Option<u32> {
+    let mut bytes = [0u8; 4];
+    let mut length = 0u16;
+    // SAFETY: `bytes` holds the four bytes it is said to, and `length` is a
+    // live local.
+    let status = unsafe { xboxkrnl::ExGetXConfigSetting(category, setting, bytes.as_mut_ptr(), 4, &mut length) };
+    (status.result().is_ok() && length == 4).then(|| u32::from_be_bytes(bytes))
+}
+
+/// Minutes to subtract from UTC for the local standard time. Summer time is
+/// not applied.
+fn time_zone_bias() -> i32 {
+    const USER_CATEGORY: u16 = 3;
+    const TIME_ZONE_BIAS: u16 = 1;
+    config_u32(USER_CATEGORY, TIME_ZONE_BIAS).map_or(0, |v| v as i32)
+}
+
+fn address() -> Option<[u8; 4]> {
+    // `XNADDR`: the console's address comes first.
+    let mut xnaddr = [0u8; 36];
+    // SAFETY: the buffer has the size of an XNADDR.
+    let _ = unsafe { xam::NetDll_XNetGetTitleXnAddr(XnCaller::Title, xnaddr.as_mut_ptr()) };
+    let address = [xnaddr[0], xnaddr[1], xnaddr[2], xnaddr[3]];
+    (address != [0; 4]).then_some(address)
+}

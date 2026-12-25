@@ -1,0 +1,167 @@
+# Flux
+
+A dashboard for RGH Xbox 360s, written in Rust on a fork of
+[xenon-forge](https://github.com/georgewoodall82/xenon-forge), with two themes:
+**NXE** and **Coverflow**.
+
+> **Not yet seen working on a real console.** The first try froze on a black
+> screen. It has been tested in Xenia Canary and with host tests only. Start it
+> from your current dashboard; do not make it the one your console boots.
+
+If it stops while starting, hold the power button, then read `boot.log` beside
+`flux.xex`: the last line is the last step that finished. A screen that stays
+plain blue means the display works and the start-up stopped after it.
+
+## Build
+
+From this folder, on Linux x86_64 (Buck2 downloads the compiler itself):
+
+```bash
+xenon-forge/bin/buck2 build -m release //console:flux --show-output
+```
+
+The output line names `flux.xex`. Always build with `-m release`; debug builds
+are far too slow.
+
+Leave `rewrite = False` in `console/BUCK`: with it on, the program hangs in
+Xenia before the first frame.
+
+## Install
+
+1. Make a folder on the console, for example `Hdd1:\Apps\Flux\`.
+2. Copy `flux.xex` into it and rename it to `default.xex`.
+3. Start it from XeXMenu, Aurora or Freestyle.
+4. Once you are happy with it, you can set it as the default title in
+   DashLaunch.
+
+Settings, favourites and recently played games are saved to `flux.ini` in the
+same folder.
+
+## The picture scaler
+
+The console only shows a title's picture once the title has set up the display
+scaler, and the numbers that takes are computed by Microsoft's graphics
+library. `console/src/scaler_data.rs` holds them for 1920x1080 and 1280x720
+outputs, made by running that routine out of your own console's `dash.xex`:
+
+    python3 -I tools/gen_scaler.py dash.pe dash.s
+
+`dash.pe` is the unpacked image and `dash.s` its disassembly. Do not publish
+`dash.xex`, either of those, or `scaler_data.rs`. On any other output mode the
+dashboard uses whatever screen the last program left, which may show nothing.
+
+## Where games go
+
+The hard drive, three USB drives and the memory unit are scanned for these
+folders at their root:
+
+| Folder | Shown as |
+| --- | --- |
+| `Games`, `Xbox360` | Sorted by what each game is |
+| `Arcade`, `XBLA` | Arcade |
+| `Originals`, `Xbox1` | Xbox Originals |
+| `Homebrew`, `Apps`, `Applications` | Homebrew |
+| `Emulators`, `Emu` | Emulators |
+| `Content\0000000000000000` | Installed packages (Games on Demand, Arcade, Originals) |
+
+Each extracted game has its own folder holding `default.xex` or `default.xbe`.
+A `Library` folder beside the dashboard is scanned the same way. To scan
+another folder on every drive, add a line such as `scan=MyGames` to
+`flux.ini`.
+
+**Covers:** put `cover.jpg`, `cover.png`, `folder.jpg` or `folder.png` in a
+game's folder, or a picture named after the title ID or the game in a `Covers`
+folder beside the dashboard. Aurora's `.asset` covers are not read.
+
+## The NXE theme
+
+Three sections, stacked as on the console: **My Xbox** at the bottom, with
+**Files** and **System Settings** above it. My Xbox holds cards for the tray,
+your profile, each game library (Xbox 360, Arcade, Originals, Homebrew,
+Emulators, Favourites, Recently Played), the disc, the file manager, Coverflow
+and settings. A opens a library; B returns.
+
+The profile card shows your gamertag, gamerscore and gamer picture, or signs
+you in. The figure in front of the cards is a placeholder: your Xbox avatar is
+not drawn yet.
+
+## Exporting your avatar
+
+Drawing your Xbox avatar is not written yet. To write it against the real
+thing, the dashboard can save what the console loads for it: sign in, then
+Start, Settings, **Export avatar data**. It writes an `avatar` folder beside
+the dashboard (`log.txt`, `metadata.bin`, `assets.bin`, `gpu.bin`,
+`info.txt`). If the console stops while doing it, the last line of `log.txt`
+says where. It has not yet run on a console.
+
+## Controls
+
+| | NXE | Coverflow |
+| --- | --- | --- |
+| Left / right | Move along the row | Move along the covers |
+| Up / down | Change section | Change list |
+| A | Select, open or play | Play |
+| B | Close a library; back to My Xbox | Back to the first cover, then All Games |
+| Y | Game details | Game details |
+| X | Favourite | Favourite |
+| LB / RB | Jump 5 | Jump 8 |
+| LT / RT | First / last | First / last |
+| Start | Menu | Menu |
+| Back | | Open or close the tray |
+
+The left stick works like the D-pad. Switch theme from the Start menu.
+
+## Lost frames
+
+On a retail console the graphics chip drew only one frame in three: the other
+two left the old picture in the buffer, so menus seemed to jump and animation
+stuttered. Xenia does not do this, and the cause is not known.
+`console/src/presenter.rs` works round it by drawing two plain frames that are
+never shown ahead of each real one, then checking that the real one arrived.
+If `boot.log` says "a frame took 2 attempts" or more, the workaround is
+slipping.
+
+## Running cool
+
+The screen is redrawn only when something changes, so it sits still until you
+press something. How much this lowers your console's temperature has not been
+measured.
+
+## Not done yet
+
+- Menu sounds and FTP.
+- Renaming in the file manager.
+- Summer time: the clock uses the console's time zone only.
+- Your Xbox avatar.
+
+## Development
+
+```bash
+cargo test -p flux-core
+```
+
+Screenshots on the PC, without a console or emulator:
+
+```bash
+python3 tools/fake_library.py preview/out/library
+```
+
+```bash
+cargo run -p flux-preview --release -- preview/out/library preview/out/shots
+```
+
+In Xenia (the copy in `tools/`, on a hidden display). Put the `.xex` in a
+folder with a `Library` beside it; the numbers are seconds, and
+`@6:Down,a` presses keys:
+
+```bash
+tools/run-xenia.sh preview/out/xenia-title/default.xex preview/out/xenia-run @6:Down,a 12 -- --readback_resolve=full
+```
+
+`--readback_resolve=full` lets the program see what the graphics chip drew.
+Without it every frame looks lost and is drawn four times.
+
+Xenia on Linux cannot start a game whose path has folders in it, because it
+keeps the backslashes, so launching has to be checked on a console.
+
+`tools/gen_assets.py` rebuilds the fonts and icons in `core/assets/`.

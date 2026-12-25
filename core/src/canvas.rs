@@ -1,0 +1,520 @@
+//! Antialiased shapes, images and text on top of a [`DrawList`].
+
+use xbox360_draw::draw::{ClipRect, DrawList, DrawState, Rgba8, TextureId, Vertex};
+
+use crate::assets::{Assets, Face, Icon};
+
+/// A straight (not premultiplied) color with components in 0..=1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Color {
+    pub const WHITE: Self = Self::rgb(0xffffff);
+    pub const BLACK: Self = Self::rgb(0x000000);
+    pub const CLEAR: Self = Self { r: 1.0, g: 1.0, b: 1.0, a: 0.0 };
+
+    pub const fn rgb(hex: u32) -> Self {
+        Self {
+            r: ((hex >> 16) & 0xff) as f32 / 255.0,
+            g: ((hex >> 8) & 0xff) as f32 / 255.0,
+            b: (hex & 0xff) as f32 / 255.0,
+            a: 1.0,
+        }
+    }
+
+    /// The color with its opacity multiplied by `alpha`.
+    pub fn alpha(self, alpha: f32) -> Self {
+        Self { a: self.a * alpha, ..self }
+    }
+
+    pub fn mix(self, other: Self, t: f32) -> Self {
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        Self { r: lerp(self.r, other.r), g: lerp(self.g, other.g), b: lerp(self.b, other.b), a: lerp(self.a, other.a) }
+    }
+
+    pub fn premultiplied(self) -> Rgba8 {
+        let a = self.a.clamp(0.0, 1.0);
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * a * 255.0 + 0.5) as u8;
+        Rgba8::new(byte(self.r), byte(self.g), byte(self.b), (a * 255.0 + 0.5) as u8)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn centered(cx: f32, cy: f32, w: f32, h: f32) -> Self {
+        Self::new(cx - w / 2.0, cy - h / 2.0, w, h)
+    }
+
+    pub fn right(self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn cx(self) -> f32 {
+        self.x + self.w / 2.0
+    }
+
+    pub fn cy(self) -> f32 {
+        self.y + self.h / 2.0
+    }
+
+    pub fn inset(self, by: f32) -> Self {
+        Self::new(self.x + by, self.y + by, self.w - 2.0 * by, self.h - 2.0 * by)
+    }
+
+    pub fn offset(self, dx: f32, dy: f32) -> Self {
+        Self::new(self.x + dx, self.y + dy, self.w, self.h)
+    }
+}
+
+/// A card turned around its vertical axis, seen in perspective.
+#[derive(Clone, Copy, Debug)]
+pub struct Card {
+    pub cx: f32,
+    pub cy: f32,
+    /// Radians; positive turns the right edge away.
+    pub yaw: f32,
+}
+
+impl Card {
+    const FOCAL: f32 = 900.0;
+
+    fn project(self, p: [f32; 2]) -> [f32; 2] {
+        let (lx, ly) = (p[0] - self.cx, p[1] - self.cy);
+        let x = lx * self.yaw.cos();
+        let z = lx * self.yaw.sin();
+        let s = Self::FOCAL / (Self::FOCAL + z);
+        [self.cx + x * s, self.cy + ly * s]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Mirror {
+    axis: f32,
+    depth: f32,
+    strength: f32,
+}
+
+/// Vertical strips an image is cut into under perspective, so that the
+/// affine texture mapping of the GPU is not visible.
+const CARD_STRIPS: usize = 16;
+
+pub struct Canvas<'a> {
+    list: &'a mut DrawList,
+    pub assets: &'a Assets,
+    pub card: Option<Card>,
+    /// Multiplies the opacity of everything drawn.
+    pub opacity: f32,
+    /// Multiplies the size of text.
+    pub text_scale: f32,
+    mirror: Option<Mirror>,
+    pub clip: Option<ClipRect>,
+    /// Logical to screen pixels: scale and offset.
+    scale: f32,
+    origin: [f32; 2],
+    vertices: Vec<Vertex>,
+    triangles: Vec<[u32; 3]>,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(list: &'a mut DrawList, assets: &'a Assets) -> Self {
+        Self {
+            list,
+            assets,
+            card: None,
+            opacity: 1.0,
+            text_scale: 1.0,
+            mirror: None,
+            clip: None,
+            scale: 1.0,
+            origin: [0.0, 0.0],
+            vertices: Vec::new(),
+            triangles: Vec::new(),
+        }
+    }
+
+    /// Fits the 1280x720 logical screen into `width` by `height`, centered.
+    pub fn fit_screen(&mut self, width: f32, height: f32) {
+        self.scale = (width / crate::app::WIDTH).min(height / crate::app::HEIGHT);
+        self.origin =
+            [(width - crate::app::WIDTH * self.scale) / 2.0, (height - crate::app::HEIGHT * self.scale) / 2.0];
+    }
+
+    fn vertex(&mut self, x: f32, y: f32, u: f32, v: f32, color: Color) -> u32 {
+        let position = match self.card {
+            Some(card) => card.project([x, y]),
+            None => [x, y],
+        };
+        let mut position = position;
+        let mut opacity = self.opacity;
+        if let Some(mirror) = self.mirror {
+            position[1] = 2.0 * mirror.axis - position[1];
+            opacity *= mirror.strength * (1.0 - (position[1] - mirror.axis) / mirror.depth).clamp(0.0, 1.0);
+        }
+        let position = [self.origin[0] + position[0] * self.scale, self.origin[1] + position[1] * self.scale];
+        let color = color.alpha(opacity).premultiplied();
+        self.vertices.push(Vertex { position, uv: [u, v], color });
+        self.vertices.len() as u32 - 1
+    }
+
+    fn flush(&mut self, texture: Option<TextureId>) {
+        let state = DrawState { texture, clip: self.clip, ..DrawState::default() };
+        // Only an index out of range or more than 2^32 vertices fail.
+        let _ = self.list.push(state, &self.vertices, &self.triangles);
+        self.vertices.clear();
+        self.triangles.clear();
+    }
+
+    /// Draws with everything outside `rect` cut off.
+    pub fn clipped(&mut self, rect: Rect, draw: impl FnOnce(&mut Self)) {
+        let x = |v: f32| (self.origin[0] + v * self.scale).round() as i32;
+        let y = |v: f32| (self.origin[1] + v * self.scale).round() as i32;
+        let clip = ClipRect { left: x(rect.x), top: y(rect.y), right: x(rect.right()), bottom: y(rect.bottom()) };
+        let outer = self.clip;
+        self.clip = Some(outer.map_or(clip, |o| o.intersect(clip)));
+        if !self.clip.is_some_and(ClipRect::is_empty) {
+            draw(self);
+        }
+        self.clip = outer;
+    }
+
+    /// A grid of `columns` cells over `rect` with texture coordinates `uv`
+    /// (left, top, right, bottom) and a color per point.
+    fn grid(&mut self, rect: Rect, uv: [f32; 4], columns: usize, color: impl Fn(f32, f32) -> Color) {
+        let base = self.vertices.len() as u32;
+        let columns = if self.card.is_some() { columns.max(((rect.w / 16.0) as usize).clamp(1, CARD_STRIPS)) } else { columns };
+        for i in 0..=columns {
+            let t = i as f32 / columns as f32;
+            let x = rect.x + rect.w * t;
+            let u = uv[0] + (uv[2] - uv[0]) * t;
+            self.vertex(x, rect.y, u, uv[1], color(x, rect.y));
+            self.vertex(x, rect.bottom(), u, uv[3], color(x, rect.bottom()));
+        }
+        for i in 0..columns as u32 {
+            let a = base + i * 2;
+            self.triangles.push([a, a + 2, a + 3]);
+            self.triangles.push([a, a + 3, a + 1]);
+        }
+    }
+
+    /// Draws the reflection of what `draw` draws: flipped about the line
+    /// `axis`, `strength` opaque there and gone `depth` below it.
+    pub fn mirrored(&mut self, axis: f32, depth: f32, strength: f32, draw: impl FnOnce(&mut Self)) {
+        self.mirror = Some(Mirror { axis, depth, strength });
+        self.clipped(Rect::new(-2000.0, axis, 6000.0, depth), draw);
+        self.mirror = None;
+    }
+
+    /// Text drawn by `draw` is `scale` times the size of its face.
+    pub fn sized(&mut self, scale: f32, draw: impl FnOnce(&mut Self)) {
+        let outer = self.text_scale;
+        self.text_scale = outer * scale;
+        draw(self);
+        self.text_scale = outer;
+    }
+
+    /// A surface through a grid of colored points, row by row.
+    pub fn mesh(&mut self, rows: &[Vec<([f32; 2], Color)>]) {
+        let base = self.vertices.len() as u32;
+        let columns = rows.first().map_or(0, Vec::len) as u32;
+        for row in rows {
+            for &([x, y], color) in row {
+                self.vertex(x, y, 0.0, 0.0, color);
+            }
+        }
+        for j in 0..(rows.len() as u32).saturating_sub(1) {
+            for i in 0..columns.saturating_sub(1) {
+                let a = base + j * columns + i;
+                self.triangles.push([a, a + 1, a + columns + 1]);
+                self.triangles.push([a, a + columns + 1, a + columns]);
+            }
+        }
+        self.flush(None);
+    }
+
+    /// A rounded rectangle shaded from top to bottom through `stops`, each a
+    /// height from 0 to 1 and its color, in order and covering both ends.
+    pub fn bands(&mut self, rect: Rect, radius: f32, stops: &[(f32, Color)]) {
+        const CORNER_STEPS: usize = 4;
+        let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+        let color_at = |t: f32| {
+            let after = stops.iter().position(|&(at, _)| at >= t).unwrap_or(stops.len() - 1);
+            let (a, b) = (stops[after.saturating_sub(1)], stops[after]);
+            a.1.mix(b.1, ((t - a.0) / (b.0 - a.0).max(0.0001)).clamp(0.0, 1.0))
+        };
+        let mut heights: Vec<f32> = stops.iter().map(|&(t, _)| rect.y + rect.h * t).collect();
+        for step in 0..=CORNER_STEPS {
+            let offset = radius * step as f32 / CORNER_STEPS as f32;
+            heights.push(rect.y + offset);
+            heights.push(rect.bottom() - offset);
+        }
+        heights.sort_by(f32::total_cmp);
+        let rows: Vec<Vec<([f32; 2], Color)>> = heights
+            .into_iter()
+            .map(|y| {
+                let into = (rect.y + radius - y).max(y - (rect.bottom() - radius)).clamp(0.0, radius);
+                let inset = radius - (radius * radius - into * into).max(0.0).sqrt();
+                let color = color_at((y - rect.y) / rect.h.max(1.0));
+                vec![([rect.x + inset, y], color), ([rect.right() - inset, y], color)]
+            })
+            .collect();
+        self.mesh(&rows);
+    }
+
+    /// An icon stretched over `rect` and tinted from `top` to `bottom`;
+    /// `flipped` turns it upside down.
+    pub fn icon_in(&mut self, icon: Icon, rect: Rect, top: Color, bottom: Color, flipped: bool) {
+        let [u0, v0, u1, v1] = self.assets.icon_uv(icon);
+        let uv = if flipped { [u0, v1, u1, v0] } else { [u0, v0, u1, v1] };
+        self.image_part(rect, self.assets.icon_texture, uv, top, bottom);
+    }
+
+    pub fn rect(&mut self, rect: Rect, color: Color) {
+        self.grid(rect, [0.0; 4], 1, |_, _| color);
+        self.flush(None);
+    }
+
+    pub fn gradient_v(&mut self, rect: Rect, top: Color, bottom: Color) {
+        self.grid(rect, [0.0; 4], 1, |_, y| if y <= rect.y { top } else { bottom });
+        self.flush(None);
+    }
+
+    pub fn gradient_h(&mut self, rect: Rect, left: Color, right: Color) {
+        let width = rect.w.max(1.0);
+        self.grid(rect, [0.0; 4], 1, |x, _| left.mix(right, (x - rect.x) / width));
+        self.flush(None);
+    }
+
+    /// The outline of a rounded rectangle with the outward normal of each
+    /// point, clockwise from the top left corner.
+    fn outline(rect: Rect, radius: f32) -> Vec<([f32; 2], [f32; 2])> {
+        Self::outline_in(rect, radius, ((radius / 3.0) as usize).clamp(2, 10))
+    }
+
+    fn outline_in(rect: Rect, radius: f32, steps: usize) -> Vec<([f32; 2], [f32; 2])> {
+        let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+        let corners = [
+            (rect.x + radius, rect.y + radius, 2usize),
+            (rect.right() - radius, rect.y + radius, 3),
+            (rect.right() - radius, rect.bottom() - radius, 0),
+            (rect.x + radius, rect.bottom() - radius, 1),
+        ];
+        let mut points = Vec::with_capacity(4 * (steps + 1));
+        for (cx, cy, quadrant) in corners {
+            for step in 0..=steps {
+                let angle = (quadrant as f32 + step as f32 / steps as f32) * core::f32::consts::FRAC_PI_2;
+                let (sin, cos) = angle.sin_cos();
+                points.push(([cx + cos * radius, cy + sin * radius], [cos, sin]));
+            }
+        }
+        points
+    }
+
+    /// Fills the outline and fades it to nothing over `fringe` pixels
+    /// outward.
+    fn fill_outline(&mut self, rect: Rect, radius: f32, fringe: f32, color: impl Fn(f32, f32) -> Color) {
+        let inset = fringe.min(1.0) / 2.0;
+        let points = Self::outline(rect.inset(inset), radius - inset);
+        let count = points.len() as u32;
+        let center = self.vertex(rect.cx(), rect.cy(), 0.0, 0.0, color(rect.cx(), rect.cy()));
+        let inner = center + 1;
+        for (p, _) in &points {
+            self.vertex(p[0], p[1], 0.0, 0.0, color(p[0], p[1]));
+        }
+        let outer = inner + count;
+        for (p, n) in &points {
+            let (x, y) = (p[0] + n[0] * fringe, p[1] + n[1] * fringe);
+            self.vertex(x, y, 0.0, 0.0, color(p[0], p[1]).alpha(0.0));
+        }
+        for i in 0..count {
+            let j = (i + 1) % count;
+            self.triangles.push([center, inner + i, inner + j]);
+            self.triangles.push([inner + i, outer + i, outer + j]);
+            self.triangles.push([inner + i, outer + j, inner + j]);
+        }
+        self.flush(None);
+    }
+
+    pub fn round_rect(&mut self, rect: Rect, radius: f32, color: Color) {
+        self.fill_outline(rect, radius, 1.0, |_, _| color);
+    }
+
+    pub fn round_gradient(&mut self, rect: Rect, radius: f32, top: Color, bottom: Color) {
+        let height = rect.h.max(1.0);
+        self.fill_outline(rect, radius, 1.0, |_, y| top.mix(bottom, ((y - rect.y) / height).clamp(0.0, 1.0)));
+    }
+
+    /// A soft shadow of `rect` that spreads `blur` pixels.
+    pub fn shadow(&mut self, rect: Rect, radius: f32, blur: f32, alpha: f32) {
+        let core = rect.inset(blur / 3.0);
+        self.fill_outline(core, radius + blur / 3.0, blur, |_, _| Color::BLACK.alpha(alpha));
+    }
+
+    /// The border of a rounded rectangle, `width` pixels wide.
+    pub fn round_frame(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
+        let steps = ((radius / 3.0) as usize).clamp(2, 10);
+        let outer = Self::outline_in(rect, radius, steps);
+        let inner = Self::outline_in(rect.inset(width), (radius - width).max(0.0), steps);
+        let count = outer.len() as u32;
+        let base = self.vertices.len() as u32;
+        for ((o, n), (i, _)) in outer.iter().zip(&inner) {
+            self.vertex(o[0] + n[0] * 0.6, o[1] + n[1] * 0.6, 0.0, 0.0, color.alpha(0.0));
+            self.vertex(o[0], o[1], 0.0, 0.0, color);
+            self.vertex(i[0], i[1], 0.0, 0.0, color);
+            self.vertex(i[0] - n[0] * 0.6, i[1] - n[1] * 0.6, 0.0, 0.0, color.alpha(0.0));
+        }
+        for i in 0..count {
+            let (a, b) = (base + i * 4, base + ((i + 1) % count) * 4);
+            for ring in 0..3 {
+                self.triangles.push([a + ring, b + ring, b + ring + 1]);
+                self.triangles.push([a + ring, b + ring + 1, a + ring + 1]);
+            }
+        }
+        self.flush(None);
+    }
+
+    /// A filled circle.
+    pub fn circle(&mut self, cx: f32, cy: f32, r: f32, color: Color) {
+        self.round_rect(Rect::centered(cx, cy, r * 2.0, r * 2.0), r, color);
+    }
+
+    /// A filled convex polygon with a one pixel soft edge.
+    pub fn polygon(&mut self, points: &[[f32; 2]], color: Color) {
+        if points.len() < 3 {
+            return;
+        }
+        let n = points.len() as f32;
+        let center = points.iter().fold([0.0, 0.0], |c, p| [c[0] + p[0] / n, c[1] + p[1] / n]);
+        let c = self.vertex(center[0], center[1], 0.0, 0.0, color);
+        for p in points {
+            let (dx, dy) = (p[0] - center[0], p[1] - center[1]);
+            let length = (dx * dx + dy * dy).sqrt().max(0.001);
+            self.vertex(p[0], p[1], 0.0, 0.0, color);
+            self.vertex(p[0] + dx / length, p[1] + dy / length, 0.0, 0.0, color.alpha(0.0));
+        }
+        let count = points.len() as u32;
+        for i in 0..count {
+            let (a, b) = (c + 1 + i * 2, c + 1 + ((i + 1) % count) * 2);
+            self.triangles.push([c, a, b]);
+            self.triangles.push([a, a + 1, b + 1]);
+            self.triangles.push([a, b + 1, b]);
+        }
+        self.flush(None);
+    }
+
+    /// `texture` over `rect`, multiplied by `tint`.
+    pub fn image(&mut self, rect: Rect, texture: TextureId, tint: Color) {
+        self.image_part(rect, texture, [0.0, 0.0, 1.0, 1.0], tint, tint);
+    }
+
+    /// Part of `texture` with a vertical tint gradient.
+    pub fn image_part(&mut self, rect: Rect, texture: TextureId, uv: [f32; 4], top: Color, bottom: Color) {
+        self.grid(rect, uv, 1, |_, y| if y <= rect.y { top } else { bottom });
+        self.flush(Some(texture));
+    }
+
+    pub fn icon(&mut self, icon: Icon, cx: f32, cy: f32, size: f32, color: Color) {
+        let uv = self.assets.icon_uv(icon);
+        self.grid(Rect::centered(cx, cy, size, size), uv, 1, |_, _| color);
+        self.flush(Some(self.assets.icon_texture));
+    }
+
+    /// A soft round spot of light, `w` by `h`.
+    pub fn glow(&mut self, cx: f32, cy: f32, w: f32, h: f32, color: Color) {
+        let uv = self.assets.icon_uv(Icon::Glow);
+        self.grid(Rect::centered(cx, cy, w, h), uv, 1, |_, _| color);
+        self.flush(Some(self.assets.icon_texture));
+    }
+
+    pub fn measure(&self, face: Face, text: &str) -> f32 {
+        self.assets.measure(face, text) * self.text_scale
+    }
+
+    /// Draws one line with its top at `y` and returns its width.
+    pub fn text(&mut self, x: f32, y: f32, face: Face, color: Color, text: &str) -> f32 {
+        let font = self.assets.face(face);
+        let scale = self.assets.scale(face) * self.text_scale;
+        let baseline = y + font.ascent as f32 * scale;
+        let snap = self.card.is_none() && scale == 1.0 && self.scale == 1.0;
+        let (atlas_w, atlas_h) = self.assets.font_atlas_size();
+        let mut pen = x;
+        for ch in text.chars() {
+            let glyph = font.glyph(ch);
+            if glyph.w > 0 {
+                let mut left = pen + glyph.xoff as f32 * scale;
+                let mut top = baseline + glyph.yoff as f32 * scale;
+                if snap {
+                    left = (left + 0.5).floor();
+                    top = (top + 0.5).floor();
+                }
+                let rect = Rect::new(left, top, glyph.w as f32 * scale, glyph.h as f32 * scale);
+                let uv = [
+                    glyph.x as f32 / atlas_w,
+                    glyph.y as f32 / atlas_h,
+                    (glyph.x + glyph.w as u16) as f32 / atlas_w,
+                    (glyph.y + glyph.h as u16) as f32 / atlas_h,
+                ];
+                self.grid(rect, uv, 1, |_, _| color);
+            }
+            pen += glyph.advance * scale;
+        }
+        self.flush(Some(self.assets.font_texture));
+        pen - x
+    }
+
+    pub fn text_center(&mut self, cx: f32, y: f32, face: Face, color: Color, text: &str) {
+        let width = self.measure(face, text);
+        self.text((cx - width / 2.0).floor(), y, face, color, text);
+    }
+
+    pub fn text_right(&mut self, right: f32, y: f32, face: Face, color: Color, text: &str) -> f32 {
+        let width = self.measure(face, text);
+        self.text((right - width).floor(), y, face, color, text);
+        width
+    }
+
+    /// Text shortened with an ellipsis to fit `max` pixels.
+    pub fn fit(&self, face: Face, text: &str, max: f32) -> String {
+        if self.measure(face, text) <= max {
+            return text.to_string();
+        }
+        let ellipsis = self.measure(face, "…");
+        let mut out = String::new();
+        let mut width = 0.0;
+        for ch in text.chars() {
+            let mut buffer = [0; 4];
+            width += self.measure(face, ch.encode_utf8(&mut buffer));
+            if width + ellipsis > max {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+
+    /// Drawn text with a dark offset copy behind it, for text on pictures.
+    pub fn text_shadowed(&mut self, x: f32, y: f32, face: Face, color: Color, text: &str) -> f32 {
+        self.text(x + 1.0, y + 2.0, face, Color::BLACK.alpha(0.35 * color.a), text);
+        self.text(x, y, face, color, text)
+    }
+}
