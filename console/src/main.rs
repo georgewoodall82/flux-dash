@@ -32,6 +32,8 @@ const AMBIENT_SLEEP: Duration = Duration::from_millis(15);
 const STACK: usize = 1 << 20;
 /// Frames that needed drawing again that are noted in `boot.log`, at most.
 const REDRAWS_NOTED: u32 = 20;
+/// Games listed in `boot.log` after a scan, at most.
+const LOGGED_GAMES: usize = 60;
 /// The blue of the screen shown while starting: red in the low byte.
 const START_COLOR: u32 = 0x00a0_4000;
 /// How long the GPU may take over the first frame before it counts as stopped.
@@ -171,20 +173,27 @@ fn dashboard() -> Result<Leave, String> {
         let dt = (now - last).as_secs_f32().min(0.05);
         last = now;
 
-        if !scanned {
-            match &app.model.scanning {
-                Some((_, pending)) => {
-                    let next = pending.last().map(|v| v.name.clone());
-                    if next.is_some() && next != scanning {
-                        log.line(&format!("scanning {}", next.as_deref().unwrap_or_default()));
-                        scanning = next;
-                    }
-                }
-                None => {
-                    log.line(&format!("running, {} games found", app.model.games.len()));
-                    scanned = true;
+        match &app.model.scanning {
+            Some((_, pending)) => {
+                scanned = false;
+                let next = pending.last().map(|v| v.name.clone());
+                if next.is_some() && next != scanning {
+                    log.line(&format!("scanning {}", next.as_deref().unwrap_or_default()));
+                    scanning = next;
                 }
             }
+            None if !scanned => {
+                for folder in &app.model.config.scan {
+                    log.line(&format!("chosen folder {folder}"));
+                }
+                log.line(&format!("running, {} games found", app.model.games.len()));
+                for game in app.model.games.iter().take(LOGGED_GAMES) {
+                    log.line(&format!("  {:?} {}", game.kind, game.path.display()));
+                }
+                scanned = true;
+                scanning = None;
+            }
+            None => {}
         }
 
         let pad = console::controller();

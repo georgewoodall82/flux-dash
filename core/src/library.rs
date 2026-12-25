@@ -51,6 +51,10 @@ impl Game {
     }
 }
 
+/// How far below a folder the user chose games are looked for: enough to
+/// reach the packages from a `Content` folder.
+const SEARCH_DEPTH: u32 = 5;
+
 /// Default folders, relative to each drive, and the category of what is in
 /// them. `None` sorts by what each game is.
 const FOLDERS: &[(&str, Option<Category>)] = &[
@@ -106,6 +110,10 @@ fn stem(name: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
+fn is_package(path: &Path) -> bool {
+    read_start(path, 4).is_some_and(|magic| matches!(&magic[..], b"CON " | b"LIVE" | b"PIRS"))
+}
+
 pub struct Scanner {
     /// Pictures in the dashboard's `Covers` folder.
     covers: Vec<(String, PathBuf, bool)>,
@@ -131,7 +139,9 @@ impl Scanner {
             .map(|(_, path, _)| path.clone())
     }
 
-    fn folder(&mut self, volume: &Volume, name: &str, dir: &Path, category: Option<Category>, depth: u32) {
+    /// Takes `dir` as a game if it holds an executable, and looks below it if
+    /// not. With `packages`, files that are packages are games too.
+    fn folder(&mut self, volume: &Volume, name: &str, dir: &Path, category: Option<Category>, depth: u32, packages: bool) {
         if self.games.len() >= GAME_LIMIT {
             return;
         }
@@ -142,11 +152,14 @@ impl Scanner {
             .map(|e| (e.1.clone(), LaunchKind::Xex))
             .or_else(|| find(&entries, "default.xbe").map(|e| (e.1.clone(), LaunchKind::Xbe)));
         let Some((path, kind)) = executable else {
-            if depth > 0 {
-                for (child, path, is_dir) in &entries {
-                    if *is_dir {
-                        self.folder(volume, child, path, category, depth - 1);
+            for (child, path, is_dir) in &entries {
+                if *is_dir {
+                    // `<package>.data` holds a package's contents, never a game.
+                    if depth > 0 && !child.to_ascii_lowercase().ends_with(".data") {
+                        self.folder(volume, child, path, category, depth - 1, packages);
                     }
+                } else if packages && !child.contains('.') && is_package(path) {
+                    self.package(volume, path, category);
                 }
             }
             return;
@@ -225,23 +238,27 @@ impl Scanner {
         }
     }
 
-    pub fn volume(&mut self, volume: &Volume, extra: &[String]) {
+    /// Searches a drive: the folders of `chosen` that are on it, then the
+    /// usual ones.
+    pub fn volume(&mut self, volume: &Volume, chosen: &[String]) {
         let Ok(top) = list(&volume.root) else {
             return;
         };
-        let extra = extra.iter().map(|folder| (folder.as_str(), None));
-        for (folder, category) in FOLDERS.iter().copied().chain(extra) {
-            let mut dir = volume.root.clone();
-            let parts: Vec<&str> = folder.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+        // Chosen folders go first: what they say of a game is what is kept.
+        for dir in chosen.iter().map(Path::new).filter(|dir| dir.starts_with(&volume.root)) {
+            let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            // One named like a usual folder is sorted the same way.
+            let category = FOLDERS.iter().find(|(f, _)| f.eq_ignore_ascii_case(&name)).and_then(|f| f.1);
+            self.folder(volume, &name, dir, category, SEARCH_DEPTH, true);
+        }
+        for &(folder, category) in FOLDERS {
             // Skip the folders that are not there without touching the drive.
-            let Some(&first) = parts.first() else { continue };
-            if find(&top, first).is_none() {
+            if find(&top, folder).is_none() {
                 continue;
             }
-            dir.extend(&parts);
-            for (name, path, is_dir) in list(&dir).unwrap_or_default() {
+            for (name, path, is_dir) in list(&volume.root.join(folder)).unwrap_or_default() {
                 if is_dir {
-                    self.folder(volume, &name, &path, category, DEPTH);
+                    self.folder(volume, &name, &path, category, DEPTH, false);
                 } else {
                     // Loose packages placed in a games folder.
                     self.package(volume, &path, category);
@@ -255,8 +272,9 @@ impl Scanner {
 
     /// The games found, sorted by name, each once.
     pub fn finish(mut self) -> Vec<Game> {
-        self.games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.path.clone()));
-        self.games.dedup_by(|a, b| a.path == b.path);
+        // The console's drives do not tell capitals apart.
+        self.games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.key().to_lowercase()));
+        self.games.dedup_by(|a, b| a.key().eq_ignore_ascii_case(&b.key()));
         self.games
     }
 }
@@ -286,7 +304,8 @@ mod tests {
 
         let volume = Volume { name: "Test".into(), root: root.clone(), total: 0, free: 0 };
         let mut scanner = Scanner::new(&root);
-        scanner.volume(&volume, &["Games".into()]);
+        // A usual folder that is also a chosen one lists its games once.
+        scanner.volume(&volume, &[root.join("Games").to_string_lossy().into_owned()]);
         let games = scanner.finish();
         let found: Vec<_> = games.iter().map(|g| (g.name.as_str(), g.category)).collect();
         assert_eq!(
@@ -299,6 +318,34 @@ mod tests {
             ]
         );
         assert!(games[0].cover.is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn searches_chosen_folders_for_folders_and_packages() {
+        let root = std::env::temp_dir().join(format!("flux-chosen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write(&root, "My Stuff/360/Alpha/default.xex", &xex(1));
+        let god = "Old Drive/Content/0000000000000000/00000007/00007000/1A2B3C";
+        write(&root, god, &package("Beta", content_type::GAMES_ON_DEMAND, 7));
+        write(&root, &format!("{god}.data/Data0000"), &package("Never", content_type::GAMES_ON_DEMAND, 7));
+        write(&root, "Old Drive/notes.txt", b"nothing here");
+        write(&root, "Homebrew Too/Emu/Gamma/default.xex", &xex(0));
+        write(&root, "Elsewhere/Delta/default.xex", &xex(2));
+
+        let volume = Volume { name: "Test".into(), root: root.clone(), total: 0, free: 0 };
+        let chosen = ["My Stuff", "Old Drive/Content", "Homebrew Too/Emu"].map(|f| root.join(f).to_string_lossy().into_owned());
+        let mut scanner = Scanner::new(&root);
+        scanner.volume(&volume, &chosen);
+        let found: Vec<_> = scanner.finish().into_iter().map(|g| (g.name, g.category, g.kind)).collect();
+        assert_eq!(
+            found,
+            [
+                ("Alpha".to_string(), Category::Xbox360, LaunchKind::Xex),
+                ("Beta".to_string(), Category::Xbox360, LaunchKind::Package),
+                ("Gamma".to_string(), Category::Emulators, LaunchKind::Xex),
+            ]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

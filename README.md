@@ -109,6 +109,18 @@ hair, face paint and the like are left out. It has been tried with one avatar.
 
 If the console stops during an export, the last line of `log.txt` says where.
 
+## Where games are found
+
+The `Games`, `Arcade`, `Homebrew`, `Emulators` and similar folders at the top
+of each drive, and `Content\0000000000000000`, are searched without being
+asked. For anything else: Start, Settings, Library, **Add a game folder**,
+highlight the folder and press X. Up to eight can be added.
+
+A chosen folder is searched five levels down, both for folders holding
+`default.xex` or `default.xbe` and for packages (Games on Demand, Arcade). A
+folder named like one of the usual ones, such as `Emulators`, is sorted the
+same way. `boot.log` lists what was found.
+
 ## Controls
 
 | | NXE | Coverflow |

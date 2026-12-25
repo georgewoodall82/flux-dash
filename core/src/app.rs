@@ -1,6 +1,6 @@
 //! The dashboard: what it knows, what the buttons do, what is on screen.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use xbox360_draw::draw::{DrawList, TextureId};
 use xbox360_draw::texture::TextureStore;
@@ -25,6 +25,8 @@ const TOAST_SECONDS: f32 = 3.5;
 const POLL_SECONDS: f32 = 5.0;
 /// Of the avatar on a selected card, in the 720p layout the themes draw in.
 const AVATAR_HEIGHT: u32 = 456;
+/// Chosen game folders, as many as their menu has room for.
+const FOLDER_LIMIT: usize = 8;
 
 /// A set of games.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +88,10 @@ pub enum Action {
     NextRest,
     ToggleClock,
     Rescan,
+    /// Opens the folder picker.
+    PickFolder,
+    AddFolder(PathBuf),
+    RemoveFolder(usize),
     Exit(Exit),
     Back,
     File(files::Op),
@@ -197,7 +203,18 @@ impl Model {
                 item(Icon::Palette, "Colour", theme::accent_name(self.config.accent), Action::NextAccent),
                 item(Icon::Person, "Avatar", if self.config.avatar { "On" } else { "Off" }, Action::ToggleAvatar),
             ],
-            MenuKind::Library => vec![item(Icon::Refresh, "Scan drives again", "", Action::Rescan)],
+            MenuKind::Library => {
+                let mut items = vec![item(Icon::Folder, "Add a game folder", "", Action::PickFolder)];
+                items.extend(self.config.scan.iter().enumerate().map(|(i, folder)| {
+                    let (label, connected) = self.folder_name(folder);
+                    let value = if connected { "Remove" } else { "Not connected" };
+                    let question = "Stop searching this folder?".to_string();
+                    let action = Box::new(Action::RemoveFolder(i));
+                    item(Icon::Folder, &label, value, Action::Menu(MenuKind::Confirm { question, action }))
+                }));
+                items.push(item(Icon::Refresh, "Scan drives again", "", Action::Rescan));
+                items
+            }
             MenuKind::Power => vec![
                 item(Icon::Home, "Xbox Dashboard", "", Action::Exit(Exit::XboxDashboard)),
                 item(Icon::Refresh, "Restart console", "", Action::Exit(Exit::Restart)),
@@ -230,6 +247,17 @@ impl Model {
                 item(Icon::Refresh, "Cancel", "", Action::Back),
                 item(Icon::Play, "Yes", "", (**action).clone()),
             ],
+        }
+    }
+
+    /// A chosen folder as the drive's name and the path on it, and whether
+    /// that drive is there.
+    fn folder_name(&self, folder: &str) -> (String, bool) {
+        let path = Path::new(folder);
+        let on = self.volumes.iter().find_map(|v| Some((v, path.strip_prefix(&v.root).ok()?)));
+        match on {
+            Some((volume, rest)) => (format!("{}: {}", volume.name, rest.display()), true),
+            None => (folder.to_string(), false),
         }
     }
 
@@ -503,6 +531,35 @@ impl<P: Platform> App<P> {
                 model.overlays.clear();
                 model.show("Scanning drives…");
                 self.rescan();
+            }
+            Action::PickFolder => model.overlays.push(Overlay::Files(FileManager::picker(&model.volumes))),
+            Action::AddFolder(folder) => {
+                let text = folder.to_string_lossy().into_owned();
+                if model.volumes.iter().any(|v| v.root == folder) {
+                    model.show("Choose a folder, not a whole drive");
+                } else if model.config.scan.iter().any(|f| f.eq_ignore_ascii_case(&text)) {
+                    model.show("That folder is already searched");
+                } else if model.config.scan.len() >= FOLDER_LIMIT {
+                    model.show("Remove a folder first");
+                } else {
+                    model.config.scan.push(text);
+                    model.overlays.retain(|o| !matches!(o, Overlay::Files(_)));
+                    model.show("Folder added. Scanning…");
+                    changed = true;
+                    self.rescan();
+                }
+            }
+            Action::RemoveFolder(index) => {
+                if index < model.config.scan.len() {
+                    model.config.scan.remove(index);
+                    // The list is shorter now.
+                    if let Some(Overlay::Menu { selected, .. }) = model.overlays.last_mut() {
+                        *selected = 0;
+                    }
+                    model.show("Folder removed. Scanning…");
+                    changed = true;
+                    self.rescan();
+                }
             }
             Action::Exit(how) => {
                 model.overlays.clear();

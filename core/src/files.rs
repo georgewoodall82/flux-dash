@@ -52,6 +52,8 @@ pub struct FileManager {
     pub cursor: usize,
     pub scroll: usize,
     pub error: Option<String>,
+    /// Choosing a folder: only folders are listed and nothing is changed.
+    pub picking: bool,
     roots: Vec<Entry>,
     /// The path and whether it is to be moved.
     clipboard: Option<(PathBuf, bool)>,
@@ -63,8 +65,16 @@ impl FileManager {
             .iter()
             .map(|v| Entry { name: v.name.clone(), path: v.root.clone(), is_dir: true, size: v.total })
             .collect();
-        let mut manager = Self { dir, entries: Vec::new(), cursor: 0, scroll: 0, error: None, roots, clipboard: None };
+        let mut manager =
+            Self { dir, entries: Vec::new(), cursor: 0, scroll: 0, error: None, picking: false, roots, clipboard: None };
         manager.refresh();
+        manager
+    }
+
+    /// For choosing a folder, starting at the drives.
+    pub fn picker(volumes: &[Volume]) -> Self {
+        let mut manager = Self::new(None, volumes);
+        manager.picking = true;
         manager
     }
 
@@ -76,6 +86,7 @@ impl FileManager {
                 Ok(list) => {
                     let mut entries: Vec<Entry> = list
                         .into_iter()
+                        .filter(|&(_, _, is_dir)| is_dir || !self.picking)
                         .map(|(name, path, is_dir)| {
                             let size = if is_dir { 0 } else { fs::metadata(&path).map_or(0, |m| m.len()) };
                             Entry { name, path, is_dir, size }
@@ -140,6 +151,14 @@ impl FileManager {
                     return Some(Action::Menu(MenuKind::Confirm { question, action }));
                 }
             }
+            // The highlighted folder; in one with none, the folder itself.
+            // At the list of drives there is nothing to choose.
+            Button::X if self.picking => {
+                self.dir.as_ref()?;
+                let highlighted = self.entries.get(self.cursor).map(|e| e.path.clone());
+                return highlighted.or_else(|| self.dir.clone()).map(Action::AddFolder);
+            }
+            Button::Y if self.picking => {}
             Button::Y | Button::X => {
                 let path = match self.entries.get(self.cursor) {
                     Some(entry) => entry.path.clone(),
@@ -376,6 +395,15 @@ mod tests {
         manager.dir = Some(root.join("a/sub"));
         assert!(manager.perform(Op::Paste).is_err());
         assert!(manager.perform(Op::Delete(root.clone())).is_err());
+
+        let mut picker = FileManager::picker(&[Volume { name: "Test".into(), root: root.clone(), total: 0, free: 0 }]);
+        assert_eq!(picker.press(Button::X), None);
+        picker.press(Button::A);
+        assert_eq!(picker.press(Button::X), Some(Action::AddFolder(root.join("a"))));
+        picker.press(Button::A);
+        picker.press(Button::A);
+        assert!(picker.entries.is_empty(), "files are not listed");
+        assert_eq!(picker.press(Button::X), Some(Action::AddFolder(root.join("a/sub"))));
         fs::remove_dir_all(root).unwrap();
     }
 }

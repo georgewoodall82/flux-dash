@@ -41,7 +41,7 @@ pub struct Config {
     /// Seconds without input before motion stops; 0 is never.
     pub rest_after: u32,
     pub clock_24h: bool,
-    /// Folders to scan besides the default ones, relative to each drive.
+    /// Folders the user chose to search for games, as full paths.
     pub scan: Vec<String>,
     pub favourites: Vec<String>,
     /// Most recent first.
@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn settings_survive_a_round_trip() {
         let mut config = Config { theme: ThemeKind::Coverflow, accent: 3, rest_after: 0, ..Config::default() };
-        config.scan.push("My Games".into());
+        config.scan.push(r"\Device\Mass0\My Games".into());
         config.toggle_favourite(r"\Device\Mass0\Games\A = B\default.xex");
         config.played("x");
         config.played("y");

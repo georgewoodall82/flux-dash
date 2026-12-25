@@ -241,7 +241,9 @@ fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::Me
         let line = Rect::new(rect.x + 12.0, rect.y + 76.0 + i as f32 * 48.0, rect.w - 24.0, 44.0);
         let (ink, ink_dim) = row(canvas, line, i == selected, palette);
         canvas.icon(item.icon, line.x + 28.0, line.cy(), 26.0, ink);
-        canvas.text(line.x + 56.0, line.y + 7.0, Face::Body, ink, &item.label);
+        let room = line.w - 74.0 - canvas.measure(Face::Small, &item.value) - 16.0;
+        let label = canvas.fit(Face::Body, &item.label, room);
+        canvas.text(line.x + 56.0, line.y + 7.0, Face::Body, ink, &label);
         if !item.value.is_empty() {
             canvas.text_right(line.right() - 18.0, line.y + 10.0, Face::Small, ink_dim, &item.value);
         }
@@ -251,12 +253,14 @@ fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::Me
 fn file_window(canvas: &mut Canvas, model: &Model, manager: &FileManager) {
     let palette = palette(model.config.theme, model.config.accent);
     let rect = Rect::new(190.0, 64.0, 900.0, 592.0);
-    let title = manager.dir.as_ref().map_or_else(|| "File Manager".to_string(), |d| d.display().to_string());
+    let start = if manager.picking { "Choose a game folder" } else { "File Manager" };
+    let title = manager.dir.as_ref().map_or_else(|| start.to_string(), |d| d.display().to_string());
     window(canvas, rect, &title, palette);
     if let Some(error) = &manager.error {
         canvas.text_center(rect.cx(), rect.y + 260.0, Face::Body, INK_DIM, error);
     } else if manager.entries.is_empty() {
-        canvas.text_center(rect.cx(), rect.y + 260.0, Face::Body, INK_DIM, "This folder is empty");
+        let empty = if manager.picking { "No folders in here" } else { "This folder is empty" };
+        canvas.text_center(rect.cx(), rect.y + 260.0, Face::Body, INK_DIM, empty);
     }
     for (i, entry) in manager.entries.iter().enumerate().skip(manager.scroll).take(files::ROWS) {
         let y = rect.y + 74.0 + (i - manager.scroll) as f32 * 42.0;
@@ -281,7 +285,12 @@ fn file_window(canvas: &mut Canvas, model: &Model, manager: &FileManager) {
         let thumb = Rect::new(track.x, track.y + track.h * manager.scroll as f32 / total, 6.0, track.h * files::ROWS as f32 / total);
         canvas.round_rect(thumb, 3.0, palette.base);
     }
-    legend(canvas, rect.x + 24.0, rect.bottom() - 26.0, INK, &[(Key::A, "Open"), (Key::Y, "Options"), (Key::B, "Back")]);
+    let keys: &[(Key, &str)] = if manager.picking {
+        &[(Key::A, "Open"), (Key::X, "Use this folder"), (Key::B, "Back")]
+    } else {
+        &[(Key::A, "Open"), (Key::Y, "Options"), (Key::B, "Back")]
+    };
+    legend(canvas, rect.x + 24.0, rect.bottom() - 26.0, INK, keys);
 }
 
 fn system_window(canvas: &mut Canvas, model: &Model) {

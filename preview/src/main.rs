@@ -149,6 +149,16 @@ fn main() {
     preview.shot("menu");
     preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::A]);
     preview.shot("system");
+    preview.press(&[pad::B, pad::B, pad::START, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::A, pad::DOWN, pad::A]);
+    preview.press(&[pad::A]);
+    preview.shot("folder-picker-drives");
+    preview.press(&[pad::A]);
+    preview.shot("folder-picker");
+    preview.press(&[pad::X]);
+    preview.shot("library-menu");
+    preview.press(&[pad::DOWN, pad::A]);
+    preview.shot("folder-remove");
+    preview.press(&[pad::B, pad::B, pad::B]);
     preview.press(&[pad::B, pad::B, pad::START, pad::A, pad::B]);
     preview.shot("flow");
     preview.press(&[pad::RIGHT, pad::RIGHT, pad::RIGHT]);
