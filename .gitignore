@@ -20,3 +20,7 @@ dash.s
 /console/src/scaler_data.rs
 # Your own exported avatar
 /avatar/
+# Files used while developing, never committed
+/dev_assets/
+# Card pictures made from a FreeStyle Dash skin
+/icons/

@@ -8,6 +8,7 @@ use xbox360_draw::texture::TextureStore;
 use crate::art::{Art, Picture};
 use crate::assets::{Assets, Icon};
 use crate::canvas::Canvas;
+use crate::card_art::CardArt;
 use crate::config::{Config, ThemeKind};
 use crate::files::{self, FileManager};
 use crate::input::{Button, Input, PadState};
@@ -22,8 +23,8 @@ pub const HEIGHT: f32 = 720.0;
 const TOAST_SECONDS: f32 = 3.5;
 /// How often temperatures and the clock are read.
 const POLL_SECONDS: f32 = 5.0;
-/// Of the avatar, in the 720p layout the themes draw in.
-const AVATAR_HEIGHT: u32 = 340;
+/// Of the avatar on a selected card, in the 720p layout the themes draw in.
+const AVATAR_HEIGHT: u32 = 456;
 
 /// A set of games.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +125,8 @@ pub struct Model {
     pub profile: Option<Profile>,
     /// The profile's gamer picture, once decoded.
     pub gamerpic: Option<TextureId>,
+    /// Pictures for the cards, if there are any.
+    pub card_art: CardArt,
     /// The exported avatar, once drawn.
     pub avatar: Option<Picture>,
     pub clock: (u8, u8),
@@ -265,6 +268,8 @@ pub struct App<P: Platform> {
     pub assets: Assets,
     art: Art,
     input: Input,
+    /// Which set of card pictures is loaded: the grey one or not.
+    card_art_grey: Option<bool>,
     /// The avatar's files are still to be read.
     avatar_pending: bool,
     poll: f32,
@@ -289,13 +294,15 @@ impl<P: Platform> App<P> {
             info,
             profile: None,
             gamerpic: None,
+            card_art: CardArt::default(),
             avatar: None,
             clock,
             scanning: None,
         };
-        let mut app = Self { platform, model, assets: Assets::new(store), art: Art::default(), input: Input::default(), avatar_pending: true, poll: 0.0 };
+        let mut app = Self { platform, model, assets: Assets::new(store), art: Art::default(), input: Input::default(), card_art_grey: None, avatar_pending: true, poll: 0.0 };
         app.rescan();
         app.read_profile(store);
+        app.load_card_art(store);
         app
     }
 
@@ -313,6 +320,21 @@ impl<P: Platform> App<P> {
             .and_then(|p| xbox360_image::decode(p.picture.as_deref()?).ok())
             .and_then(|image| store.create_texture(image).ok());
         self.model.profile = profile;
+        true
+    }
+
+    /// Reads the card pictures that go with the accent colour, if the ones
+    /// loaded do not. True when it did.
+    fn load_card_art(&mut self, store: &mut dyn TextureStore) -> bool {
+        let grey = nxe::recoloured(&self.model);
+        if self.card_art_grey == Some(grey) {
+            return false;
+        }
+        self.card_art_grey = Some(grey);
+        self.model.card_art.release(store);
+        let folder = self.platform.home_dir().join("icons");
+        let folder = if grey { folder.join("grey") } else { folder };
+        self.model.card_art = CardArt::load(&folder, store);
         true
     }
 
@@ -595,6 +617,8 @@ impl<P: Platform> App<P> {
                 }
                 self.model.show(result);
             }
+        } else if self.load_card_art(store) {
+            redraw = Redraw::Yes;
         } else if self.avatar_pending && self.model.config.avatar {
             self.load_avatar(store);
             redraw = Redraw::Yes;

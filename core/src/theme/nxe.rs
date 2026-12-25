@@ -137,7 +137,6 @@ pub struct State {
     vpos: Smooth,
     /// 1 when a library is open.
     depth: Smooth,
-    avatar: Smooth,
 }
 
 impl Default for State {
@@ -151,7 +150,6 @@ impl Default for State {
             pos: Smooth::new(0.0, 13.0),
             vpos: Smooth::new(HOME as f32, 11.0),
             depth: Smooth::new(0.0, 12.0),
-            avatar: Smooth::new(1.0, 8.0),
         }
     }
 }
@@ -257,12 +255,10 @@ pub fn step(model: &mut Model, dt: f32) -> bool {
     // The row can have shrunk since the cursor was set.
     let last = current_cards(model).len().saturating_sub(1);
     let cursor = model.nxe.cursor().min(last);
-    let home = model.nxe.section == HOME && model.nxe.open.is_none();
     let state = &mut model.nxe;
     state.set_cursor(cursor);
     state.pos.target = cursor as f32;
-    state.avatar.target = if home { 1.0 } else { 0.0 };
-    state.pos.step(dt) | state.vpos.step(dt) | state.depth.step(dt) | state.avatar.step(dt)
+    state.pos.step(dt) | state.vpos.step(dt) | state.depth.step(dt)
 }
 
 // The layout is measured from the console's own dashboard at 1280x720.
@@ -275,6 +271,10 @@ const CARD_W: f32 = 420.0;
 const COVER_W: f32 = 230.0;
 const CARD_ABOVE: f32 = 130.0;
 const CARD_BELOW: f32 = 188.0;
+/// Width of a card picture on a selected card.
+const ART_W: f32 = 262.0;
+/// How far below the vanishing line the avatar's feet are, on a selected card.
+const AVATAR_DROP: f32 = 238.0;
 /// How fast cards shrink along the row.
 const RECEDE: f32 = 0.342;
 /// How far the row reaches, in selected card widths; covers are narrow and
@@ -318,9 +318,14 @@ fn tint(color: u32, accent: Option<Palette>) -> Color {
     Color { r: channel(base.r), g: channel(base.g), b: channel(base.b), a: color.a }
 }
 
-/// The accent to recolor with; the theme's own green needs none.
+/// True when another accent replaces the theme's own green.
+pub fn recoloured(model: &Model) -> bool {
+    model.config.accent > 1
+}
+
+/// The accent to recolor with.
 fn accent(model: &Model) -> Option<Palette> {
-    (model.config.accent > 1).then(|| theme::palette(ThemeKind::Nxe, model.config.accent))
+    recoloured(model).then(|| theme::palette(ThemeKind::Nxe, model.config.accent))
 }
 
 /// Where the floor starts, curving down to the left.
@@ -481,6 +486,49 @@ fn emblem(canvas: &mut Canvas, rect: Rect, s: f32, icon: Icon, accent: Option<Pa
     });
 }
 
+/// Which of the card pictures goes on `card`.
+fn art_name(card: &Card) -> Option<&'static str> {
+    Some(match card {
+        Card::Library(Filter::Category(category)) => match category {
+            Category::Xbox360 => "Xbox360",
+            Category::Arcade => "XBLA",
+            Category::Originals => "Xbox1",
+            Category::Homebrew => "Homebrew",
+            Category::Emulators => "Emulators",
+        },
+        Card::Library(Filter::Favourites) => "Favs",
+        Card::Library(Filter::Recent) => "RecentlyPlayed",
+        Card::Library(Filter::All) => "Xbox360",
+        Card::Section { .. } => "Settings",
+        Card::Profile => "KaiBuddy",
+        Card::Action { action, .. } => match action {
+            Action::ToggleTray | Action::PlayDisc => "Dvd",
+            Action::Files(None) => "FileManager",
+            Action::Files(Some(_)) => "Nand",
+            Action::SwitchTheme | Action::Menu(MenuKind::Appearance) => "Skins",
+            Action::Menu(MenuKind::Library) => "Xbox360",
+            Action::Menu(MenuKind::Settings) => "System",
+            Action::Menu(MenuKind::Power) => "FSDPlugIn",
+            Action::SystemInfo => "About",
+            Action::Rescan => "XlinkKai",
+            _ => return None,
+        },
+        Card::Game(_) => return None,
+    })
+}
+
+/// The picture on a card: the one from the `icons` folder, or else `icon`.
+fn picture(canvas: &mut Canvas, model: &Model, card: &Card, rect: Rect, s: f32, icon: Icon) {
+    let Some(art) = art_name(card).and_then(|name| model.card_art.get(name)) else {
+        emblem(canvas, rect, s, icon, accent(model));
+        return;
+    };
+    // Its reflection is part of it.
+    let w = ART_W * s;
+    let h = w * art.height / art.width;
+    canvas.image(Rect::new(rect.cx() - w / 2.0, rect.y + 12.0 * s, w, h), art.texture, Color::WHITE);
+}
+
 fn label(canvas: &mut Canvas, rect: Rect, s: f32, text: &str, caption: &str) {
     let x = rect.x + 18.0 * s;
     let lift = if caption.is_empty() { 0.0 } else { 16.0 };
@@ -508,9 +556,9 @@ fn score(canvas: &mut Canvas, x: f32, y: f32, scale: f32, value: u32) -> f32 {
     width + 28.0 * scale
 }
 
-fn profile_card(canvas: &mut Canvas, art: &mut Art, model: &Model, rect: Rect, s: f32, accent: Option<Palette>) {
+fn profile_card(canvas: &mut Canvas, art: &mut Art, model: &Model, rect: Rect, s: f32) {
     let Some(profile) = &model.profile else {
-        emblem(canvas, rect, s, Icon::Person, accent);
+        picture(canvas, model, &Card::Profile, rect, s, Icon::Person);
         label(canvas, rect, s, "Sign In", "");
         return;
     };
@@ -536,18 +584,18 @@ fn action_card(canvas: &mut Canvas, art: &mut Art, model: &Model, card: &Card, r
     card_face(canvas, rect, s, accent);
     match card {
         Card::Action { label: text, caption, icon, .. } => {
-            emblem(canvas, rect, s, *icon, accent);
+            picture(canvas, model, card, rect, s, *icon);
             label(canvas, rect, s, text, caption);
         }
         Card::Library(filter) => {
-            emblem(canvas, rect, s, library_icon(*filter), accent);
+            picture(canvas, model, card, rect, s, library_icon(*filter));
             label(canvas, rect, s, filter.name(), "");
         }
         Card::Section { label: text, icon, .. } => {
-            emblem(canvas, rect, s, *icon, accent);
+            picture(canvas, model, card, rect, s, *icon);
             label(canvas, rect, s, text, "");
         }
-        Card::Profile => profile_card(canvas, art, model, rect, s, accent),
+        Card::Profile => profile_card(canvas, art, model, rect, s),
         Card::Game(_) => {}
     }
 }
@@ -560,6 +608,34 @@ fn card_name<'a>(model: &'a Model, card: &'a Card) -> &'a str {
         Card::Section { label, .. } => label,
         Card::Profile => model.profile.as_ref().map_or("Sign In", |_| ""),
         Card::Game(_) => "",
+    }
+}
+
+/// The profile's avatar, or a silhouette until one has been exported. It
+/// stands in front of the profile card, whose rectangle and size these are,
+/// and keeps its place on it.
+fn avatar(canvas: &mut Canvas, picture: Option<Picture>, card: Rect, s: f32) {
+    let x = card.x + card.w * 0.90;
+    let feet = card.y + (CARD_ABOVE + AVATAR_DROP) * s;
+    let shadow = |canvas: &mut Canvas, w: f32| {
+        canvas.glow(x, feet - 8.0 * s, w, 40.0 * s, Color::BLACK.alpha(0.50));
+    };
+    match picture {
+        Some(picture) => {
+            let (w, h) = (picture.width * s, picture.height * s);
+            shadow(canvas, w * 1.5);
+            // A faint reflection in the floor, then the figure.
+            let mirror = Rect::new(x - w / 2.0, feet - 5.0 * s, w, h * 0.22);
+            let uv = [0.0, 1.0, 1.0, 0.78];
+            canvas.image_part(mirror, picture.texture, uv, Color::WHITE.alpha(0.22), Color::WHITE.alpha(0.0));
+            canvas.image(Rect::new(x - w / 2.0, feet - h, w, h), picture.texture, Color::WHITE);
+        }
+        None => {
+            let size = 400.0 * s;
+            shadow(canvas, size * 0.57);
+            let at = Rect::new(x - size / 2.0, feet - 12.0 * s - size * 0.95, size, size);
+            canvas.icon_in(Icon::Silhouette, at, Color::rgb(0x14263a), Color::rgb(0x1b2f46), false);
+        }
     }
 }
 
@@ -599,6 +675,10 @@ fn row(canvas: &mut Canvas, art: &mut Art, model: &Model, cards: &[Card], pos: f
                     label(canvas, rect, s, card_name(model, card), "");
                 });
                 action_card(canvas, art, model, card, rect, s);
+                // Drawn here, so that nearer cards pass in front of it.
+                if matches!(card, Card::Profile) && model.config.avatar {
+                    avatar(canvas, model.avatar, rect, s);
+                }
             }
         }
     }
@@ -684,47 +764,10 @@ fn gamer_card(canvas: &mut Canvas, model: &Model, gamerpic: Option<TextureId>) {
     canvas.text_right(picture.right(), 140.0, Face::Small, Color::WHITE.alpha(0.70), &line);
 }
 
-/// The sphere on its rings in the bottom corner.
-fn orb(canvas: &mut Canvas, accent: Option<Palette>) {
-    let (x, y) = (1157.0, 634.0);
-    let ripples = Rect::centered(x, y + 32.0, 260.0, 96.0);
-    canvas.icon_in(Icon::Rings, ripples, Color::WHITE.alpha(0.20), Color::WHITE.alpha(0.20), false);
-    canvas.glow(x, y + 30.0, 70.0, 22.0, Color::BLACK.alpha(0.45));
-    canvas.round_gradient(Rect::centered(x, y, 48.0, 48.0), 24.0, Color::rgb(0xf2f5f6), Color::rgb(0x7d858b));
-    canvas.icon(Icon::OrbMark, x, y + 1.0, 31.0, tint(0x4f9e12, accent));
-    canvas.glow(x, y - 13.0, 44.0, 26.0, Color::WHITE.alpha(0.90));
-}
-
-/// The profile's avatar, or a silhouette until one has been exported.
-fn avatar(canvas: &mut Canvas, picture: Option<Picture>, alpha: f32) {
-    let (x, feet) = (790.0, 556.0);
-    canvas.opacity = alpha;
-    match picture {
-        Some(picture) => {
-            let (w, h) = (picture.width, picture.height);
-            canvas.glow(x, feet - 6.0, w * 1.5, 30.0, Color::BLACK.alpha(0.50));
-            // A faint reflection in the floor, then the figure.
-            let mirror = Rect::new((x - w / 2.0).round(), feet - 4.0, w, h * 0.22);
-            let uv = [0.0, 1.0, 1.0, 0.78];
-            canvas.image_part(mirror, picture.texture, uv, Color::WHITE.alpha(0.22), Color::WHITE.alpha(0.0));
-            let at = Rect::new((x - w / 2.0).round(), feet - h, w, h);
-            canvas.image(at, picture.texture, Color::WHITE);
-        }
-        None => {
-            let size = 300.0;
-            canvas.glow(x, feet - 9.0, 170.0, 30.0, Color::BLACK.alpha(0.55));
-            let at = Rect::new(x - size / 2.0, feet - 9.0 - size * 0.95, size, size);
-            canvas.icon_in(Icon::Silhouette, at, Color::rgb(0x14263a), Color::rgb(0x1b2f46), false);
-        }
-    }
-    canvas.opacity = 1.0;
-}
-
 pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
     let state = &model.nxe;
     let accent = accent(model);
     background(canvas, accent);
-    orb(canvas, accent);
 
     let depth = state.depth.value;
     let pos = state.pos.value;
@@ -755,9 +798,6 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         }
     }
 
-    if model.config.avatar && state.avatar.value > 0.0 {
-        avatar(canvas, model.avatar, state.avatar.value);
-    }
     section_names(canvas, model, state.vpos.value + depth);
     gamer_card(canvas, model, model.gamerpic);
 

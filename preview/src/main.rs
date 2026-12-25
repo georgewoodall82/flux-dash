@@ -129,7 +129,9 @@ fn main() {
     let mut preview = Preview { app, renderer, list: DrawList::new(), pixels: vec![Rgba8::default(); size], out };
 
     preview.shot("nxe-home");
-    preview.press(&[pad::RIGHT, pad::RIGHT, pad::A]);
+    preview.press(&[pad::RIGHT]);
+    preview.shot("nxe-profile");
+    preview.press(&[pad::RIGHT, pad::A]);
     preview.shot("nxe-games");
     preview.press(&[pad::RIGHT, pad::X, pad::RIGHT, pad::X, pad::RIGHT]);
     preview.shot("nxe-games-scrolled");

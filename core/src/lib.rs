@@ -6,6 +6,7 @@ pub mod art;
 pub mod assets;
 pub mod avatar;
 pub mod canvas;
+pub mod card_art;
 pub mod config;
 pub mod files;
 pub mod formats;

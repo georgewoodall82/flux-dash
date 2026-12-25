@@ -82,8 +82,19 @@ Emulators, Favourites, Recently Played), the disc, the file manager, Coverflow
 and settings. A opens a library; B returns.
 
 The profile card shows your gamertag, gamerscore and gamer picture, or signs
-you in. Your Xbox avatar stands in front of the cards once it has been
-exported; until then there is a silhouette.
+you in. Your Xbox avatar stands on that card and moves with it, once it
+has been exported; until then there is a silhouette.
+
+## Card pictures
+
+The cards draw plain icons of their own. To use FreeStyle Dash 3's, make them
+from the skin of a copy you have and put the `icons` folder beside `flux.xex`:
+
+```bash
+python3 tools/extract_fsd_icons.py <FreeStyle>/Skins/Default.xzp icons
+```
+
+The pictures belong to their authors and are not part of this project.
 
 ## Your avatar
 
