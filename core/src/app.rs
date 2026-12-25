@@ -23,6 +23,8 @@ pub const HEIGHT: f32 = 720.0;
 const TOAST_SECONDS: f32 = 3.5;
 /// How often temperatures and the clock are read.
 const POLL_SECONDS: f32 = 5.0;
+/// How often it is checked who is signed in.
+const PROFILE_SECONDS: f32 = 1.0;
 /// Of the avatar on a selected card, in the 720p layout the themes draw in.
 const AVATAR_HEIGHT: u32 = 456;
 /// Chosen game folders, as many as their menu has room for.
@@ -84,7 +86,6 @@ pub enum Action {
     NextAccent,
     ToggleAvatar,
     SignIn,
-    ExportAvatar,
     NextRest,
     ToggleClock,
     Rescan,
@@ -117,6 +118,16 @@ pub enum Overlay {
 }
 
 /// Everything the themes draw from.
+/// What stands on the profile card.
+#[derive(Clone, Copy, Default)]
+pub enum Avatar {
+    #[default]
+    Loading,
+    /// Nobody is signed in, or the profile has no avatar.
+    Blank,
+    Ready(Picture),
+}
+
 pub struct Model {
     pub config: Config,
     pub games: Vec<Game>,
@@ -133,8 +144,7 @@ pub struct Model {
     pub gamerpic: Option<TextureId>,
     /// Pictures for the cards, if there are any.
     pub card_art: CardArt,
-    /// The exported avatar, once drawn.
-    pub avatar: Option<Picture>,
+    pub avatar: Avatar,
     pub clock: (u8, u8),
     /// Drives still to be scanned.
     pub scanning: Option<(Scanner, Vec<Volume>)>,
@@ -196,7 +206,6 @@ impl Model {
                     Action::NextRest,
                 ),
                 item(Icon::Clock, "Clock", if self.config.clock_24h { "24 hour" } else { "12 hour" }, Action::ToggleClock),
-                item(Icon::Person, "Export avatar data", "", Action::ExportAvatar),
             ],
             MenuKind::Appearance => vec![
                 item(Icon::Monitor, "Theme", self.config.theme.name(), Action::SwitchTheme),
@@ -298,9 +307,10 @@ pub struct App<P: Platform> {
     input: Input,
     /// Which set of card pictures is loaded: the grey one or not.
     card_art_grey: Option<bool>,
-    /// The avatar's files are still to be read.
-    avatar_pending: bool,
+    /// The avatar is still to be asked for.
+    avatar_wanted: bool,
     poll: f32,
+    profile_poll: f32,
 }
 
 impl<P: Platform> App<P> {
@@ -323,11 +333,11 @@ impl<P: Platform> App<P> {
             profile: None,
             gamerpic: None,
             card_art: CardArt::default(),
-            avatar: None,
+            avatar: Avatar::Loading,
             clock,
             scanning: None,
         };
-        let mut app = Self { platform, model, assets: Assets::new(store), art: Art::default(), input: Input::default(), card_art_grey: None, avatar_pending: true, poll: 0.0 };
+        let mut app = Self { platform, model, assets: Assets::new(store), art: Art::default(), input: Input::default(), card_art_grey: None, avatar_wanted: true, poll: 0.0, profile_poll: 0.0 };
         app.rescan();
         app.read_profile(store);
         app.load_card_art(store);
@@ -347,6 +357,8 @@ impl<P: Platform> App<P> {
             .as_ref()
             .and_then(|p| xbox360_image::decode(p.picture.as_deref()?).ok())
             .and_then(|image| store.create_texture(image).ok());
+        let name = |p: &Option<Profile>| p.as_ref().map(|p| p.name.clone());
+        self.avatar_wanted |= name(&profile) != name(&self.model.profile);
         self.model.profile = profile;
         true
     }
@@ -366,18 +378,33 @@ impl<P: Platform> App<P> {
         true
     }
 
-    /// Draws the avatar from the exported files, if there are any.
-    fn load_avatar(&mut self, store: &mut dyn TextureStore) {
-        self.avatar_pending = false;
-        if let Some(old) = self.model.avatar.take() {
+    fn set_avatar(&mut self, store: &mut dyn TextureStore, avatar: Avatar) {
+        if let Avatar::Ready(old) = std::mem::replace(&mut self.model.avatar, avatar) {
             let _ = store.destroy_texture(old.texture);
         }
-        let folder = self.platform.home_dir().join("avatar");
-        self.model.avatar = crate::avatar::load(&folder, AVATAR_HEIGHT).and_then(|image| {
+    }
+
+    /// Asks for the avatar of whoever has signed in, and takes it when it
+    /// arrives. True when what is shown changed.
+    fn update_avatar(&mut self, store: &mut dyn TextureStore) -> bool {
+        if !self.model.config.avatar {
+            return false;
+        }
+        let asked = std::mem::take(&mut self.avatar_wanted);
+        if asked {
+            self.set_avatar(store, Avatar::Loading);
+            self.platform.load_avatar(AVATAR_HEIGHT);
+        }
+        let Some(answer) = self.platform.avatar() else {
+            return asked;
+        };
+        let avatar = answer.and_then(|image| {
             let (width, height) = (image.width().get() as f32, image.height().get() as f32);
             let texture = store.create_texture(image).ok()?;
-            Some(Picture { texture, width, height })
+            Some(Avatar::Ready(Picture { texture, width, height }))
         });
+        self.set_avatar(store, avatar.unwrap_or(Avatar::Blank));
+        true
     }
 
     fn rescan(&mut self) {
@@ -507,13 +534,6 @@ impl<P: Platform> App<P> {
                     model.show(error);
                 }
             }
-            Action::ExportAvatar => match self.platform.export_avatar() {
-                Ok(message) => {
-                    model.show(message);
-                    self.avatar_pending = true;
-                }
-                Err(error) => model.show(format!("Avatar: {error}")),
-            },
             Action::NextRest => {
                 model.config.rest_after = match model.config.rest_after {
                     0 => 30,
@@ -676,11 +696,20 @@ impl<P: Platform> App<P> {
             }
         } else if self.load_card_art(store) {
             redraw = Redraw::Yes;
-        } else if self.avatar_pending && self.model.config.avatar {
-            self.load_avatar(store);
-            redraw = Redraw::Yes;
         } else if self.scan_step(store) || self.art.load_one(&self.model.games, store) {
             redraw = Redraw::Yes;
+        }
+
+        if self.update_avatar(store) {
+            redraw = Redraw::Yes;
+        }
+
+        self.profile_poll += dt;
+        if self.profile_poll >= PROFILE_SECONDS {
+            self.profile_poll = 0.0;
+            if self.read_profile(store) {
+                redraw = Redraw::Yes;
+            }
         }
 
         self.poll += dt;
@@ -689,9 +718,6 @@ impl<P: Platform> App<P> {
             let clock = self.platform.local_time();
             if clock != self.model.clock {
                 self.model.clock = clock;
-                redraw = Redraw::Yes;
-            }
-            if self.read_profile(store) {
                 redraw = Redraw::Yes;
             }
             if !self.model.resting() {

@@ -5,7 +5,7 @@
 use xbox360_draw::draw::TextureId;
 
 use crate::anim::Smooth;
-use crate::app::{Action, Filter, HEIGHT, MenuKind, Model, WIDTH};
+use crate::app::{Avatar, Action, Filter, HEIGHT, MenuKind, Model, WIDTH};
 use crate::art::{Art, Picture};
 use crate::assets::{Face, Icon};
 use crate::canvas::{Canvas, Color, Rect};
@@ -611,14 +611,19 @@ fn card_name<'a>(model: &'a Model, card: &'a Card) -> &'a str {
     }
 }
 
-/// The profile's avatar, or a silhouette until one has been exported. It
-/// stands in front of the profile card, whose rectangle and size these are,
-/// and keeps its place on it.
-fn avatar(canvas: &mut Canvas, picture: Option<Picture>, card: Rect, s: f32) {
+/// The profile's avatar, or the blank figure when there is none. It stands in
+/// front of the profile card, whose rectangle and size these are, and keeps
+/// its place on it.
+fn avatar(canvas: &mut Canvas, avatar: Avatar, blank: Option<Picture>, card: Rect, s: f32) {
     let x = card.x + card.w * 0.90;
     let feet = card.y + (CARD_ABOVE + AVATAR_DROP) * s;
     let shadow = |canvas: &mut Canvas, w: f32| {
         canvas.glow(x, feet - 8.0 * s, w, 40.0 * s, Color::BLACK.alpha(0.50));
+    };
+    let picture = match avatar {
+        Avatar::Loading => return,
+        Avatar::Blank => None,
+        Avatar::Ready(picture) => Some(picture),
     };
     match picture {
         Some(picture) => {
@@ -629,6 +634,13 @@ fn avatar(canvas: &mut Canvas, picture: Option<Picture>, card: Rect, s: f32) {
             let uv = [0.0, 1.0, 1.0, 0.78];
             canvas.image_part(mirror, picture.texture, uv, Color::WHITE.alpha(0.22), Color::WHITE.alpha(0.0));
             canvas.image(Rect::new(x - w / 2.0, feet - h, w, h), picture.texture, Color::WHITE);
+        }
+        None if blank.is_some() => {
+            // The dashboard's own figure, filled in with one dark colour.
+            let Some(blank) = blank else { return };
+            let (w, h) = (blank.width * s, blank.height * s);
+            shadow(canvas, w * 1.5);
+            canvas.image(Rect::new(x - w / 2.0, feet - h, w, h), blank.texture, Color::rgb(0x1e2b34));
         }
         None => {
             let size = 400.0 * s;
@@ -677,7 +689,7 @@ fn row(canvas: &mut Canvas, art: &mut Art, model: &Model, cards: &[Card], pos: f
                 action_card(canvas, art, model, card, rect, s);
                 // Drawn here, so that nearer cards pass in front of it.
                 if matches!(card, Card::Profile) && model.config.avatar {
-                    avatar(canvas, model.avatar, rect, s);
+                    avatar(canvas, model.avatar, model.card_art.get("AvatarSilhouette"), rect, s);
                 }
             }
         }

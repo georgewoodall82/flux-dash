@@ -32,6 +32,12 @@ const AMBIENT_SLEEP: Duration = Duration::from_millis(15);
 const STACK: usize = 1 << 20;
 /// Frames that needed drawing again that are noted in `boot.log`, at most.
 const REDRAWS_NOTED: u32 = 20;
+/// How often a frame goes out when nothing has changed. The console's own menus
+/// are drawn onto the title's frames, so some must always be coming.
+const KEEP_ALIVE: Duration = Duration::from_millis(250);
+/// Seconds after sign-in or the disc tray in which `boot.log` notes that the
+/// dashboard is still going.
+const WATCHED_SECONDS: u64 = 10;
 /// Games listed in `boot.log` after a scan, at most.
 const LOGGED_GAMES: usize = 60;
 /// The blue of the screen shown while starting: red in the low byte.
@@ -160,13 +166,21 @@ fn dashboard() -> Result<Leave, String> {
     log.line("first frame sent to the GPU");
     check_first_frame(&mut display, &mut log);
     // Shown again the way every later frame is, so that it surely arrives.
+    display.set_system_scalers(scaler_data::for_menus(width, height));
     let mut presenter = Presenter::new();
-    presenter.show(&mut display, &mut gpu, &list).map_err(|e| format!("frame: {e}"))?;
+    // While a menu is up: since when, the seconds noted and the frames sent.
+    let mut menu_since = (Instant::now(), 0, 0u32);
+    presenter.show(&mut display, &mut gpu, &list, false).map_err(|e| format!("frame: {e}"))?;
 
     let mut redraws_noted = 0;
     let mut last = Instant::now();
     let mut scanning = None;
     let mut scanned = false;
+    let mut menu_open = false;
+    let mut system_picture = None;
+    let mut sent = Instant::now();
+    // Since when the dashboard is being watched, and the seconds noted.
+    let mut watched: Option<(Instant, u64)> = None;
     loop {
         let now = Instant::now();
         // A long stall must not become a long jump.
@@ -201,14 +215,61 @@ fn dashboard() -> Result<Leave, String> {
         if let Some(leave) = app.platform.leave.take() {
             return Ok(leave);
         }
-        if redraw == Redraw::No {
+        // A menu of the console's needs every frame while it is up, and one
+        // more once it has gone.
+        let open = xbox360::xam::ui::is_ui_active();
+        let was_open = std::mem::replace(&mut menu_open, open);
+        if open != was_open {
+            log.line(if open { "a system menu opened" } else { "the system menu closed" });
+            menu_since = (now, 0, 0);
+        }
+        if open {
+            menu_since.2 += 1;
+            let seconds = menu_since.0.elapsed().as_secs();
+            if seconds > menu_since.1 && seconds <= 30 {
+                menu_since.1 = seconds;
+                let (behind, settled, strays) = presenter.menu_timing();
+                let (black, sampled) = display.black_in_system_picture();
+                log.line(&format!(
+                    "menu up {seconds} s: {} frames, {behind} draws behind, drawn {settled} times running, {strays} stray draws, menu picture {black} of {sampled} black, frame {} of 1024 written",
+                    menu_since.2,
+                    display.sample_shown()
+                ));
+            }
+        }
+        if std::mem::take(&mut app.platform.watch) {
+            watched = Some((now, 0));
+        }
+        if let Some((since, noted)) = &mut watched {
+            let seconds = since.elapsed().as_secs();
+            if seconds > *noted {
+                *noted = seconds;
+                log.line(&format!("still running after {seconds} s"));
+                if seconds >= WATCHED_SECONDS {
+                    watched = None;
+                }
+            }
+        }
+        if redraw == Redraw::No && !open && !was_open && sent.elapsed() < KEEP_ALIVE {
             std::thread::sleep(IDLE_SLEEP);
             continue;
         }
-        app.draw(&mut list, size.width, size.height);
+        if redraw != Redraw::No {
+            app.draw(&mut list, size.width, size.height);
+        }
+        sent = Instant::now();
         // Waits for the previous frame to reach the screen, which paces the
         // loop at the refresh rate.
-        let attempts = presenter.show(&mut display, &mut gpu, &list).map_err(|e| format!("frame: {e}"))?;
+        let attempts = presenter.show(&mut display, &mut gpu, &list, open).map_err(|e| format!("frame: {e}"))?;
+        let shown = display.system_picture();
+        if shown.map(|p| (p.address, p.width, p.height)) != system_picture.map(|p: xbox360_video::SystemPicture| (p.address, p.width, p.height)) {
+            system_picture = shown;
+            log_registers(&mut log, "shown");
+            log.line(&match shown {
+                Some(p) => format!("showing the system's picture: {:#x} (at {:#x}, writable {}), format {}, {}x{}", p.address, p.base, p.writable, p.format, p.width, p.height),
+                None => "showing the dashboard's own picture again".to_string(),
+            });
+        }
         if attempts > 1 && redraws_noted < REDRAWS_NOTED {
             redraws_noted += 1;
             log.line(&format!("a frame took {attempts} attempts"));

@@ -26,9 +26,16 @@ impl BootLog {
         Self(file)
     }
 
+    /// The file at its end: others may have added to it since the last line.
+    fn end(&mut self) -> Option<&mut File> {
+        let file = self.0.as_mut()?;
+        file.seek(SeekFrom::End(0)).ok()?;
+        Some(file)
+    }
+
     /// Adds many lines with one write to the drive.
     pub fn lines(&mut self, lines: &[String]) {
-        if let Some(file) = &mut self.0 {
+        if let Some(file) = self.end() {
             let _ = writeln!(file, "{}", lines.join("\n"));
             let _ = file.sync_all();
         }
@@ -37,7 +44,7 @@ impl BootLog {
     /// A drive that cannot be written to is no reason not to start.
     pub fn line(&mut self, text: &str) {
         println!("flux: {text}");
-        if let Some(file) = &mut self.0 {
+        if let Some(file) = self.end() {
             let _ = writeln!(file, "{text}");
             let _ = file.sync_all();
         }

@@ -10,8 +10,8 @@ use xbox360_draw::texture::TextureStore;
 
 use crate::art::Picture;
 
-const NAMES: [&str; 17] = [
-    "About", "Dvd", "Emulators", "FSDPlugIn", "Favs", "FileManager", "Homebrew", "KaiBuddy", "Nand",
+const NAMES: [&str; 18] = [
+    "AvatarSilhouette", "About", "Dvd", "Emulators", "FSDPlugIn", "Favs", "FileManager", "Homebrew", "KaiBuddy", "Nand",
     "RecentlyPlayed", "Settings", "Skins", "System", "XBLA", "Xbox1", "Xbox360", "XlinkKai",
 ];
 /// Larger files are not read: an icon is never this big.

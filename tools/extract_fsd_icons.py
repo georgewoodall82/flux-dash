@@ -21,6 +21,10 @@ NAMES = [
 ]
 # The size on a selected card at 1280x720.
 SIZE = (262, 297)
+# The blank figure for a profile without an avatar, and how tall the dashboard
+# draws it.
+SILHOUETTE = "Images\\Interface\\Dash Artwork\\AvatarSilhouette.png"
+SILHOUETTE_HEIGHT = 456
 # The skin's colour set for each folder written.
 SETS = {"": "Green", "grey": "LightGrey"}
 
@@ -46,15 +50,24 @@ def main():
         sys.exit(__doc__)
     files = entries(Path(sys.argv[1]).read_bytes())
     out = Path(sys.argv[2])
+    if SILHOUETTE not in files:
+        sys.exit(f"the skin has no {SILHOUETTE}")
+    # Its outline only, in white: the theme colours it.
+    alpha = Image.open(io.BytesIO(files[SILHOUETTE])).convert("RGBA").getchannel("A")
+    alpha = alpha.crop(alpha.point(lambda a: 255 if a > 16 else 0).getbbox())
+    width = round(alpha.width * SILHOUETTE_HEIGHT / alpha.height)
+    figure = Image.new("RGBA", (width, SILHOUETTE_HEIGHT), "white")
+    figure.putalpha(alpha.resize(figure.size, Image.LANCZOS))
     for folder, colour in SETS.items():
         (out / folder).mkdir(parents=True, exist_ok=True)
+        figure.save(out / folder / "AvatarSilhouette.png", optimize=True)
         for name in NAMES:
             entry = f"Images\\Interface\\Content Tabs\\ContentTabData\\Visuals\\{colour}\\Icons\\{name}.png"
             if entry not in files:
                 sys.exit(f"the skin has no {entry}")
             image = Image.open(io.BytesIO(files[entry])).convert("RGBA")
             image.resize(SIZE, Image.LANCZOS).save(out / folder / f"{name}.png", optimize=True)
-    print(f"{len(NAMES) * len(SETS)} pictures in {out}")
+    print(f"{(len(NAMES) + 1) * len(SETS)} pictures in {out}")
 
 
 if __name__ == "__main__":

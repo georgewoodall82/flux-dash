@@ -82,13 +82,13 @@ Emulators, Favourites, Recently Played), the disc, the file manager, Coverflow
 and settings. A opens a library; B returns.
 
 The profile card shows your gamertag, gamerscore and gamer picture, or signs
-you in. Your Xbox avatar stands on that card and moves with it, once it
-has been exported; until then there is a silhouette.
+you in. Your Xbox avatar stands on that card and moves with it; with nobody
+signed in, or for a profile without one, a blank figure stands there.
 
 ## Card pictures
 
-The cards draw plain icons of their own. To use FreeStyle Dash 3's, make them
-from the skin of a copy you have and put the `icons` folder beside `flux.xex`:
+The cards draw plain icons of their own. To use FreeStyle Dash 3's, and the
+console's own blank avatar figure, make them from the skin of a copy you have and put the `icons` folder beside `flux.xex`:
 
 ```bash
 python3 tools/extract_fsd_icons.py <FreeStyle>/Skins/Default.xzp icons
@@ -98,16 +98,16 @@ The pictures belong to their authors and are not part of this project.
 
 ## Your avatar
 
-Sign in, then Start, Settings, **Export avatar data**. It writes an `avatar`
-folder beside the dashboard (`log.txt`, `metadata.bin`, `assets.bin`,
-`gpu.bin`, `info.txt`), and the dashboard draws the figure from those files,
-then and at every later start. Export again after changing your avatar.
+The avatar of the signed-in profile is loaded through the console's avatar
+system, then posed and drawn once on the CPU, on a core of its own. It does
+not move. The picture is kept in `avatar.cache` beside the dashboard, so later
+starts only read it until you change your avatar. `boot.log` says which
+happened and how long it took.
 
-The figure is posed and drawn once on the CPU, and does not move. Of the
-features drawn over the face, only eyebrows, eyes and mouth are handled: facial
-hair, face paint and the like are left out. It has been tried with one avatar.
-
-If the console stops during an export, the last line of `log.txt` says where.
+Of the features drawn over the face, only eyebrows, eyes and mouth are
+handled: facial hair, face paint and the like are left out. It has been tried
+with one avatar. The `ABadAvatar` profile's is never loaded, as loading it is
+how that exploit runs.
 
 ## Where games are found
 
@@ -148,11 +148,20 @@ never shown ahead of each real one, then checking that the real one arrived.
 If `boot.log` says "a frame took 2 attempts" or more, the workaround is
 slipping.
 
+The console's own menus (the guide, sign-in) are drawn by the same chip, when a
+frame is flipped, into a smaller picture of the system's. While one is up, the
+plain frames go behind the real one instead, into the other buffer, so that the
+menu lands on the good turn without the real frame being wiped, and the screen
+is scaled for that picture's size. A picture newly handed over still shows the
+last menu, so the dashboard stays on screen until it has been drawn again. Only 852x480 is known,
+seen on a 1080p console.
+
 ## Running cool
 
 The screen is redrawn only when something changes, so it sits still until you
-press something. How much this lowers your console's temperature has not been
-measured.
+press something. The last picture is still sent four times a second, so that the
+console's menus have something to be drawn onto. How much this lowers your
+console's temperature has not been measured.
 
 ## Not done yet
 

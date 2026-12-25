@@ -18,13 +18,15 @@ from ppcrun import BASE, Machine, single
 
 SCALER_ROUTINE = BASE + 0x1BEE58
 SOURCE = (1280, 720)
+# The size of the picture the console draws its menus into, seen at 1080p.
+MENU_SOURCE = (852, 480)
 # Output width, height, refresh rate, video standard and pixel clock in MHz,
 # as VdQueryVideoMode gives them. All widescreen and progressive.
 MODES = [(1920, 1080, 59.94, 3, 148), (1280, 720, 59.94, 1, 74)]
 GPU_CLOCK_MHZ = 500
 
 
-def run(image, listing, mode):
+def run(image, listing, mode, source):
     width, height, refresh, standard, pixel_clock = mode
     machine = Machine(image, listing)
     stack = 0x70000000
@@ -106,14 +108,14 @@ def run(image, listing, mode):
         BASE + 0x1B1678: reserve,
         BASE + 0x1B1438: reserve,
     }
-    machine.call(SCALER_ROUTINE, device, SOURCE[0], SOURCE[1], scratch + 0x100, 0)
+    machine.call(SCALER_ROUTINE, device, source[0], source[1], scratch + 0x100, 0)
     return captured
 
 
-def check(got, mode):
+def check(got, mode, source_size):
     """The two scale steps, 8.24 fixed point, must be source over output."""
     word = lambda at: int.from_bytes(got['parameters'][at:at + 4], 'big')
-    for axis, at, source, output in (('horizontal', 0x560, SOURCE[0], mode[0]), ('vertical', 0x570, SOURCE[1], mode[1])):
+    for axis, at, source, output in (('horizontal', 0x560, source_size[0], mode[0]), ('vertical', 0x570, source_size[1], mode[1])):
         expected = source / output * (1 << 24)
         if abs(word(at) - expected) > 64:
             sys.exit(f'{mode[0]}x{mode[1]}: {axis} scale step is {word(at):#x}, not about {round(expected):#x}')
@@ -130,11 +132,12 @@ def main():
         '',
     ]
     names = []
-    for mode in MODES:
-        got = run(image, listing, mode)
-        check(got, mode)
-        name = f'OUTPUT_{mode[0]}X{mode[1]}'
-        names.append(((mode[0], mode[1]), name))
+    for mode, kind, source in ((mode, kind, source) for mode in MODES for kind, source in (('OUTPUT', SOURCE), ('MENU', MENU_SOURCE))):
+        got = run(image, listing, mode, source)
+        check(got, mode, source)
+        name = f'{kind}_{mode[0]}X{mode[1]}'
+        if kind == 'OUTPUT':
+            names.append(((mode[0], mode[1]), name))
         print(name, {k: (hex(v) if isinstance(v, int) else v[:16].hex()) for k, v in got.items()})
         words = lambda b: ', '.join(f'0x{int.from_bytes(b[i:i + 4], "big"):08x}' for i in range(0, len(b), 4))
         lines.append(f'static {name}: Scaler = Scaler {{')
@@ -150,6 +153,18 @@ def main():
     for (w, h), name in names:
         lines.append(f'        ({w}, {h}) => Some(&{name}),')
     lines.append('        _ => None,')
+    lines.append('    }')
+    lines.append('}')
+    lines.append('')
+    for (w, h), _ in names:
+        lines.append(f'static MENUS_{w}X{h}: [&Scaler; 1] = [&MENU_{w}X{h}];')
+    lines.append('')
+    lines.append('/// The set-ups for the pictures of the console\'s menus on that output.')
+    lines.append('pub fn for_menus(width: u32, height: u32) -> &\'static [&\'static Scaler] {')
+    lines.append('    match (width, height) {')
+    for (w, h), _ in names:
+        lines.append(f'        ({w}, {h}) => &MENUS_{w}X{h},')
+    lines.append('        _ => &[],')
     lines.append('    }')
     lines.append('}')
     out = Path(__file__).resolve().parent.parent / 'console/src/scaler_data.rs'

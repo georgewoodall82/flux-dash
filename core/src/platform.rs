@@ -1,6 +1,7 @@
 //! What the dashboard needs from the machine beyond files and sockets, which
 //! it reaches through the standard library.
 
+use xbox360_draw::image::Image;
 use std::path::{Path, PathBuf};
 
 /// A storage device.
@@ -80,9 +81,13 @@ pub trait Platform {
     /// Opens the console's sign-in screen.
     fn sign_in(&mut self) -> Result<(), String>;
 
-    /// Saves the signed-in profile's avatar, as the console loads it, to
-    /// files. Returns what to tell the user.
-    fn export_avatar(&mut self) -> Result<String, String>;
+    /// Starts on a picture of the signed-in profile's avatar, `height` pixels
+    /// tall, without waiting for it: `avatar` gives the answer.
+    fn load_avatar(&mut self, height: u32);
+
+    /// The answer to the last `load_avatar`, given once: `Some(None)` when
+    /// there is no avatar to show.
+    fn avatar(&mut self) -> Option<Option<Image>>;
 
     /// Hour (0-23) and minute.
     fn local_time(&self) -> (u8, u8);

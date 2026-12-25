@@ -1,5 +1,6 @@
 //! The console as `flux_core` sees it.
 
+use crate::bootlog::BootLog;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
@@ -8,8 +9,10 @@ use flux_core::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Tempe
 use xbox360::sys::xam::{self, UserIndex, XnCaller};
 use xbox360::sys::xboxkrnl::{self, FirmwareRequest};
 use xbox360::xam::user::{self, SigninKind};
+use xbox360_draw::image::Image;
 
-use crate::{avatar, profile};
+use crate::avatar::Avatars;
+use crate::profile;
 
 /// The drives looked at, by kernel object name.
 const DRIVES: [(&str, &str); 5] = [
@@ -64,12 +67,17 @@ fn space(root: &str) -> Option<(u64, u64)> {
     Some((size.total_allocation_units * unit, size.available_allocation_units * unit))
 }
 
-/// The path as the loader takes it.
 /// The first controller slot with a profile.
 fn signed_in() -> Option<UserIndex> {
     [UserIndex::User0, UserIndex::User1, UserIndex::User2, UserIndex::User3].into_iter().find(|&slot| {
         matches!(user::signin_state(slot).kind(), Some(SigninKind::SignedInLocally | SigninKind::SignedInToLive))
     })
+}
+
+/// The profile that the Bad Avatar exploit uses: loading its avatar is how
+/// the exploit runs, so it is left alone.
+fn booby_trapped(slot: UserIndex) -> bool {
+    user::gamertag(slot).is_ok_and(|tag| String::from_utf16_lossy(tag.units()) == "ABadAvatar")
 }
 
 fn c_path(text: &str) -> Result<CString, String> {
@@ -91,16 +99,20 @@ fn loader_path(text: &str) -> Result<CString, String> {
     }
 }
 
-#[derive(Default)]
 pub struct Console {
     pub leave: Option<Leave>,
+    /// Set when something was asked of the console that `boot.log` should
+    /// follow.
+    pub watch: bool,
     /// The last profile read, by XUID: reading it again is not free.
     profile: Option<(u64, Profile)>,
+    avatars: Avatars,
 }
 
 impl Console {
     pub fn new() -> Self {
-        Self::default()
+        let avatars = Avatars::new(Path::new(HOME).join("avatar.cache"));
+        Self { leave: None, watch: false, profile: None, avatars }
     }
 }
 
@@ -147,8 +159,11 @@ impl Platform for Console {
     }
 
     fn set_tray(&mut self, open: bool) -> Result<(), String> {
+        self.watch = true;
+        BootLog::append().line(if open { "opening the disc tray" } else { "closing the disc tray" });
         // SAFETY: takes no pointers.
         unsafe { xboxkrnl::HalOpenCloseODDTray(u32::from(open)) };
+        BootLog::append().line("the disc tray call returned");
         Ok(())
     }
 
@@ -194,14 +209,20 @@ impl Platform for Console {
     }
 
     fn sign_in(&mut self) -> Result<(), String> {
-        xbox360::xam::ui::show_signin(1, xam::SigninFlags::from_bits_retain(0))
+        self.watch = true;
+        BootLog::append().line("asking for the sign-in screen");
+        let asked = xbox360::xam::ui::show_signin(1, xam::SigninFlags::from_bits_retain(0));
+        BootLog::append().line(&format!("the sign-in call returned {}", asked.as_ref().map_or_else(|e| e.code(), |()| 0)));
+        asked
             .map_err(|e| format!("The sign-in screen did not open (error {})", e.code()))
     }
 
-    fn export_avatar(&mut self) -> Result<String, String> {
-        let slot = signed_in().ok_or("Sign in first")?;
-        avatar::export(slot, &self.home_dir().join("avatar"))?;
-        Ok("Avatar saved in the dashboard's avatar folder".into())
+    fn load_avatar(&mut self, height: u32) {
+        self.avatars.request(signed_in().filter(|&slot| !booby_trapped(slot)), height);
+    }
+
+    fn avatar(&mut self) -> Option<Option<Image>> {
+        self.avatars.answer()
     }
 
     fn local_time(&self) -> (u8, u8) {

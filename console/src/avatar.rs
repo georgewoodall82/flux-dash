@@ -1,22 +1,28 @@
-//! Loading the signed-in profile's Xbox avatar and saving what the console
-//! hands back, which `flux_core::avatar` draws.
+//! Loading the signed-in profile's Xbox avatar and drawing it, on a thread of
+//! its own so that the dashboard does not wait.
 //!
 //! The start-up values and the five texture callbacks are the ones the
 //! console's own dashboard passes.
 //!
 //! The avatar system is started once and left running, and the memory it was
-//! given is never taken back: freeing the buffers and shutting it down after
-//! an export crashed the console.
+//! given is never taken back: freeing the buffers and shutting it down crashed
+//! the console. The buffers are used again for the next avatar.
+//!
+//! The finished picture is kept in a file with the description of the avatar
+//! it shows. While that stays the same, the next start only reads the file.
 
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use flux_core::avatar::{self, Export};
 use flux_core::xenos::{self, Texture};
 use xbox360::sys::xam::{self, Overlapped, UserIndex};
-use xbox360::sys::xboxkrnl::{self, PageProtection};
+use xbox360::sys::xboxkrnl::{self, Kthread, PageProtection};
+use xbox360_draw::image::Image;
+
+use crate::bootlog::BootLog;
 
 const VERSION: u32 = 4;
 const COORDINATE_SYSTEM: u32 = 1;
@@ -28,16 +34,11 @@ const METADATA_BYTES: u32 = 1000;
 const PENDING: u32 = 997;
 /// Far more than an avatar needs; guards against a nonsense size.
 const SIZE_LIMIT: u32 = 64 << 20;
-
-/// How often the system called back, for the log: the callbacks run on its
-/// threads, where writing a file is not safe.
-static CALLS: AtomicU32 = AtomicU32::new(0);
-/// The avatar system is running.
-static STARTED: AtomicBool = AtomicBool::new(false);
-
-fn record() {
-    CALLS.fetch_add(1, Ordering::Relaxed);
-}
+/// Far more than a cached picture takes.
+const CACHE_LIMIT: u64 = 4 << 20;
+/// A core the dashboard is not drawing on.
+const PROCESSOR_MASK: u32 = 1 << 2;
+const STACK: usize = 512 << 10;
 
 extern "C" fn tile(
     format: u32,
@@ -49,7 +50,6 @@ extern "C" fn tile(
     source: *const u8,
     destination: *mut u8,
 ) -> u32 {
-    record();
     let Some(texture) = Texture::new(format | xenos::TILED, width, height) else { return 0 };
     if texture.required_bytes(level) > capacity || source.is_null() || destination.is_null() {
         return 0;
@@ -70,7 +70,6 @@ extern "C" fn untile(
     source: *const u8,
     destination: *mut u8,
 ) -> u32 {
-    record();
     // The destination is the linear form; the source is tiled.
     let (Some(linear), Some(tiled)) =
         (Texture::new(format & !xenos::TILED, width, height), Texture::new(format | xenos::TILED, width, height))
@@ -94,7 +93,6 @@ extern "C" fn level_info(
     row_pitch: *mut u32,
     rows: *mut u32,
 ) {
-    record();
     let info = Texture::new(format, width, height).map_or((0, 0, 0), |t| t.level_info(level));
     for (to, value) in [(row_bytes, info.0), (row_pitch, info.1), (rows, info.2)] {
         if !to.is_null() {
@@ -105,12 +103,10 @@ extern "C" fn level_info(
 }
 
 extern "C" fn mip_bytes(format: u32, width: u32, height: u32, levels: u32) -> u32 {
-    record();
     Texture::new(format, width, height).map_or(0, |t| t.mip_bytes(levels))
 }
 
 extern "C" fn mip_offset(format: u32, width: u32, height: u32, level: u32) -> u32 {
-    record();
     Texture::new(format, width, height).map_or(0, |t| t.mip_offset(level))
 }
 
@@ -137,9 +133,23 @@ impl Physical {
         if address == 0 {
             return Err(format!("out of memory for {size} bytes"));
         }
+        let new = Self { address, size };
+        new.clear();
+        Ok(new)
+    }
+
+    /// The buffer in `slot`, emptied, if it holds `size` bytes, or a new one.
+    fn reuse(slot: &mut Option<Self>, size: u32) -> Result<&Self, String> {
+        match slot {
+            Some(old) if old.size >= size => old.clear(),
+            _ => *slot = Some(Self::new(size)?),
+        }
+        slot.as_ref().ok_or_else(|| "no buffer".to_string())
+    }
+
+    fn clear(&self) {
         // SAFETY: the allocation is `size` writable bytes.
-        unsafe { core::ptr::write_bytes(address as usize as *mut u8, 0, size as usize) };
-        Ok(Self { address, size })
+        unsafe { core::ptr::write_bytes(self.pointer(), 0, self.size as usize) };
     }
 
     fn pointer(&self) -> *mut u8 {
@@ -152,23 +162,14 @@ impl Physical {
     }
 }
 
-/// The log is flushed line by line: if the console stops, the last line says
-/// where.
-struct Log(File);
-
-impl Log {
-    fn line(&mut self, text: &str) {
-        let _ = writeln!(self.0, "{text}");
-        let _ = self.0.sync_all();
-        println!("flux: avatar: {text}");
-    }
-}
-
-/// Waits for an overlapped call, so that its buffers stay alive for it.
-fn finish(status: u32, overlapped: Box<Overlapped>, log: &mut Log) -> Result<(), String> {
-    if status != PENDING {
-        log.line(&format!("returned {status:#x}"));
-        return if status == 0 { Ok(()) } else { Err(format!("error {status:#x}")) };
+/// Waits for an overlapped call, so that its buffers are filled before they
+/// are read and stay alive until then.
+///
+/// These calls answer 0 once the work is only queued: the dashboard's own
+/// library turns any answer that is not negative into "pending" and waits.
+fn finish(status: u32, overlapped: Box<Overlapped>) -> Result<(), String> {
+    if (status as i32) < 0 {
+        return Err(format!("error {status:#x}"));
     }
     let started = Instant::now();
     let pointer: *const Overlapped = &*overlapped;
@@ -179,13 +180,11 @@ fn finish(status: u32, overlapped: Box<Overlapped>, log: &mut Log) -> Result<(),
         if result != PENDING {
             // SAFETY: the seventh word is the extended error.
             let extended = unsafe { core::ptr::read_volatile(pointer.cast::<u32>().add(6)) };
-            log.line(&format!("completed with {result:#x}, extended {extended:#x}"));
             return if result == 0 { Ok(()) } else { Err(format!("error {result:#x} ({extended:#x})")) };
         }
         if started.elapsed() > Duration::from_secs(20) {
             // The system may still write to it.
             Box::leak(overlapped);
-            log.line("no answer after 20 seconds");
             return Err("the console did not answer".into());
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -201,83 +200,161 @@ fn pending() -> Box<Overlapped> {
     overlapped
 }
 
-/// Loads the avatar of the profile in `slot` and saves it under `folder`.
-pub fn export(slot: UserIndex, folder: &Path) -> Result<(), String> {
-    fs::create_dir_all(folder).map_err(|e| format!("the folder could not be made: {e}"))?;
-    let mut log = Log(File::create(folder.join("log.txt")).map_err(|e| format!("the log could not be made: {e}"))?);
-    let outcome = load(slot, folder, &mut log);
-    if let Err(error) = &outcome {
-        log.line(&format!("stopped: {error}"));
-    }
-    outcome
+struct Request {
+    number: u32,
+    slot: UserIndex,
+    height: u32,
 }
 
-fn load(slot: UserIndex, folder: &Path, log: &mut Log) -> Result<(), String> {
-    CALLS.store(0, Ordering::Relaxed);
-    if !STARTED.load(Ordering::Relaxed) {
-        start(log)?;
-        STARTED.store(true, Ordering::Relaxed);
-    }
-    let outcome = fetch(slot, folder, log);
-    log.line(&format!("texture calls: {}", CALLS.load(Ordering::Relaxed)));
-    outcome
+/// An answer, with the number of the request it is to.
+type Answer = (u32, Option<Image>);
+
+/// The thread that loads avatars, started when the first is asked for.
+pub struct Avatars {
+    cache: PathBuf,
+    worker: Option<(Sender<Request>, Receiver<Answer>)>,
+    /// The request whose answer is wanted.
+    number: u32,
+    /// The answer is known to be that there is no avatar.
+    none: bool,
 }
 
-fn start(log: &mut Log) -> Result<(), String> {
+impl Avatars {
+    /// `cache` is where the drawn picture is kept.
+    pub fn new(cache: PathBuf) -> Self {
+        Self { cache, worker: None, number: 0, none: false }
+    }
+
+    /// Asks for the avatar of the profile in `slot`, `height` pixels tall.
+    pub fn request(&mut self, slot: Option<UserIndex>, height: u32) {
+        self.number += 1;
+        self.none = slot.is_none();
+        let Some(slot) = slot else { return };
+        if self.worker.is_none() {
+            let (requests, wanted) = mpsc::channel();
+            let (answers, given) = mpsc::channel();
+            let cache = self.cache.clone();
+            let started = std::thread::Builder::new().stack_size(STACK).spawn(move || work(&cache, &wanted, &answers));
+            match started {
+                Ok(_) => self.worker = Some((requests, given)),
+                Err(error) => BootLog::append().line(&format!("avatar: no thread: {error}")),
+            }
+        }
+        let request = Request { number: self.number, slot, height };
+        self.none = !self.worker.as_ref().is_some_and(|(requests, _)| requests.send(request).is_ok());
+    }
+
+    /// The answer to the last request, once: `Some(None)` for no avatar.
+    pub fn answer(&mut self) -> Option<Option<Image>> {
+        if std::mem::take(&mut self.none) {
+            return Some(None);
+        }
+        let (_, answers) = self.worker.as_ref()?;
+        answers.try_iter().find_map(|(number, image)| (number == self.number).then_some(image))
+    }
+}
+
+fn work(cache: &Path, requests: &Receiver<Request>, answers: &Sender<Answer>) {
+    // Drawing takes a while: on a core of its own it does not slow the frames.
+    let thread = xbox360::thread::current_object().raw() as usize as *mut Kthread;
+    let mut previous = 0u32;
+    // SAFETY: this thread's own object, and a live local.
+    let _ = unsafe { xboxkrnl::KeSetAffinityThread(thread, PROCESSOR_MASK, &mut previous) };
+
+    let mut system = System::default();
+    while let Ok(mut request) = requests.recv() {
+        // Only the latest is wanted.
+        while let Ok(newer) = requests.try_recv() {
+            request = newer;
+        }
+        let started = Instant::now();
+        let (image, how) = match system.picture(request.slot, request.height, cache) {
+            Ok((image, how)) => (Some(image), how.to_string()),
+            Err(error) => (None, format!("none: {error}")),
+        };
+        BootLog::append().line(&format!("avatar: {how}, after {} ms", started.elapsed().as_millis()));
+        if answers.send((request.number, image)).is_err() {
+            break;
+        }
+    }
+}
+
+/// The avatar system, and the buffers it fills.
+#[derive(Default)]
+struct System {
+    /// How starting it went: it is tried once.
+    started: Option<Result<(), String>>,
+    metadata: Option<Physical>,
+    assets: Option<Physical>,
+    gpu: Option<Physical>,
+}
+
+impl System {
+    /// The avatar of the profile in `slot`, and where the picture came from.
+    fn picture(&mut self, slot: UserIndex, height: u32, cache: &Path) -> Result<(Image, &'static str), String> {
+        self.started.get_or_insert_with(start).clone()?;
+        let metadata = Physical::reuse(&mut self.metadata, METADATA_BYTES)?;
+        let mut overlapped = pending();
+        // SAFETY: the buffer is 1000 bytes, and it and the overlapped live
+        // until the call is finished.
+        let status = unsafe { xam::XamAvatarGetMetadataLocalUser(slot as u32, metadata.pointer(), &mut *overlapped) };
+        finish(status, overlapped).map_err(|e| format!("its description: {e}"))?;
+        BootLog::append().line(&format!("avatar: description read (the call answered {status:#x})"));
+        let key = &metadata.bytes()[..METADATA_BYTES as usize];
+        if key.iter().all(|&byte| byte == 0) {
+            return Err("the profile has no avatar".into());
+        }
+        let kept = fs::metadata(cache)
+            .ok()
+            .filter(|file| file.len() <= CACHE_LIMIT)
+            .and_then(|_| avatar::from_cache(&fs::read(cache).ok()?, key, height));
+        if let Some(image) = kept {
+            return Ok((image, "read from the file"));
+        }
+
+        let (mut cpu_size, mut gpu_size) = (0u32, 0u32);
+        // SAFETY: both pointers are to locals.
+        let status = unsafe { xam::XamAvatarGetAssetsResultSize(COMPONENTS, &mut cpu_size, &mut gpu_size) };
+        if status < 0 {
+            return Err(format!("the sizes were not given ({status:#x})"));
+        }
+        let assets = Physical::reuse(&mut self.assets, cpu_size)?;
+        let gpu = Physical::reuse(&mut self.gpu, gpu_size)?;
+        BootLog::append().line("avatar: asking for its models");
+        let mut overlapped = pending();
+        // SAFETY: the buffers have the sizes asked for and, with the
+        // overlapped, live until the call is finished.
+        let status = unsafe {
+            xam::XamAvatarGetAssets(metadata.pointer(), COMPONENTS, 0, assets.pointer(), gpu.pointer(), &mut *overlapped)
+        };
+        if let Err(error) = finish(status, overlapped) {
+            // The system may not be done with them.
+            (self.assets, self.gpu) = (None, None);
+            return Err(format!("its models: {error}"));
+        }
+        BootLog::append().line("avatar: drawing");
+        let loaded = Export { assets: assets.bytes(), assets_base: assets.address, gpu: gpu.bytes(), gpu_base: gpu.address };
+        let image = avatar::render(&loaded, height).ok_or("it could not be drawn")?;
+        if let Err(error) = fs::write(cache, avatar::to_cache(key, &image)) {
+            BootLog::append().line(&format!("avatar: not kept: {error}"));
+        }
+        Ok((image, "drawn"))
+    }
+}
+
+fn start() -> Result<(), String> {
     let work = Physical::new(WORK_BYTES)?;
     // The system keeps the table of functions.
     let functions: &'static [unsafe extern "C" fn(); 5] =
         Box::leak(Box::new([tile_entry, untile_entry, level_info_entry, mip_bytes_entry, mip_offset_entry]));
-    log.line("XamAvatarInitialize");
+    BootLog::append().line("avatar: starting the system");
     // SAFETY: the functions have the signatures the system calls, and they
     // and the work buffer are there for as long as the program runs.
     let status = unsafe {
         xam::XamAvatarInitialize(VERSION, COORDINATE_SYSTEM, PROCESSOR, functions.as_ptr(), work.pointer(), WORK_BYTES)
     };
-    log.line(&format!("returned {status:#x}"));
     if status < 0 {
         return Err(format!("the avatar system did not start ({status:#x})"));
     }
-    Ok(())
-}
-
-fn fetch(slot: UserIndex, folder: &Path, log: &mut Log) -> Result<(), String> {
-    let save = |name: &str, bytes: &[u8]| {
-        fs::write(folder.join(name), bytes).map_err(|e| format!("{name} could not be written: {e}"))
-    };
-
-    let metadata = Physical::new(METADATA_BYTES)?;
-    log.line("XamAvatarGetMetadataLocalUser");
-    let mut overlapped = pending();
-    // SAFETY: the buffer is 1000 bytes, and it and the overlapped live until
-    // the call is finished.
-    let status = unsafe { xam::XamAvatarGetMetadataLocalUser(slot as u32, metadata.pointer(), &mut *overlapped) };
-    finish(status, overlapped, log)?;
-    save("metadata.bin", metadata.bytes())?;
-
-    let (mut cpu_size, mut gpu_size) = (0u32, 0u32);
-    log.line("XamAvatarGetAssetsResultSize");
-    // SAFETY: both pointers are to locals.
-    let status = unsafe { xam::XamAvatarGetAssetsResultSize(COMPONENTS, &mut cpu_size, &mut gpu_size) };
-    log.line(&format!("returned {status:#x}: {cpu_size} and {gpu_size} bytes"));
-    if status < 0 {
-        return Err(format!("the sizes were not given ({status:#x})"));
-    }
-
-    let result = Physical::new(cpu_size)?;
-    let gpu = Physical::new(gpu_size)?;
-    log.line("XamAvatarGetAssets");
-    let mut overlapped = pending();
-    // SAFETY: the buffers have the sizes asked for and, with the overlapped,
-    // live until the call is finished.
-    let status = unsafe {
-        xam::XamAvatarGetAssets(metadata.pointer(), COMPONENTS, 0, result.pointer(), gpu.pointer(), &mut *overlapped)
-    };
-    finish(status, overlapped, log)?;
-    // The addresses, to follow the pointers inside on another machine.
-    save("info.txt", format!("result={:#x} {cpu_size}\ngpu={:#x} {gpu_size}\n", result.address, gpu.address).as_bytes())?;
-    save("assets.bin", result.bytes())?;
-    save("gpu.bin", gpu.bytes())?;
-    log.line("saved");
     Ok(())
 }

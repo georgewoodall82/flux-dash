@@ -1,10 +1,11 @@
-//! The profile's avatar, drawn once into a picture from the files that
-//! "Export avatar data" leaves in the dashboard's folder.
+//! The profile's avatar, drawn once into a picture from what the console's
+//! avatar system loads.
 //!
-//! The files are the two buffers the console's avatar system filled, as they
-//! were in memory, and the addresses they were at (`info.txt`). `assets.bin`
+//! That is two buffers and the addresses they are at. The first ("assets")
 //! holds the skeleton and, for each of the avatar's models, its textures,
-//! colours and draw calls. `gpu.bin` holds the vertices, indices and texels.
+//! colours and draw calls. The second ("gpu") holds the vertices, indices and
+//! texels. The preview reads them from files: `assets.bin`, `gpu.bin` and,
+//! for the addresses, `info.txt`.
 //!
 //! The models come in a bind pose with the arms out, so they are posed here
 //! and then rasterized on the CPU. That takes a moment once and nothing
@@ -104,7 +105,7 @@ fn rotation(axis: Axis, degrees: f32) -> Matrix {
     }
 }
 
-/// The exported buffers. Every read is checked, so that a file that is cut
+/// The loaded buffers. Every read is checked, so that a file that is cut
 /// short or laid out differently gives no picture instead of a crash.
 pub struct Export<'a> {
     pub assets: &'a [u8],
@@ -646,6 +647,40 @@ pub fn load(folder: &Path, height: u32) -> Option<Image> {
     render(&export, height)
 }
 
+/// Changes when an older cached picture no longer shows what `render` draws.
+const CACHE_MAGIC: &[u8; 8] = b"FLUXAV01";
+
+/// A drawn avatar as a file, so the next start need not draw it again. `key`
+/// says which avatar it is.
+pub fn to_cache(key: &[u8], image: &Image) -> Vec<u8> {
+    let sizes = [key.len() as u32, image.width().get(), image.height().get()];
+    let mut file = CACHE_MAGIC.to_vec();
+    file.extend(sizes.iter().flat_map(|n| n.to_be_bytes()));
+    file.extend_from_slice(key);
+    file.extend(image.pixels().iter().flat_map(|p| p.0.to_be_bytes()));
+    file
+}
+
+/// The picture in `file`, if it is of the avatar `key` and `height` tall.
+pub fn from_cache(file: &[u8], key: &[u8], height: u32) -> Option<Image> {
+    let rest = file.strip_prefix(CACHE_MAGIC)?;
+    let size = |at| bytes(rest, at).map(u32::from_be_bytes);
+    let (length, width) = (size(0)? as usize, size(4)?);
+    if size(8)? != height || width > 2 * height {
+        return None;
+    }
+    let rest = rest.get(12..)?;
+    if rest.get(..length)? != key {
+        return None;
+    }
+    let pixels = &rest[length..];
+    if pixels.len() != width as usize * height as usize * 4 {
+        return None;
+    }
+    let pixels = pixels.chunks_exact(4).map(|p| Rgba8(u32::from_be_bytes([p[0], p[1], p[2], p[3]]))).collect();
+    Image::new(NonZeroU32::new(width)?, NonZeroU32::new(height)?, pixels).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,6 +699,18 @@ mod tests {
         assert_eq!(half(0x3800), 0.5);
         assert_eq!(half(0xC000), -2.0);
         assert_eq!(half(0), 0.0);
+    }
+
+    #[test]
+    fn a_cached_picture_comes_back_only_for_its_own_avatar() {
+        let pixels = vec![Rgba8(1), Rgba8(2), Rgba8(3), Rgba8(4), Rgba8(5), Rgba8(6)];
+        let image = Image::new(NonZeroU32::new(2).unwrap(), NonZeroU32::new(3).unwrap(), pixels).unwrap();
+        let file = to_cache(b"mine", &image);
+        assert_eq!(from_cache(&file, b"mine", 3).unwrap().pixels(), image.pixels());
+        assert!(from_cache(&file, b"other", 3).is_none());
+        assert!(from_cache(&file, b"mine", 4).is_none());
+        assert!(from_cache(&file[..file.len() - 1], b"mine", 3).is_none());
+        assert!(from_cache(&file[..10], b"mine", 3).is_none());
     }
 
     #[test]

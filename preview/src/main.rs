@@ -8,10 +8,12 @@ use flux_core::input::{PadState, pad};
 use flux_core::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Temperatures, Volume};
 use flux_core::{App, Redraw};
 use xbox360_draw::draw::{DrawList, Rgba8};
+use xbox360_draw::image::Image;
 use xbox360_raster::{RenderTarget, SoftwareRenderer};
 
 struct Host {
     root: PathBuf,
+    avatar: Option<Option<Image>>,
 }
 
 impl Platform for Host {
@@ -57,8 +59,12 @@ impl Platform for Host {
         Ok(())
     }
 
-    fn export_avatar(&mut self) -> Result<String, String> {
-        Err("Only on a console".into())
+    fn load_avatar(&mut self, height: u32) {
+        self.avatar = Some(flux_core::avatar::load(&self.home_dir().join("avatar"), height));
+    }
+
+    fn avatar(&mut self) -> Option<Option<Image>> {
+        self.avatar.take()
     }
 
     fn local_time(&self) -> (u8, u8) {
@@ -124,7 +130,7 @@ fn main() {
     std::fs::create_dir_all(root.join("home")).expect("home directory");
 
     let mut renderer = SoftwareRenderer::new();
-    let app = App::new(Host { root }, &mut renderer);
+    let app = App::new(Host { root, avatar: None }, &mut renderer);
     let size = NonZeroU32::new(WIDTH * HEIGHT).expect("pixels").get() as usize;
     let mut preview = Preview { app, renderer, list: DrawList::new(), pixels: vec![Rgba8::default(); size], out };
 

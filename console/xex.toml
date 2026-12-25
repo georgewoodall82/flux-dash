@@ -1,2 +1,5 @@
 # "FLUX" in ASCII.
 title_id = 0x464C5558
+# The console restarts a title when the disc tray opens unless it says it can
+# carry on.
+system_flags = ["NO_FORCED_REBOOT"]
