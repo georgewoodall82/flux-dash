@@ -89,6 +89,16 @@ pub fn wrap(canvas: &Canvas, face: Face, text: &str, width: f32, lines: usize) -
 /// The cover of `game` filling `rect`: its picture, or one made from its
 /// name.
 pub fn cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect) {
+    draw_cover(canvas, art, index, game, rect, true);
+}
+
+/// A cover too small for lettering: its picture alone, or the sign of its
+/// category.
+pub fn tile(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect) {
+    draw_cover(canvas, art, index, game, rect, false);
+}
+
+fn draw_cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, named: bool) {
     let picture = art.get(index, game);
     if let Some(picture) = picture {
         let aspect = picture.width / picture.height;
@@ -108,16 +118,21 @@ pub fn cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect
     canvas.gradient_v(rect, colour.mix(Color::WHITE, 0.22), colour.mix(Color::BLACK, 0.62));
     let unit = rect.w / 220.0;
     canvas.icon(Icon::Rings, rect.right() - 30.0 * unit, rect.y + 40.0 * unit, 190.0 * unit, Color::WHITE.alpha(0.10));
+    // In the middle, unless the name goes underneath.
+    let (middle, share) = if named { (0.40, 0.6) } else { (0.50, 0.82) };
     match picture {
         // A small square picture, as packages carry.
         Some(picture) => {
-            let side = rect.w * 0.6;
+            let side = rect.w * share;
             let height = side * picture.height / picture.width;
-            let at = Rect::centered(rect.cx(), rect.y + rect.h * 0.40, side, height.min(side));
+            let at = Rect::centered(rect.cx(), rect.y + rect.h * middle, side, height.min(side));
             canvas.shadow(at.offset(0.0, 6.0), 8.0, 18.0 * unit, 0.45);
             canvas.image(at, picture.texture, Color::WHITE);
         }
-        None => canvas.icon(category_icon(game.category), rect.cx(), rect.y + rect.h * 0.40, rect.w * 0.58, Color::WHITE.alpha(0.85)),
+        None => canvas.icon(category_icon(game.category), rect.cx(), rect.y + rect.h * middle, rect.w * share, Color::WHITE.alpha(0.85)),
+    }
+    if !named {
+        return;
     }
     canvas.rect(Rect::new(rect.x, rect.y + rect.h * 0.68, rect.w, rect.h * 0.32), Color::BLACK.alpha(0.30));
     let face = if rect.w >= 170.0 { Face::Heading } else { Face::Label };

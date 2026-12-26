@@ -574,7 +574,7 @@ fn profile_card(canvas: &mut Canvas, art: &mut Art, model: &Model, rect: Rect, s
     for (n, &index) in recent.iter().take(4).enumerate() {
         let at = Rect::new(x + n as f32 * 76.0 * s, rect.y + 168.0 * s, 66.0 * s, 92.0 * s);
         canvas.shadow(at.offset(0.0, 3.0 * s), 2.0, 9.0 * s, 0.30);
-        theme::cover(canvas, art, index, &model.games[index], at);
+        theme::tile(canvas, art, index, &model.games[index], at);
     }
 }
 
