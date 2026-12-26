@@ -18,6 +18,7 @@ use crate::library::{Category, Game, Scanner};
 use crate::avatar::Actor;
 use crate::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Volume};
 use crate::theme::{self, coverflow, nxe};
+use crate::sound::{self, Place};
 
 /// The logical screen; the canvas scales it to the real one.
 pub const WIDTH: f32 = 1280.0;
@@ -92,6 +93,7 @@ pub enum Action {
     NextRest,
     ToggleClock,
     ToggleBoxes,
+    ToggleSounds,
     ToggleDownloads,
     Rescan,
     /// Opens the folder picker.
@@ -217,6 +219,7 @@ impl Model {
                 item(Icon::Palette, "Colour", theme::accent_name(self.config.accent), Action::NextAccent),
                 item(Icon::Person, "Avatar", if self.config.avatar { "On" } else { "Off" }, Action::ToggleAvatar),
                 item(Icon::Grid, "Game boxes", self.config.boxes.name(), Action::ToggleBoxes),
+                item(Icon::Rings, "Sound effects", if self.config.sounds { "On" } else { "Off" }, Action::ToggleSounds),
             ],
             MenuKind::Library => {
                 let mut items = vec![item(Icon::Folder, "Add a game folder", "", Action::PickFolder)];
@@ -365,6 +368,7 @@ impl<P: Platform> App<P> {
         app.rescan();
         app.read_profile(store);
         app.load_card_art(store);
+        app.platform.load_sounds(sound::load(&home.join("sounds")));
         app
     }
 
@@ -650,6 +654,10 @@ impl<P: Platform> App<P> {
                 };
                 changed = true;
             }
+            Action::ToggleSounds => {
+                model.config.sounds ^= true;
+                changed = true;
+            }
             Action::ToggleDownloads => {
                 model.config.download_covers ^= true;
                 changed = true;
@@ -729,7 +737,33 @@ impl<P: Platform> App<P> {
         }
     }
 
+    /// Where the controller is, to tell what a press did.
+    fn place(&self) -> Place {
+        let model = &self.model;
+        let (channel, inside, card) = match model.config.theme {
+            ThemeKind::Nxe => nxe::whereabouts(model),
+            ThemeKind::Coverflow => coverflow::whereabouts(model),
+        };
+        let (selected, folder) = match model.overlays.last() {
+            Some(Overlay::Menu { selected, .. }) => (*selected, None),
+            Some(Overlay::Files(manager)) => (manager.cursor, manager.dir.clone()),
+            _ => (0, None),
+        };
+        Place { overlays: model.overlays.len(), selected, folder, channel, inside, card }
+    }
+
+    /// Does what `button` does, with the sound that goes with it.
     fn press(&mut self, button: Button) {
+        let before = self.place();
+        let acted = self.act(button);
+        let sound = sound::cue(self.model.config.theme, &before, &self.place(), button, acted);
+        if let Some(sound) = sound.filter(|_| self.model.config.sounds) {
+            self.platform.play(sound);
+        }
+    }
+
+    /// True when the press asked for something to be done.
+    fn act(&mut self, button: Button) -> bool {
         let model = &mut self.model;
         let action = match model.overlays.last_mut() {
             Some(Overlay::Menu { kind, selected }) => {
@@ -780,9 +814,11 @@ impl<P: Platform> App<P> {
                 }
             }
         };
+        let acted = action.is_some();
         if let Some(action) = action {
             self.perform(action);
         }
+        acted
     }
 
     /// Advances `dt` seconds with the controller in state `pad`.

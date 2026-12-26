@@ -53,6 +53,8 @@ impl BoxStyle {
 pub struct Config {
     /// How games are shown in the rows.
     pub boxes: BoxStyle,
+    /// Sounds as the controller moves about.
+    pub sounds: bool,
     /// Fetch missing covers from the internet.
     pub download_covers: bool,
     pub theme: ThemeKind,
@@ -74,6 +76,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             boxes: BoxStyle::Solid,
+            sounds: true,
             download_covers: true,
             theme: ThemeKind::Nxe,
             accent: 0,
@@ -107,6 +110,7 @@ impl Config {
                     config.theme = if value.eq_ignore_ascii_case("coverflow") { ThemeKind::Coverflow } else { ThemeKind::Nxe };
                 }
                 "boxes" => config.boxes = if value.eq_ignore_ascii_case("flat") { BoxStyle::Flat } else { BoxStyle::Solid },
+                "sounds" => config.sounds = value != "0",
                 "download_covers" => config.download_covers = value != "0",
                 "accent" => config.accent = byte.unwrap_or(config.accent),
                 "avatar" => config.avatar = value != "0",
@@ -131,6 +135,7 @@ impl Config {
         };
         line("theme", &self.theme.name().to_lowercase());
         line("boxes", &self.boxes.name().to_lowercase());
+        line("sounds", if self.sounds { "1" } else { "0" });
         line("download_covers", if self.download_covers { "1" } else { "0" });
         line("accent", &self.accent.to_string());
         line("avatar", if self.avatar { "1" } else { "0" });

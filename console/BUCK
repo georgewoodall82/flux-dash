@@ -13,6 +13,7 @@ xbox360_title(
     deps = [
         "//core:flux-core",
         "xbox360//src/crates/xbox360:xbox360",
+        "xbox360//src/crates/xbox360-audio:xbox360-audio",
         "xbox360//src/crates/xbox360-draw:xbox360-draw",
         "xbox360//src/crates/xbox360-gpu:xbox360-gpu",
         "xbox360//src/crates/xbox360-video:xbox360-video",

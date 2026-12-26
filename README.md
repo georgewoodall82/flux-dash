@@ -107,6 +107,14 @@ python3 tools/extract_fsd_icons.py <FreeStyle>/Skins/Default.xzp icons
 
 The pictures belong to their authors and are not part of this project.
 
+## Sounds
+
+The dashboard makes the NXE's sounds as you move about. Copy the `sounds`
+folder beside `flux.xex`; "Sound effects" under Appearance turns them off.
+The sounds are not this project's own: the menu highlight (`btn_focus`) and
+`coverflow` come from FreeStyle Dash 3, the rest from the NXE dashboard, and
+they belong to their authors.
+
 ## Your avatar
 
 The avatar of the signed-in profile and its idle animation are loaded through

@@ -34,6 +34,11 @@ impl State {
     }
 }
 
+/// The library showing and the card selected in it.
+pub fn whereabouts(model: &Model) -> (usize, bool, usize) {
+    (model.flow.filter, false, model.flow.cursors[model.flow.filter])
+}
+
 pub fn press(model: &mut Model, button: Button) -> Option<Action> {
     let filter = model.flow.filter;
     let games = model.games_in(Filter::ALL[filter]);

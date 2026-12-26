@@ -25,6 +25,8 @@ use crate::presenter::Presenter;
 /// How long the loop sleeps when there is nothing to draw: often enough for
 /// the controller to feel immediate.
 const IDLE_SLEEP: Duration = Duration::from_millis(16);
+/// How long leaving waits for the sound of the choice to be heard.
+const LAST_SOUND: Duration = Duration::from_millis(200);
 /// Extra sleep between idle animation frames, for half the frame rate.
 const AMBIENT_SLEEP: Duration = Duration::from_millis(15);
 /// The title's first thread can have as little as 16 KiB of stack, which
@@ -215,6 +217,8 @@ fn dashboard() -> Result<Leave, String> {
         if let Some(leave) = app.platform.leave.take() {
             // Each step is noted: a launch that fails is found by the last.
             log.line("leaving: waiting for the graphics chip");
+            // Long enough to hear what was chosen.
+            std::thread::sleep(LAST_SOUND);
             // The renderer's memory is freed first, so it must be done with it.
             display.finish_flip();
             log.line("leaving: closing the renderer");

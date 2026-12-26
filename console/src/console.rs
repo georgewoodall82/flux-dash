@@ -5,8 +5,10 @@ use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use flux_core::sound::{Pcm, Sound};
 use flux_core::input::PadState;
 use flux_core::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Temperatures, Volume};
+use xbox360_audio::{Clip, Output};
 use xbox360::sys::xam::{self, UserIndex, XnCaller};
 use xbox360::sys::xboxkrnl::{self, FirmwareRequest, Kthread};
 use xbox360::xam::user::{self, SigninKind};
@@ -133,11 +135,14 @@ pub struct Console {
     /// The last profile read, by XUID: reading it again is not free.
     profile: Option<(u64, Profile)>,
     avatars: Avatars,
+    /// The sound output, once there is something to play, and each sound's
+    /// place in it.
+    audio: Option<(Output, [Option<usize>; Sound::ALL.len()])>,
 }
 
 impl Console {
     pub fn new() -> Self {
-        Self { leave: None, watch: false, profile: None, avatars: Avatars::default() }
+        Self { leave: None, watch: false, profile: None, avatars: Avatars::default(), audio: None }
     }
 }
 
@@ -173,6 +178,39 @@ impl Platform for Console {
             LaunchKind::Package => Leave::Package(c_path(text)?),
         });
         Ok(())
+    }
+
+    fn load_sounds(&mut self, sounds: Vec<(Sound, Pcm)>) {
+        let mut log = BootLog::append();
+        let mut places = [None; Sound::ALL.len()];
+        let mut clips = Vec::new();
+        for (sound, pcm) in sounds {
+            if let Some(clip) = Clip::from_pcm16(pcm.rate, pcm.channels, &pcm.samples) {
+                places[sound as usize] = Some(clips.len());
+                clips.push(clip);
+            }
+        }
+        // With nothing to play, the console's sound system is left alone.
+        if clips.is_empty() {
+            log.line("sounds: no sounds folder, or nothing in it that plays");
+            return;
+        }
+        let count = clips.len();
+        match Output::new(clips) {
+            Ok(output) => {
+                self.audio = Some((output, places));
+                log.line(&format!("sounds: {count} of {} loaded", Sound::ALL.len()));
+            }
+            Err(error) => log.line(&format!("sounds: no output: {error:?}")),
+        }
+    }
+
+    fn play(&mut self, sound: Sound) {
+        if let Some((output, places)) = &mut self.audio
+            && let Some(clip) = places[sound as usize]
+        {
+            output.play(clip);
+        }
     }
 
     fn set_tray(&mut self, open: bool) -> Result<(), String> {

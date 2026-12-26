@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::avatar::Puppet;
+use crate::sound::{Pcm, Sound};
 
 /// A storage device.
 #[derive(Clone, Debug)]
@@ -70,6 +71,12 @@ pub trait Platform {
     fn launch(&mut self, path: &Path, kind: LaunchKind) -> Result<(), String>;
 
     fn set_tray(&mut self, open: bool) -> Result<(), String>;
+
+    /// Takes the sounds, once, ready for [`play`](Self::play).
+    fn load_sounds(&mut self, _sounds: Vec<(Sound, Pcm)>) {}
+
+    /// Starts one of them, if it was among those taken.
+    fn play(&mut self, _sound: Sound) {}
 
     /// Where the files of the disc in the drive appear.
     fn disc_root(&self) -> Option<PathBuf>;

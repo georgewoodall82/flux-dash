@@ -16,6 +16,7 @@ pub mod idle;
 pub mod input;
 pub mod library;
 pub mod platform;
+pub mod sound;
 pub mod theme;
 pub mod xenos;
 

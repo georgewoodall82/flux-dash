@@ -196,6 +196,11 @@ fn current_cards(model: &Model) -> Vec<Card> {
     }
 }
 
+/// The section, whether a library is open, and the card selected.
+pub fn whereabouts(model: &Model) -> (usize, bool, usize) {
+    (model.nxe.section, model.nxe.open.is_some(), model.nxe.cursor())
+}
+
 pub fn press(model: &mut Model, button: Button) -> Option<Action> {
     let cards = current_cards(model);
     let last = cards.len().saturating_sub(1);
