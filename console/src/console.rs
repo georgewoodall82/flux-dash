@@ -1,8 +1,9 @@
 //! The console as `flux_core` sees it.
 
 use crate::bootlog::BootLog;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use flux_core::input::PadState;
 use flux_core::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Temperatures, Volume};
@@ -23,12 +24,15 @@ const DRIVES: [(&str, &str); 5] = [
     ("Memory unit", r"\Device\Mu0\"),
 ];
 const DISC: &str = r"\Device\Cdrom0\";
+/// How long the console may take to end the title for a package's game.
+const PACKAGE_WAIT: Duration = Duration::from_secs(30);
 /// Where the dashboard was started from.
 const HOME: &str = r"game:\";
 
 /// What to do once the dashboard has let go of the screen.
 pub enum Leave {
     Title(CString),
+    Package(CString),
     Dashboard,
     Restart,
     PowerOff,
@@ -38,11 +42,29 @@ impl Leave {
     pub fn go(self) {
         match self {
             Self::Title(path) => xbox360::title::launch(&path),
+            Self::Package(path) => start_package(&path),
             Self::Dashboard => xbox360::title::return_to_dashboard(),
             Self::Restart => xbox360::console::return_to_firmware(FirmwareRequest::Reboot),
             Self::PowerOff => xbox360::console::return_to_firmware(FirmwareRequest::PowerDown),
         }
     }
+}
+
+/// Starts the game in the package at `path`. The console ends the title
+/// without giving it a chance to stop the graphics chip, so the display must
+/// have been let go of first.
+fn start_package(path: &CStr) -> ! {
+    BootLog::append().line("asking the console to start the package");
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    let status = unsafe {
+        xam::XamContentLaunchImageFromFileInternal(path.as_ptr().cast(), c"default.xex".as_ptr().cast())
+    };
+    BootLog::append().line(&format!("the package launch returned {status:#x}"));
+    if status == 0 {
+        std::thread::sleep(PACKAGE_WAIT);
+        BootLog::append().line("the game did not start");
+    }
+    xbox360::title::return_to_dashboard()
 }
 
 /// The first connected controller.
@@ -142,20 +164,12 @@ impl Platform for Console {
             return Err("The game is no longer there. Scan the drives again.".into());
         }
         let text = path.to_str().ok_or("The path cannot be used to start a game")?;
-        match kind {
-            LaunchKind::Xex | LaunchKind::Xbe => {
-                self.leave = Some(Leave::Title(loader_path(text)?));
-                Ok(())
-            }
-            LaunchKind::Package => {
-                let target = c_path(text)?;
-                // SAFETY: both strings are NUL-terminated and outlive the call.
-                let status = unsafe {
-                    xam::XamContentLaunchImageFromFileInternal(target.as_ptr().cast(), c"default.xex".as_ptr().cast())
-                };
-                if status == 0 { Ok(()) } else { Err(format!("The package would not start (error {status:#x})")) }
-            }
-        }
+        BootLog::append().line(&format!("starting {kind:?} {text}"));
+        self.leave = Some(match kind {
+            LaunchKind::Xex | LaunchKind::Xbe => Leave::Title(loader_path(text)?),
+            LaunchKind::Package => Leave::Package(c_path(text)?),
+        });
+        Ok(())
     }
 
     fn set_tray(&mut self, open: bool) -> Result<(), String> {

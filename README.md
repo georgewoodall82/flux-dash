@@ -62,7 +62,7 @@ folders at their root:
 | `Originals`, `Xbox1` | Xbox Originals |
 | `Homebrew`, `Apps`, `Applications` | Homebrew |
 | `Emulators`, `Emu` | Emulators |
-| `Content\0000000000000000` | Installed packages (Games on Demand, Arcade, Originals) |
+| `Content\0000000000000000` | Installed packages (Games on Demand, games installed from disc, Arcade, Originals) |
 
 Each extracted game has its own folder holding `default.xex` or `default.xbe`.
 A `Library` folder beside the dashboard is scanned the same way. To scan
@@ -117,7 +117,7 @@ asked. For anything else: Start, Settings, Library, **Add a game folder**,
 highlight the folder and press X. Up to eight can be added.
 
 A chosen folder is searched five levels down, both for folders holding
-`default.xex` or `default.xbe` and for packages (Games on Demand, Arcade). A
+`default.xex` or `default.xbe` and for packages (Games on Demand, games installed from disc, Arcade). A
 folder named like one of the usual ones, such as `Emulators`, is sorted the
 same way. `boot.log` lists what was found.
 
@@ -138,22 +138,19 @@ same way. `boot.log` lists what was found.
 
 The left stick works like the D-pad. Switch theme from the Start menu.
 
-## Lost frames
+## Drawing on the console
 
-On a retail console the graphics chip drew only one frame in three: the other
-two left the old picture in the buffer, so menus seemed to jump and animation
-stuttered. Xenia does not do this, and the cause is not known.
-`console/src/presenter.rs` works round it by drawing two plain frames that are
-never shown ahead of each real one, then checking that the real one arrived.
-If `boot.log` says "a frame took 2 attempts" or more, the workaround is
-slipping.
+`console/src/presenter.rs` checks that each frame reached memory before showing
+it, and draws it again if not. `boot.log` then says "a frame took 2 attempts"
+or more. On a retail console two frames in three were once lost, and games
+started afterwards froze, because the renderer copied each picture out with its
+drawing program still loaded. Xenia does not run that copy program, so changes
+to the copy step need testing on a console.
 
-The console's own menus (the guide, sign-in) are drawn by the same chip, when a
-frame is flipped, into a smaller picture of the system's. While one is up, the
-plain frames go behind the real one instead, into the other buffer, so that the
-menu lands on the good turn without the real frame being wiped, and the screen
-is scaled for that picture's size. A picture newly handed over still shows the
-last menu, so the dashboard stays on screen until it has been drawn again. Only 852x480 is known,
+The console's own menus (the guide, sign-in) are drawn when a frame is flipped,
+into a smaller picture of the system's, and the screen is scaled for that
+picture's size. A picture newly handed over still shows the last menu, so the
+dashboard stays on screen until it has been drawn again. Only 852x480 is known,
 seen on a 1080p console.
 
 ## Running cool

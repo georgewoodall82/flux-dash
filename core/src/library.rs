@@ -191,7 +191,7 @@ impl Scanner {
             return;
         };
         let found = match header.content_type {
-            content_type::GAMES_ON_DEMAND => Category::Xbox360,
+            content_type::GAMES_ON_DEMAND | content_type::INSTALLED_GAME => Category::Xbox360,
             content_type::ARCADE | content_type::INDIE => Category::Arcade,
             content_type::XBOX_ORIGINAL => Category::Originals,
             _ => return,
@@ -223,7 +223,11 @@ impl Scanner {
                 let wanted = u32::from_str_radix(&kind, 16).is_ok_and(|kind| {
                     matches!(
                         kind,
-                        content_type::GAMES_ON_DEMAND | content_type::ARCADE | content_type::INDIE | content_type::XBOX_ORIGINAL
+                        content_type::GAMES_ON_DEMAND
+                            | content_type::INSTALLED_GAME
+                            | content_type::ARCADE
+                            | content_type::INDIE
+                            | content_type::XBOX_ORIGINAL
                     )
                 });
                 if !is_dir || !wanted {
@@ -300,6 +304,7 @@ mod tests {
         write(&root, "Homebrew/Tools/Gamma/Default.xex", &xex(0));
         write(&root, "Content/0000000000000000/00000009/000D0000/ABCDEF", &package("Delta", content_type::ARCADE, 9));
         write(&root, "Content/0000000000000000/00000009/00000002/DLC", &package("Extra", 2, 9));
+        write(&root, "Content/0000000000000000/0000000A/00004000/FEDCBA", &package("Epsilon", content_type::INSTALLED_GAME, 10));
         write(&root, "Emulators/readme.txt", b"nothing here");
 
         let volume = Volume { name: "Test".into(), root: root.clone(), total: 0, free: 0 };
@@ -314,6 +319,7 @@ mod tests {
                 ("Alpha", Category::Xbox360),
                 ("Beta Original", Category::Originals),
                 ("Delta", Category::Arcade),
+                ("Epsilon", Category::Xbox360),
                 ("Gamma", Category::Homebrew),
             ]
         );

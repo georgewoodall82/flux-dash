@@ -170,7 +170,7 @@ fn dashboard() -> Result<Leave, String> {
     let mut presenter = Presenter::new();
     // While a menu is up: since when, the seconds noted and the frames sent.
     let mut menu_since = (Instant::now(), 0, 0u32);
-    presenter.show(&mut display, &mut gpu, &list, false).map_err(|e| format!("frame: {e}"))?;
+    presenter.show(&mut display, &mut gpu, &list).map_err(|e| format!("frame: {e}"))?;
 
     let mut redraws_noted = 0;
     let mut last = Instant::now();
@@ -213,6 +213,16 @@ fn dashboard() -> Result<Leave, String> {
         let pad = console::controller();
         let redraw = app.update(&pad, dt, &mut gpu);
         if let Some(leave) = app.platform.leave.take() {
+            // Each step is noted: a launch that fails is found by the last.
+            log.line("leaving: waiting for the graphics chip");
+            // The renderer's memory is freed first, so it must be done with it.
+            display.finish_flip();
+            log.line("leaving: closing the renderer");
+            drop(app);
+            drop(gpu);
+            log.line("leaving: closing the display");
+            drop(display);
+            log.line("leaving: the display is closed");
             return Ok(leave);
         }
         // A menu of the console's needs every frame while it is up, and one
@@ -228,11 +238,11 @@ fn dashboard() -> Result<Leave, String> {
             let seconds = menu_since.0.elapsed().as_secs();
             if seconds > menu_since.1 && seconds <= 30 {
                 menu_since.1 = seconds;
-                let (behind, settled, strays) = presenter.menu_timing();
                 let (black, sampled) = display.black_in_system_picture();
                 log.line(&format!(
-                    "menu up {seconds} s: {} frames, {behind} draws behind, drawn {settled} times running, {strays} stray draws, menu picture {black} of {sampled} black, frame {} of 1024 written",
+                    "menu up {seconds} s: {} frames, drawn {} times running, menu picture {black} of {sampled} black, frame {} of 1024 written",
                     menu_since.2,
+                    presenter.menu_settled(),
                     display.sample_shown()
                 ));
             }
@@ -260,7 +270,7 @@ fn dashboard() -> Result<Leave, String> {
         sent = Instant::now();
         // Waits for the previous frame to reach the screen, which paces the
         // loop at the refresh rate.
-        let attempts = presenter.show(&mut display, &mut gpu, &list, open).map_err(|e| format!("frame: {e}"))?;
+        let attempts = presenter.show(&mut display, &mut gpu, &list).map_err(|e| format!("frame: {e}"))?;
         let shown = display.system_picture();
         if shown.map(|p| (p.address, p.width, p.height)) != system_picture.map(|p: xbox360_video::SystemPicture| (p.address, p.width, p.height)) {
             system_picture = shown;
@@ -285,12 +295,12 @@ fn run() {
     std::panic::set_hook(Box::new(|info| BootLog::append().line(&format!("panic: {info}"))));
     let ran = std::thread::Builder::new()
         .stack_size(STACK)
-        .spawn(dashboard)
+        // The display and GPU are gone by the time anything is started, and
+        // starting it takes more stack than the first thread may have.
+        .spawn(|| dashboard().map(Leave::go))
         .map_err(|e| format!("thread: {e}"))
         .and_then(|thread| thread.join().map_err(|_| "the dashboard stopped unexpectedly".to_string())?);
-    match ran {
-        // The display and GPU are gone by now.
-        Ok(leave) => leave.go(),
-        Err(error) => BootLog::append().line(&error),
+    if let Err(error) = ran {
+        BootLog::append().line(&error);
     }
 }

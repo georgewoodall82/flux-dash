@@ -60,6 +60,8 @@ pub fn xbe_header(bytes: &[u8]) -> Option<XbeHeader> {
 
 /// What a package holds, from its content type.
 pub mod content_type {
+    /// A game the dashboard installed from its disc.
+    pub const INSTALLED_GAME: u32 = 0x0000_4000;
     pub const XBOX_ORIGINAL: u32 = 0x0000_5000;
     pub const GAMES_ON_DEMAND: u32 = 0x0000_7000;
     pub const ARCADE: u32 = 0x000d_0000;
