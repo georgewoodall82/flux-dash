@@ -147,10 +147,11 @@ pub fn cue(theme: ThemeKind, before: &Place, after: &Place, button: Button, acte
         });
     }
     if after.card != before.card {
+        // By the button, for past the end a list can come round to its start.
         return Some(match theme {
             _ if button == Button::B => Sound::Back,
             ThemeKind::Coverflow => Sound::Cover,
-            ThemeKind::Nxe if after.card < before.card => Sound::CardLeft,
+            ThemeKind::Nxe if matches!(button, Button::Left | Button::Lb | Button::Lt) => Sound::CardLeft,
             ThemeKind::Nxe => Sound::CardRight,
         });
     }

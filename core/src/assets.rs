@@ -6,6 +6,8 @@ use xbox360_draw::draw::{Rgba8, TextureId};
 use xbox360_draw::image::Image;
 use xbox360_draw::texture::TextureStore;
 
+use crate::case_art::CaseArt;
+
 static FONTS: &[u8] = include_bytes!("../assets/fonts.bin");
 static ICONS: &[u8] = include_bytes!("../assets/icons.bin");
 
@@ -147,6 +149,7 @@ pub struct Assets {
     icon_cell: u16,
     pub font_texture: TextureId,
     pub icon_texture: TextureId,
+    pub cases: CaseArt,
 }
 
 impl Assets {
@@ -188,7 +191,9 @@ impl Assets {
         let icon_coverage = reader.0;
         let icon_texture = coverage_texture(store, icon_atlas.0, icon_atlas.1, icon_coverage);
 
-        Self { fonts, font_atlas, font_coverage, icon_coverage, icon_atlas, icon_cell, font_texture, icon_texture }
+        let cases = CaseArt::new(store);
+
+        Self { fonts, font_atlas, font_coverage, icon_coverage, icon_atlas, icon_cell, font_texture, icon_texture, cases }
     }
 
     pub fn face(&self, face: Face) -> &Font {

@@ -2,6 +2,7 @@
 
 pub mod coverflow;
 pub mod nxe;
+pub mod shelf;
 
 use crate::app::{HEIGHT, Model, Overlay, WIDTH};
 use crate::art::{Art, Picture};
@@ -84,14 +85,22 @@ pub fn wrap(canvas: &Canvas, face: Face, text: &str, width: f32, lines: usize) -
 
 /// Height of the front.
 pub const CASE_HEIGHT: f32 = 190.0 / 135.0;
-const CASE_DEPTH: f32 = 14.0 / 135.0;
+pub const CASE_DEPTH: f32 = 14.0 / 135.0;
 /// The plastic above and below the paper, and right of it. On the left the
 /// paper wraps round to the spine.
-const CASE_RIM: f32 = 3.5 / 135.0;
-const EDGE_RIM: f32 = 4.5 / 135.0;
-const CASE_CORNER: f32 = 2.0 / 135.0;
+const CASE_RIM: f32 = 1.2 / 135.0;
+/// How far a case's edges round off, across its front and into its depth.
+const ROUNDED: f32 = 5.0 / 135.0;
+const ROUNDED_BACK: f32 = 3.0 / 135.0;
+/// How far a rounded edge laps over the front, in the canvas's units.
+const LAP: f32 = 0.6;
+/// Flat pieces to a quarter turn of a rounded edge.
+const ROUND: usize = 4;
+const EDGE_RIM: f32 = 1.8 / 135.0;
 /// Where the spine lies across a full wrap; the front is right of it.
 const WRAP_SPINE: [f32; 2] = [0.4767, 0.53];
+/// The width of a blank case's front whose name is at the font's own size.
+const NAMED_AT: f32 = 220.0;
 /// The height of the band across the top of a blank case.
 const BAND: f32 = 0.13;
 
@@ -110,8 +119,21 @@ fn band_colour(category: Category) -> Color {
     })
 }
 
+/// The colours of a case on a shelf: its top, the light caught along that, and
+/// the rounded cap over its spine.
+pub fn shelf_colours(category: Category) -> [Color; 3] {
+    match category {
+        Category::Xbox360 => [0x2f7000, 0x7cc414, 0x66b800],
+        Category::Arcade => [0x8c4703, 0xe29430, 0xee8f12],
+        Category::Originals => [0x124019, 0x46904f, 0x2e8e3e],
+        Category::Homebrew => [0x153a62, 0x5292c6, 0x3586c8],
+        Category::Emulators => [0x37255f, 0x8a6ec2, 0x7852b8],
+    }
+    .map(Color::rgb)
+}
+
 /// The colour of a case's plastic.
-fn plastic(category: Category) -> Color {
+pub fn plastic(category: Category) -> Color {
     Color::rgb(match category {
         Category::Xbox360 => 0x92d22c,
         Category::Arcade => 0xf59b25,
@@ -130,33 +152,43 @@ fn blank(canvas: &mut Canvas, game: &Game, rect: Rect) {
     canvas.rect(Rect::new(rect.x, band.bottom(), rect.w, rect.h * 0.008), colour.mix(Color::BLACK, 0.40));
 }
 
-/// The front of `game`'s case filling `rect`: its picture, or blank paper
-/// with its name, in a rim of plastic.
+/// `game`'s case facing the viewer in `rect`.
 pub fn cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect) {
-    front(canvas, art, index, game, rect, false);
+    case(canvas, art, index, game, rect, 0.0, 0.0);
 }
 
-/// `cover`, `joined` on the right to the side the case opens at. On the left
-/// it is always joined to the spine, so it is square there.
-fn front(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, joined: bool) {
-    let colour = plastic(game.category);
+/// The plastic round the paper on a case's front, at the top and at the foot.
+pub fn front_plastic(category: Category) -> [Color; 2] {
+    let [deep, _, cap] = shelf_colours(category);
+    [cap.mix(Color::WHITE, 0.15), cap.mix(deep, 0.30)]
+}
+
+/// The flat of a case's front filling `rect`: its picture, or blank paper with
+/// its name, in a thin rim of plastic.
+pub fn face(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect) {
     let soft = std::mem::replace(&mut canvas.soft, true);
-    let corner = if joined { 0.0 } else { rect.w * CASE_CORNER };
-    canvas.smooth_corners(rect, [0.0, corner, corner, 0.0], colour.mix(Color::WHITE, 0.24), colour.mix(Color::BLACK, 0.12));
-    // A pixel over at the hinge, to cover the soft edge of the plastic there.
-    let paper = Rect::new(rect.x - 1.0, rect.y + rect.w * CASE_RIM, rect.w * (1.0 - EDGE_RIM) + 1.0, rect.h - rect.w * CASE_RIM * 2.0);
+    let [top, foot] = front_plastic(game.category);
+    canvas.gradient_v(rect, top, foot);
+    let rim = rect.w * CASE_RIM;
+    let paper = Rect::new(rect.x, rect.y + rim, rect.w * (1.0 - EDGE_RIM), rect.h - rim * 2.0);
     draw_cover(canvas, art, index, game, paper, true);
     canvas.soft = false;
-    // The paper folding away at the hinge, and light on the film over it.
+    // The paper folding away at the hinge, the light caught on the fold, and
+    // on the film over it.
     canvas.gradient_h(Rect { w: rect.w * 0.035, ..paper }, Color::BLACK.alpha(0.16), Color::BLACK.alpha(0.0));
+    canvas.gradient_h(Rect { w: rect.w * 0.012, ..paper }, Color::WHITE.alpha(0.55), Color::WHITE.alpha(0.0));
     canvas.gradient_v(Rect { h: paper.h * 0.30, ..paper }, Color::WHITE.alpha(0.11), Color::WHITE.alpha(0.0));
     canvas.soft = soft;
 }
 
-/// The spine of a case, drawn from the back (left) to the front.
-fn spine(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, side: Rect, rim: f32) {
-    let colour = plastic(game.category);
-    canvas.gradient_h(side, colour.mix(Color::BLACK, 0.14), colour.mix(Color::WHITE, 0.20));
+/// The spine of a case filling `side`: its paper reaches both edges, with next
+/// to no plastic above and below, since a rim round the sides would read as a
+/// green border.
+fn spine(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, side: Rect) {
+    let [deep, _, cap] = shelf_colours(game.category);
+    let rim = side.h * 0.007;
+    canvas.rect(Rect { h: rim + 1.0, ..side }, cap);
+    canvas.rect(Rect::new(side.x, side.bottom() - rim - 1.0, side.w, rim + 1.0), deep);
     let paper = Rect::new(side.x, side.y + rim, side.w, side.h - rim * 2.0);
     // As many pixels of the picture as the spine is wide on screen.
     let turned = canvas.card.map_or(1.0, |card| card.yaw.sin().abs());
@@ -166,13 +198,85 @@ fn spine(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, side: Re
             let uv = [WRAP_SPINE[0], 0.0, WRAP_SPINE[1], 1.0];
             canvas.image_part(paper, picture.sized(across * canvas.scale(), paper.h * canvas.scale()), uv, Color::WHITE, Color::WHITE);
         }
-        None => blank(canvas, game, paper),
+        // White, with a disc for the maker's mark at the head: a coloured band
+        // would run into the top of the case.
+        None => {
+            canvas.gradient_v(paper, Color::rgb(0xfbfcfd), Color::rgb(0xdde3e9));
+            if paper.w * turned * canvas.scale() >= 5.0 {
+                let (middle, radius) = (paper.y + paper.w * 0.57, paper.w * 0.35);
+                let disc: [[f32; 2]; 8] = std::array::from_fn(|i| {
+                    let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                    [paper.cx() + cos * radius, middle + sin * radius]
+                });
+                canvas.polygon(&disc, cap);
+            }
+            spine_name(canvas, game, paper, turned);
+        }
     }
+}
+
+/// `game`'s name down a spine that has no picture, `turned` being how much of
+/// its width shows.
+fn spine_name(canvas: &mut Canvas, game: &Game, paper: Rect, turned: f32) {
+    // Too thin on screen to make out.
+    if paper.w * turned * canvas.scale() < 7.0 {
+        return;
+    }
+    let below = Rect::new(paper.x, paper.y + paper.h * (BAND + 0.04), paper.w, paper.h * (0.92 - BAND));
+    let line = canvas.assets.line_height(Face::Label);
+    canvas.sideways(below, paper.w / line, |canvas, across| {
+        if let Some(name) = wrap(canvas, Face::Label, &game.name, across.w, 1).first() {
+            canvas.text(across.x, across.y, Face::Label, Color::rgb(0x2c333a), name);
+        }
+    });
+}
+
+/// The spine of `game`'s case filling `side`, without the edges round it.
+pub fn shelved(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, side: Rect) {
+    let soft = std::mem::replace(&mut canvas.soft, true);
+    spine(canvas, art, index, game, side);
+    canvas.soft = soft;
+}
+
+/// The sines and cosines at either end of the `piece`th of the flat pieces of
+/// a quarter turn.
+fn quarter(piece: usize) -> [(f32, f32); 2] {
+    [piece, piece + 1].map(|at| (at as f32 / ROUND as f32 * std::f32::consts::FRAC_PI_2).sin_cos())
+}
+
+/// The colour of a case's plastic where its rounded edge has turned `up`
+/// toward the light, or `down` from it, each the sine of the way round: the
+/// light runs along the upper one.
+fn rounded_colour(category: Category, up: f32, down: f32) -> Color {
+    let [deep, _, cap] = shelf_colours(category);
+    let light = cap.mix(Color::WHITE, 0.50);
+    let catch = 1.0 - ((up - 0.72) / 0.45).abs().min(1.0);
+    cap.mix(light, catch * catch * (3.0 - 2.0 * catch)).mix(cap.mix(deep, 0.65), down)
+}
+
+/// `game`'s case seen spine on, filling `side`, its top and foot rounded off.
+pub fn standing(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, side: Rect) {
+    let cut = side.h / CASE_HEIGHT * ROUNDED;
+    let corner = cut.min(side.w * 0.30);
+    shelved(canvas, art, index, game, Rect::new(side.x, side.y + cut, side.w, side.h - cut * 2.0));
+    let soft = std::mem::replace(&mut canvas.soft, true);
+    let (left, right, top, foot) = (side.x, side.right(), side.y, side.bottom());
+    for piece in 0..ROUND {
+        let [(low, wide), (high, narrow)] = quarter(piece);
+        let (into, onto) = (corner * (1.0 - wide), corner * (1.0 - narrow));
+        let (from, to) = (top + cut * (1.0 - low), top + cut * (1.0 - high));
+        let (near, far) = (rounded_colour(game.category, low, 0.0), rounded_colour(game.category, high, 0.0));
+        canvas.quad([[left + onto, to], [right - onto, to], [right - into, from], [left + into, from]], [far, far, near, near]);
+        let (from, to) = (foot - cut * (1.0 - low), foot - cut * (1.0 - high));
+        let (near, far) = (rounded_colour(game.category, 0.0, low), rounded_colour(game.category, 0.0, high));
+        canvas.quad([[left + into, from], [right - into, from], [right - onto, to], [left + onto, to]], [near, near, far, far]);
+    }
+    canvas.soft = soft;
 }
 
 /// The side a case opens at: where its two halves meet, down the middle, and
 /// the hollow for a thumb.
-fn opening_edge(canvas: &mut Canvas, game: &Game, side: Rect) {
+pub fn opening_edge(canvas: &mut Canvas, game: &Game, side: Rect) {
     let colour = plastic(game.category);
     canvas.gradient_h(side, colour.mix(Color::WHITE, 0.26), colour.mix(Color::BLACK, 0.12));
     let middle = side.x + side.w / 2.0;
@@ -228,44 +332,124 @@ fn draw_cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rec
     if !named {
         return;
     }
-    let face = if rect.w >= 170.0 { Face::Heading } else { Face::Label };
-    let lines = wrap(canvas, face, &game.name, rect.w - 20.0, 3);
-    let line_height = canvas.assets.line_height(face) * 0.9;
+    // Sized with the case, so that the name breaks the same way however large
+    // the case is at the moment.
+    let outer = canvas.text_scale;
+    canvas.text_scale = outer * rect.w / NAMED_AT;
+    let face = Face::Heading;
+    let lines = wrap(canvas, face, &game.name, rect.w * 0.90, 3);
+    let line_height = canvas.assets.line_height(face) * canvas.text_scale * 0.9;
     let mut y = rect.y + rect.h * 0.82 - line_height * lines.len() as f32 / 2.0;
     for line in &lines {
         canvas.text_center(rect.cx(), y, face, Color::rgb(0x2c333a), line);
         y += line_height;
     }
+    canvas.text_scale = outer;
 }
 
 /// `game`'s case as a box standing in `rect`, turned by `yaw` and darkened by
-/// `shade`. Returns the card of its front, for what is drawn over that.
+/// `shade`, its edges rounded off as a real one's are. Returns the card of its
+/// front, for what is drawn over that.
 pub fn case(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, yaw: f32, shade: f32) -> Card {
     let depth = rect.w * CASE_DEPTH;
+    let (cut, back) = (rect.w * ROUNDED, rect.w * ROUNDED_BACK);
     let front = Card { cx: rect.cx(), cy: rect.cy(), yaw, depth, half: rect.w / 2.0, face: BoxFace::Front };
     let outer = (canvas.card, canvas.shade, canvas.soft);
     canvas.soft = true;
-    let side = Rect::new(0.0, rect.y, depth, rect.h);
-    let mut opening = false;
-    for face in [BoxFace::Left, BoxFace::Right] {
-        let card = Card { face, ..front };
-        if !card.visible(side) {
-            continue;
+    // Down the screen, where the flats of the faces start and stop.
+    let (upper, lower) = (rect.y + cut, rect.bottom() - cut);
+    // Lit from the front, so the sides are darker.
+    let lit = |part: f32| shade + (1.0 - shade) * part;
+    let (spine_lit, opening_lit) = (lit(0.16), lit(0.08));
+
+    // The spine is drawn from the back to the front, the opening side from the
+    // front to the back.
+    let side = Rect::new(0.0, upper, depth, lower - upper);
+    let left = Card { face: BoxFace::Left, ..front };
+    if left.visible(side) {
+        (canvas.card, canvas.shade) = (Some(left), spine_lit);
+        spine(canvas, art, index, game, side);
+    }
+    let side = Rect::new(back, upper, depth - back, lower - upper);
+    let right = Card { face: BoxFace::Right, ..front };
+    if right.visible(side) {
+        (canvas.card, canvas.shade) = (Some(right), opening_lit);
+        opening_edge(canvas, game, side);
+    }
+    (canvas.card, canvas.shade) = (Some(front), shade);
+    // Turned far enough, the front faces away.
+    if front.visible(rect) {
+        face(canvas, art, index, game, Rect::new(rect.x, upper, rect.w - cut, lower - upper));
+    }
+
+    // The rounded edges. The one between the spine and the front is left out:
+    // the paper wraps round it.
+    let colour = |up: f32, down: f32| rounded_colour(game.category, up, down);
+    let [deep, _, plastic] = shelf_colours(game.category);
+    let side_on = plastic.mix(deep, 0.40);
+    let half = rect.w / 2.0;
+    let (l, inner_r) = (-half, half - cut);
+    canvas.card = None;
+    let piece_of = |canvas: &mut Canvas, dim: f32, corners: [[f32; 3]; 4], colours: [Color; 4]| {
+        if front.shows(corners) {
+            canvas.shade = dim;
+            canvas.solid(front, corners, colours);
         }
-        canvas.card = Some(card);
-        // Lit from the front, so the sides are darker.
-        let lit = if face == BoxFace::Left { 0.16 } else { 0.08 };
-        canvas.shade = shade + (1.0 - shade) * lit;
-        if face == BoxFace::Left {
-            spine(canvas, art, index, game, side, rect.w * CASE_RIM);
-        } else {
-            opening_edge(canvas, game, side);
-            opening = true;
+    };
+    for piece in 0..ROUND {
+        let [a, b] = quarter(piece);
+        // Along the top and the foot, from the face's side of the turn to the
+        // other.
+        for (flat, away, up) in [(upper, -cut, true), (lower, cut, false)] {
+            // The line across each of the three faces `sin` and `cos` of the
+            // way round.
+            let lines = |(sin, cos): (f32, f32)| {
+                let (y, behind, inward) = (flat + away * sin, back * (1.0 - cos), cut * (1.0 - cos));
+                // Lapped over the front, which is drawn in strips: edges that
+                // only meet it leave pinholes.
+                let lapped = if sin == 0.0 { y - away.signum() * LAP } else { y };
+                [
+                    (shade, [[l + inward, lapped, behind], [inner_r, lapped, behind]]),
+                    (spine_lit, [[l + inward, y, depth - behind], [l + inward, y, behind]]),
+                    (opening_lit, [[inner_r + cut * cos, y, back], [inner_r + cut * cos, y, depth - back]]),
+                ]
+            };
+            let [near_colour, far_colour] = [a, b].map(|(sin, _)| if up { colour(sin, 0.0) } else { colour(0.0, sin) });
+            for ((dim, near), (_, far)) in lines(a).into_iter().zip(lines(b)) {
+                // Clockwise from outside: downward on top, upward at the foot.
+                if up {
+                    piece_of(canvas, dim, [far[0], far[1], near[1], near[0]], [far_colour, far_colour, near_colour, near_colour]);
+                } else {
+                    piece_of(canvas, dim, [near[0], near[1], far[1], far[0]], [near_colour, near_colour, far_colour, far_colour]);
+                }
+            }
+        }
+        // Up the front's far edge.
+        let x = |(sin, _): (f32, f32)| inner_r + cut * sin;
+        let behind = |(_, cos): (f32, f32)| back * (1.0 - cos);
+        let turned = |(sin, _): (f32, f32)| plastic.mix(Color::WHITE, 0.30).mix(side_on, sin);
+        piece_of(canvas, shade, [[x(a), upper, behind(a)], [x(b), upper, behind(b)], [x(b), lower, behind(b)], [x(a), lower, behind(a)]], [turned(a), turned(b), turned(b), turned(a)]);
+    }
+    // The corners where those meet, toward the opening side.
+    for round in 0..ROUND {
+        for piece in 0..ROUND {
+            let (around, over) = (quarter(round), quarter(piece));
+            for (flat, away, up) in [(upper, -cut, true), (lower, cut, false)] {
+                // At `a` of the way from the front to the side and `o` of the
+                // way from there to the top or foot.
+                let at = |a: (f32, f32), o: (f32, f32)| [inner_r + cut * a.0 * o.1, flat + away * o.0, back * (1.0 - a.1 * o.1)];
+                let tint = |a: (f32, f32), o: (f32, f32)| {
+                    let level = if up { colour(o.0, 0.0) } else { colour(0.0, o.0) };
+                    level.mix(side_on, a.0 * o.1)
+                };
+                let [a0, a1] = around;
+                let [o0, o1] = over;
+                // Begun at a corner that stays apart where the turn closes.
+                let order = if up { [(a1, o0), (a0, o0), (a0, o1), (a1, o1)] } else { [(a0, o0), (a1, o0), (a1, o1), (a0, o1)] };
+                piece_of(canvas, shade, order.map(|(a, o)| at(a, o)), order.map(|(a, o)| tint(a, o)));
+            }
         }
     }
-    canvas.card = Some(front);
-    canvas.shade = shade;
-    self::front(canvas, art, index, game, rect, opening);
     (canvas.card, canvas.shade, canvas.soft) = outer;
     front
 }

@@ -16,6 +16,7 @@ use xbox360_draw::draw::DrawList;
 use xbox360::sys::mmio::GpuRegisters;
 use xbox360::sys::xboxkrnl::{self, DisplayInformation};
 use xbox360_gpu::Gpu;
+use xbox360_gpu::Samples;
 use xbox360_video::{Display, FrameView};
 
 use crate::bootlog::BootLog;
@@ -133,6 +134,15 @@ fn check_first_frame(display: &mut Display, log: &mut BootLog) {
     log.line(&format!("GPU finished the first frame, {} of 1024 sampled pixels written", display.sample_shown()));
 }
 
+/// The renderer's samples for the smoothing setting.
+fn samples(smoothing: u8) -> Samples {
+    match smoothing {
+        4 => Samples::Four,
+        2 => Samples::Two,
+        _ => Samples::One,
+    }
+}
+
 /// Shows the dashboard until something else is to be started, then shuts the
 /// display down.
 fn dashboard() -> Result<Leave, String> {
@@ -163,7 +173,9 @@ fn dashboard() -> Result<Leave, String> {
 
     // The first picture comes before any drive is scanned.
     log.line("drawing the first frame");
+    app.smoothed = app.model.config.smoothing > 1;
     app.draw(&mut list, size.width, size.height);
+    gpu.set_samples(samples(app.model.config.smoothing));
     gpu.render(&mut display, &list).map_err(|e| format!("frame: {e}"))?;
     log.line("first frame sent to the GPU");
     check_first_frame(&mut display, &mut log);
@@ -172,9 +184,12 @@ fn dashboard() -> Result<Leave, String> {
     let mut presenter = Presenter::new();
     // While a menu is up: since when, the seconds noted and the frames sent.
     let mut menu_since = (Instant::now(), 0, 0u32);
-    presenter.show(&mut display, &mut gpu, &list).map_err(|e| format!("frame: {e}"))?;
+    let smoothing = samples(app.model.config.smoothing);
+    presenter.show(&mut display, &mut gpu, &list, smoothing).map_err(|e| format!("frame: {e}"))?;
 
     let mut redraws_noted = 0;
+    let mut smoothed_noted = false;
+    let mut unsmoothed_noted = false;
     let mut last = Instant::now();
     let mut scanning = None;
     let mut scanned = false;
@@ -269,12 +284,25 @@ fn dashboard() -> Result<Leave, String> {
             continue;
         }
         if redraw != Redraw::No {
+            app.smoothed = app.model.config.smoothing > 1 && !presenter.unsmoothed();
             app.draw(&mut list, size.width, size.height);
         }
         sent = Instant::now();
+        let smoothing = samples(app.model.config.smoothing);
         // Waits for the previous frame to reach the screen, which paces the
         // loop at the refresh rate.
-        let attempts = presenter.show(&mut display, &mut gpu, &list).map_err(|e| format!("frame: {e}"))?;
+        let attempts = presenter.show(&mut display, &mut gpu, &list, smoothing).map_err(|e| format!("frame: {e}"))?;
+        if smoothing != Samples::One && !smoothed_noted {
+            smoothed_noted = true;
+            log.line(&format!("first smoothed frame: {attempts} attempts"));
+        }
+        if presenter.unsmoothed() && !unsmoothed_noted {
+            unsmoothed_noted = true;
+            log.line("smoothed frames did not arrive; smoothing is off until the next start");
+            // Drawn again with the soft edges that smoothing does without.
+            app.smoothed = false;
+            app.draw(&mut list, size.width, size.height);
+        }
         let shown = display.system_picture();
         if shown.map(|p| (p.address, p.width, p.height)) != system_picture.map(|p: xbox360_video::SystemPicture| (p.address, p.width, p.height)) {
             system_picture = shown;

@@ -85,6 +85,23 @@ for covers that were not found. Homebrew and emulators keep a blank case.
 Games are shown as **3D** cases or **Flat** fronts, under Settings, Appearance,
 **Game boxes**.
 
+"Smooth edges", under Appearance, is how many samples the console takes of each
+pixel: 4x (the default), 2x or off. It has no effect in Xenia or the preview.
+
+"Game list", under Appearance, picks how a library is laid out, for the theme
+in use. **A** or **Right** goes to the next, **Left** to the one before.
+
+| Name | What it looks like |
+| --- | --- |
+| Coverflow | A line of covers with the chosen one in the middle (the default) |
+| NXE | The NXE's row, receding to the right of the chosen one |
+| Aisle | Spines running off into the distance, the chosen game out in front |
+| Carousel | Fronts round a curve, the chosen one largest |
+| Lineup | Fronts in a straight line, the chosen one larger |
+| Bookshelf | Spines side by side, the chosen game out in front |
+
+The last four go round: past the last game comes the first again.
+
 ## The NXE theme
 
 Three sections, stacked as on the console: **My Xbox** at the bottom, with

@@ -9,10 +9,10 @@ use crate::app::{Avatar, Action, Filter, HEIGHT, MenuKind, Model, WIDTH};
 use crate::art::{Art, Picture};
 use crate::assets::{Face, Icon};
 use crate::canvas::{Canvas, Color, Rect};
-use crate::config::{BoxStyle, ThemeKind};
+use crate::config::{BoxStyle, GameList, ThemeKind};
 use crate::input::Button;
 use crate::library::Category;
-use crate::theme::{self, Key, Palette};
+use crate::theme::{self, Key, Palette, coverflow, shelf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
@@ -207,12 +207,24 @@ pub fn press(model: &mut Model, button: Button) -> Option<Action> {
     let cursor = model.nxe.cursor().min(last);
     let section = model.nxe.section;
     let browsing = model.nxe.open.is_none();
+    // A library of games may be laid out in a way that goes round.
+    let list = match cards.get(cursor) {
+        Some(Card::Game(_)) => model.config.game_list(),
+        _ => GameList::Nxe,
+    };
+    let count = cards.len();
     let state = &mut model.nxe;
+    let travel = |state: &mut State, by: isize| {
+        let (to, turns) = list.travel(cursor, by, count);
+        state.set_cursor(to);
+        // The row goes on the way it was going.
+        state.pos.value -= (turns * count as isize) as f32;
+    };
     match button {
-        Button::Left => state.set_cursor(cursor.saturating_sub(1)),
-        Button::Right => state.set_cursor((cursor + 1).min(last)),
-        Button::Lb => state.set_cursor(cursor.saturating_sub(5)),
-        Button::Rb => state.set_cursor((cursor + 5).min(last)),
+        Button::Left => travel(state, -1),
+        Button::Right => travel(state, 1),
+        Button::Lb => travel(state, -5),
+        Button::Rb => travel(state, 5),
         Button::Lt => state.set_cursor(0),
         Button::Rt => state.set_cursor(last),
         Button::Up if browsing && section > 0 => state.go_to(section - 1),
@@ -280,6 +292,14 @@ pub fn shows_avatar(model: &Model) -> bool {
 
 // The layout is measured from the console's own dashboard at 1280x720.
 
+/// The height of the chosen cover in a line of them, and where its middle is:
+/// under the library's name and clear of the hints.
+const LINE_H: f32 = 300.0;
+/// Where the other layouts stand: under the names, over the chosen one's.
+const STAGE: shelf::Stage = shelf::Stage { k: 0.80, dx: 0.0, dy: 42.0 };
+const LINE_CY: f32 = 392.0;
+/// Its reflection is faint, for the name is written over it.
+const LINE_SHINE: f32 = 0.16;
 /// Left edge of the selected card.
 const ROW_X: f32 = 96.0;
 /// The height on screen that the row recedes towards.
@@ -759,6 +779,42 @@ fn row(canvas: &mut Canvas, art: &mut Art, model: &Model, cards: &[Card], pos: f
     canvas.opacity = 1.0;
 }
 
+/// The height the row recedes towards, `lift` above its place.
+pub fn row_horizon(lift: f32) -> f32 {
+    VANISH_Y - lift
+}
+
+/// A row of `games` alone, for another theme.
+pub fn game_row(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize], pos: f32, offset: [f32; 2], alpha: f32) {
+    let cards: Vec<Card> = games.iter().map(|&index| Card::Game(index)).collect();
+    row(canvas, art, model, &cards, pos, offset, alpha);
+}
+
+/// An open library as a line of covers, `depth` of the way in, with the
+/// chosen game's name under it.
+fn cover_line(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize], pos: f32, depth: f32) {
+    let cx = WIDTH / 2.0 + (1.0 - depth) * 360.0;
+    coverflow::covers(canvas, art, model, games, pos, depth, coverflow::Line { height: LINE_H, cx, cy: LINE_CY, shine: LINE_SHINE });
+}
+
+fn line_caption(canvas: &mut Canvas, model: &Model, games: &[usize], depth: f32) {
+    let cursor = model.nxe.cursor().min(games.len().saturating_sub(1));
+    let Some(game) = games.get(cursor).map(|&i| &model.games[i]) else {
+        return;
+    };
+    let cx = WIDTH / 2.0 + (1.0 - depth) * 360.0;
+    let y = LINE_CY + LINE_H / 2.0 + 14.0;
+    canvas.opacity = depth;
+    // The reflections darken behind the words.
+    canvas.glow(cx, y + 26.0, 560.0, 100.0, Color::BLACK.alpha(0.42));
+    let name = canvas.fit(Face::Heading, &game.name, 760.0);
+    let width = canvas.measure(Face::Heading, &name);
+    canvas.text_shadowed(cx - width / 2.0, y, Face::Heading, Color::WHITE, &name);
+    let count = format!("{} of {}", cursor + 1, games.len());
+    canvas.sized(1.12, |canvas| canvas.text_center(cx, y + 36.0, Face::Small, Color::WHITE.alpha(0.80), &count));
+    canvas.opacity = 1.0;
+}
+
 /// The position in the row and, for a game, its name, under the selected
 /// card.
 fn row_caption(canvas: &mut Canvas, model: &Model, cards: &[Card], offset: [f32; 2], alpha: f32) {
@@ -866,9 +922,28 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         let open = state.open.is_some();
         let pos = if open { pos } else { state.game_cursors[filter_index(state.shown)] as f32 };
         let offset = [(1.0 - depth) * 360.0, 0.0];
-        row(canvas, art, model, &cards, pos, offset, depth);
-        if open {
-            row_caption(canvas, model, &cards, offset, depth);
+        let games = model.games_in(state.shown);
+        // An empty library has a card saying so, which the row shows.
+        let list = model.config.game_list();
+        if list != GameList::Nxe && !games.is_empty() {
+            if list == GameList::Coverflow {
+                cover_line(canvas, art, model, &games, pos, depth);
+            } else {
+                let mut stage = shelf::Stage { dx: (1.0 - depth) * 360.0, ..STAGE };
+                // The aisle's far end is high up: keep it under the names.
+                if list == GameList::Aisle {
+                    stage.dy += 45.0;
+                }
+                shelf::draw(canvas, art, model, &games, pos, depth, stage);
+            }
+            if open {
+                line_caption(canvas, model, &games, depth);
+            }
+        } else {
+            row(canvas, art, model, &cards, pos, offset, depth);
+            if open {
+                row_caption(canvas, model, &cards, offset, depth);
+            }
         }
     }
 

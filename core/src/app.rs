@@ -93,6 +93,9 @@ pub enum Action {
     NextRest,
     ToggleClock,
     ToggleBoxes,
+    NextSmoothing,
+    /// The game list this many on.
+    StepGameList(isize),
     ToggleSounds,
     ToggleDownloads,
     Rescan,
@@ -216,9 +219,11 @@ impl Model {
             ],
             MenuKind::Appearance => vec![
                 item(Icon::Monitor, "Theme", self.config.theme.name(), Action::SwitchTheme),
+                item(Icon::Grid, "Game list", self.config.game_list().name(), Action::StepGameList(1)),
                 item(Icon::Palette, "Colour", theme::accent_name(self.config.accent), Action::NextAccent),
                 item(Icon::Person, "Avatar", if self.config.avatar { "On" } else { "Off" }, Action::ToggleAvatar),
                 item(Icon::Grid, "Game boxes", self.config.boxes.name(), Action::ToggleBoxes),
+                item(Icon::Monitor, "Smooth edges", match self.config.smoothing { 1 => "Off", 2 => "2x", _ => "4x" }, Action::NextSmoothing),
                 item(Icon::Rings, "Sound effects", if self.config.sounds { "On" } else { "Off" }, Action::ToggleSounds),
             ],
             MenuKind::Library => {
@@ -319,6 +324,8 @@ struct Loading {
 }
 
 pub struct App<P: Platform> {
+    /// Set where the renderer smooths edges itself.
+    pub smoothed: bool,
     pub platform: P,
     pub model: Model,
     pub assets: Assets,
@@ -364,7 +371,7 @@ impl<P: Platform> App<P> {
             scanning: None,
         };
         let art = Art::new(platform.worker());
-        let mut app = Self { platform, model, assets: Assets::new(store), art, downloads: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
+        let mut app = Self { smoothed: false, platform, model, assets: Assets::new(store), art, downloads: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
         app.rescan();
         app.read_profile(store);
         app.load_card_art(store);
@@ -625,6 +632,10 @@ impl<P: Platform> App<P> {
                 step(&mut model.config.accent, theme::ACCENTS);
                 changed = true;
             }
+            Action::NextSmoothing => {
+                model.config.next_smoothing();
+                changed = true;
+            }
             Action::ToggleAvatar => {
                 model.config.avatar ^= true;
                 changed = true;
@@ -652,6 +663,10 @@ impl<P: Platform> App<P> {
                     BoxStyle::Solid => BoxStyle::Flat,
                     BoxStyle::Flat => BoxStyle::Solid,
                 };
+                changed = true;
+            }
+            Action::StepGameList(by) => {
+                model.config.step_game_list(by);
                 changed = true;
             }
             Action::ToggleSounds => {
@@ -779,6 +794,9 @@ impl<P: Platform> App<P> {
                     Button::Left | Button::Right => {
                         action = items.get(at).filter(|i| !i.value.is_empty()).map(|i| i.action.clone());
                         action = action.filter(|a| !matches!(a, Action::Menu(_)));
+                        if button == Button::Left && matches!(action, Some(Action::StepGameList(_))) {
+                            action = Some(Action::StepGameList(-1));
+                        }
                     }
                     Button::B | Button::Start => action = Some(Action::Back),
                     _ => {}
@@ -940,6 +958,7 @@ impl<P: Platform> App<P> {
         }
         let mut canvas = Canvas::new(list, &self.assets);
         canvas.fit_screen(width as f32, height as f32);
+        canvas.smoothed = self.smoothed;
         match self.model.config.theme {
             ThemeKind::Nxe => nxe::draw(&mut canvas, &mut self.art, &self.model),
             ThemeKind::Coverflow => coverflow::draw(&mut canvas, &mut self.art, &self.model),

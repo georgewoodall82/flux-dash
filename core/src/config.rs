@@ -49,10 +49,80 @@ impl BoxStyle {
     }
 }
 
+/// How a theme lays out a library of games.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GameList {
+    /// A line of covers, the chosen one in the middle.
+    #[default]
+    Coverflow,
+    /// The NXE's row, receding to the right of the chosen one.
+    Nxe,
+    /// Spines running into the distance, the chosen game out in front.
+    Aisle,
+    /// Fronts round a curve, the chosen one largest.
+    Carousel,
+    /// Fronts in a straight line, the chosen one larger.
+    Lineup,
+    /// Spines side by side, the chosen game out in front.
+    Bookshelf,
+}
+
+impl GameList {
+    pub const ALL: [GameList; 6] = [Self::Coverflow, Self::Nxe, Self::Aisle, Self::Carousel, Self::Lineup, Self::Bookshelf];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Coverflow => "Coverflow",
+            Self::Nxe => "NXE",
+            Self::Aisle => "Aisle",
+            Self::Carousel => "Carousel",
+            Self::Lineup => "Lineup",
+            Self::Bookshelf => "Bookshelf",
+        }
+    }
+
+    /// The one `by` places after this in [`ALL`](Self::ALL), going round.
+    pub fn step(self, by: isize) -> Self {
+        let at = Self::ALL.iter().position(|&list| list == self).unwrap_or_default();
+        Self::ALL[(at as isize + by).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+
+    /// Whether past the last game comes the first again.
+    pub fn loops(self) -> bool {
+        !matches!(self, Self::Coverflow | Self::Nxe)
+    }
+
+    /// Where `by` places from `cursor` among `count` games is, and how many
+    /// times that went round: 1 past the end, -1 past the start.
+    pub fn travel(self, cursor: usize, by: isize, count: usize) -> (usize, isize) {
+        if count == 0 {
+            return (0, 0);
+        }
+        let to = cursor as isize + by;
+        if self.loops() {
+            (to.rem_euclid(count as isize) as usize, to.div_euclid(count as isize))
+        } else {
+            (to.clamp(0, count as isize - 1) as usize, 0)
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        Self::ALL.into_iter().find(|list| list.name().eq_ignore_ascii_case(value)).unwrap_or_default()
+    }
+}
+
+/// The choices of [`Config::smoothing`].
+const SMOOTHING: [u8; 3] = [1, 2, 4];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    /// How each theme lays out its games.
+    pub nxe_list: GameList,
+    pub coverflow_list: GameList,
     /// How games are shown in the rows.
     pub boxes: BoxStyle,
+    /// Samples of each pixel on the console, which smooth edges: 1, 2 or 4.
+    pub smoothing: u8,
     /// Sounds as the controller moves about.
     pub sounds: bool,
     /// Fetch missing covers from the internet.
@@ -75,7 +145,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            nxe_list: GameList::Coverflow,
+            coverflow_list: GameList::Coverflow,
             boxes: BoxStyle::Solid,
+            smoothing: 4,
             sounds: true,
             download_covers: true,
             theme: ThemeKind::Nxe,
@@ -109,7 +182,10 @@ impl Config {
                 "theme" => {
                     config.theme = if value.eq_ignore_ascii_case("coverflow") { ThemeKind::Coverflow } else { ThemeKind::Nxe };
                 }
+                "nxe_list" => config.nxe_list = GameList::parse(value),
+                "coverflow_list" => config.coverflow_list = GameList::parse(value),
                 "boxes" => config.boxes = if value.eq_ignore_ascii_case("flat") { BoxStyle::Flat } else { BoxStyle::Solid },
+                "smoothing" => config.smoothing = byte.filter(|n| SMOOTHING.contains(n)).unwrap_or(config.smoothing),
                 "sounds" => config.sounds = value != "0",
                 "download_covers" => config.download_covers = value != "0",
                 "accent" => config.accent = byte.unwrap_or(config.accent),
@@ -134,7 +210,10 @@ impl Config {
             out.push_str("\r\n");
         };
         line("theme", &self.theme.name().to_lowercase());
+        line("nxe_list", &self.nxe_list.name().to_lowercase());
+        line("coverflow_list", &self.coverflow_list.name().to_lowercase());
         line("boxes", &self.boxes.name().to_lowercase());
+        line("smoothing", &self.smoothing.to_string());
         line("sounds", if self.sounds { "1" } else { "0" });
         line("download_covers", if self.download_covers { "1" } else { "0" });
         line("accent", &self.accent.to_string());
@@ -151,6 +230,27 @@ impl Config {
             line("recent", path);
         }
         out
+    }
+
+    /// The game list of the theme in use.
+    pub fn game_list(&self) -> GameList {
+        match self.theme {
+            ThemeKind::Nxe => self.nxe_list,
+            ThemeKind::Coverflow => self.coverflow_list,
+        }
+    }
+
+    pub fn next_smoothing(&mut self) {
+        let at = SMOOTHING.iter().position(|&n| n == self.smoothing).unwrap_or(0);
+        self.smoothing = SMOOTHING[(at + 1) % SMOOTHING.len()];
+    }
+
+    pub fn step_game_list(&mut self, by: isize) {
+        let list = match self.theme {
+            ThemeKind::Nxe => &mut self.nxe_list,
+            ThemeKind::Coverflow => &mut self.coverflow_list,
+        };
+        *list = list.step(by);
     }
 
     pub fn load(home: &Path) -> Self {
@@ -185,8 +285,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_new_lists_go_round_and_the_old_ones_stop() {
+        assert_eq!(GameList::Aisle.travel(4, 1, 5), (0, 1));
+        assert_eq!(GameList::Aisle.travel(0, -1, 5), (4, -1));
+        assert_eq!(GameList::Bookshelf.travel(1, 5, 2), (0, 3));
+        assert_eq!(GameList::Coverflow.travel(4, 1, 5), (4, 0));
+        assert_eq!(GameList::Nxe.travel(2, -5, 5), (0, 0));
+        assert_eq!(GameList::Aisle.travel(0, 1, 0), (0, 0));
+        assert_eq!(GameList::Coverflow.step(-1), GameList::Bookshelf);
+        for list in GameList::ALL {
+            assert_eq!(GameList::parse(&list.name().to_lowercase()), list);
+        }
+    }
+
+    #[test]
     fn settings_survive_a_round_trip() {
-        let mut config = Config { theme: ThemeKind::Coverflow, accent: 3, rest_after: 0, ..Config::default() };
+        let mut config = Config { theme: ThemeKind::Coverflow, nxe_list: GameList::Nxe, smoothing: 2, accent: 3, rest_after: 0, ..Config::default() };
         config.scan.push(r"\Device\Mass0\My Games".into());
         config.toggle_favourite(r"\Device\Mass0\Games\A = B\default.xex");
         config.played("x");

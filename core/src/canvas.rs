@@ -101,7 +101,7 @@ pub struct Card {
 }
 
 /// A face of a box, each drawn flat as it looks from outside it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BoxFace {
     /// Drawn in place.
     Front,
@@ -109,6 +109,8 @@ pub enum BoxFace {
     Left,
     /// The opening side: drawn from x = 0 (the front) to `depth`.
     Right,
+    /// Not a face: a point drawn in place, this far behind the front.
+    At(f32),
 }
 
 impl Card {
@@ -124,6 +126,7 @@ impl Card {
             BoxFace::Front => (p[0] - self.cx, 0.0),
             BoxFace::Left => (-self.half, self.depth - p[0]),
             BoxFace::Right => (self.half, p[0]),
+            BoxFace::At(back) => (p[0] - self.cx, back),
         };
         let ly = p[1] - self.cy;
         // Turned about the middle of the box.
@@ -135,10 +138,43 @@ impl Card {
         [self.cx + x * s, self.cy + ly * s]
     }
 
+    /// Whether a flat piece with these corners, clockwise from outside, is
+    /// turned toward the viewer. Each is across from the middle of the box,
+    /// down the screen as if it faced the viewer, and back from its front.
+    pub fn shows(self, corners: [[f32; 3]; 4]) -> bool {
+        let [a, b, c, _] = corners.map(|[x, y, back]| Card { face: BoxFace::At(back), ..self }.project([self.cx + x, y]));
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0.5
+    }
+
     /// Whether this face of the box is turned toward the viewer.
     pub fn visible(self, rect: Rect) -> bool {
         let [a, b, c] = [[rect.x, rect.y], [rect.right(), rect.y], [rect.right(), rect.bottom()]].map(|p| self.project(p));
         (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0.5
+    }
+}
+
+/// Draws what is in the upright `from` onto four corners, clockwise from the
+/// top left: an upright flat thing seen at a slant, the farther of its sides
+/// the shorter, or one merely stretched.
+#[derive(Clone, Copy)]
+pub struct Warp {
+    pub from: Rect,
+    pub to: [[f32; 2]; 4],
+}
+
+impl Warp {
+    fn map(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let (u, v) = ((x - self.from.x) / self.from.w, (y - self.from.y) / self.from.h);
+        let [tl, tr, br, bl] = self.to;
+        // In perspective the nearer, taller side takes more of the width.
+        let tall = |a: [f32; 2], b: [f32; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+        let (left, right) = (tall(tl, bl), tall(tr, br));
+        let u = u * left / ((1.0 - u) * right + u * left).max(0.001);
+        [0, 1].map(|i| {
+            let top = tl[i] + (tr[i] - tl[i]) * u;
+            let bottom = bl[i] + (br[i] - bl[i]) * u;
+            top + (bottom - top) * v
+        })
     }
 }
 
@@ -157,6 +193,9 @@ pub struct Canvas<'a> {
     list: &'a mut DrawList,
     pub assets: &'a Assets,
     pub card: Option<Card>,
+    pub warp: Option<Warp>,
+    /// A quarter turn, made before anything else is done to a point.
+    turn: Option<Warp>,
     /// Multiplies the opacity of everything drawn.
     pub opacity: f32,
     /// Darkens everything drawn, from 0 for not at all.
@@ -164,6 +203,9 @@ pub struct Canvas<'a> {
     /// Whether rectangles get a soft edge a pixel wide, however they are
     /// turned.
     pub soft: bool,
+    /// The renderer smooths the edges of triangles itself, so flat shapes are
+    /// not faded out past theirs as well, which would blur them.
+    pub smoothed: bool,
     /// Multiplies the size of text.
     pub text_scale: f32,
     mirror: Option<Mirror>,
@@ -181,9 +223,12 @@ impl<'a> Canvas<'a> {
             list,
             assets,
             card: None,
+            warp: None,
+            turn: None,
             opacity: 1.0,
             shade: 0.0,
             soft: false,
+            smoothed: false,
             text_scale: 1.0,
             mirror: None,
             clip: None,
@@ -207,7 +252,7 @@ impl<'a> Canvas<'a> {
     }
 
     fn vertex(&mut self, x: f32, y: f32, u: f32, v: f32, color: Color) -> u32 {
-        let mut point = [x, y];
+        let mut point = self.turn.map_or([x, y], |turn| turn.map([x, y]));
         let mut opacity = self.opacity;
         // Mirrored before the perspective, so that the reflection of a turned
         // card stays joined to it.
@@ -215,9 +260,10 @@ impl<'a> Canvas<'a> {
             point[1] = 2.0 * mirror.axis - point[1];
             opacity *= mirror.strength * (1.0 - (point[1] - mirror.axis) / mirror.depth).clamp(0.0, 1.0);
         }
-        let position = match self.card {
-            Some(card) => card.project(point),
-            None => point,
+        let position = match (self.warp, self.card) {
+            (Some(warp), _) => warp.map(point),
+            (None, Some(card)) => card.project(point),
+            (None, None) => point,
         };
         let position = [self.origin[0] + position[0] * self.scale, self.origin[1] + position[1] * self.scale];
         let light = 1.0 - self.shade;
@@ -233,6 +279,16 @@ impl<'a> Canvas<'a> {
         let _ = self.list.push(state, &self.vertices, &self.triangles);
         self.vertices.clear();
         self.triangles.clear();
+    }
+
+    /// Draws on its side, top to the right: what `draw` puts in the upright
+    /// rectangle it is given fills `rect`, a unit of it `unit` units here.
+    pub fn sideways(&mut self, rect: Rect, unit: f32, draw: impl FnOnce(&mut Self, Rect)) {
+        let across = Rect::new(rect.x, rect.y, rect.h / unit, rect.w / unit);
+        let to = [[rect.right(), rect.y], [rect.right(), rect.bottom()], [rect.x, rect.bottom()], [rect.x, rect.y]];
+        let outer = self.turn.replace(Warp { from: across, to });
+        draw(self, across);
+        self.turn = outer;
     }
 
     /// Draws with everything outside `rect` cut off.
@@ -264,7 +320,7 @@ impl<'a> Canvas<'a> {
             }
         }
         let base = self.vertices.len() as u32;
-        let columns = if self.card.is_some() { columns.max(((rect.w / 16.0) as usize).clamp(1, CARD_STRIPS)) } else { columns };
+        let columns = if self.card.is_some() || self.warp.is_some() { columns.max(((rect.w / 16.0) as usize).clamp(1, CARD_STRIPS)) } else { columns };
         for i in 0..=columns {
             let t = i as f32 / columns as f32;
             let x = rect.x + rect.w * t;
@@ -277,7 +333,7 @@ impl<'a> Canvas<'a> {
             self.triangles.push([a, a + 2, a + 3]);
             self.triangles.push([a, a + 3, a + 1]);
         }
-        if self.soft {
+        if self.soft && !self.smoothed {
             // Round the outside: along the top, then back along the bottom.
             let columns = columns as u32;
             let top = (0..=columns).map(|i| base + i * 2);
@@ -531,6 +587,61 @@ impl<'a> Canvas<'a> {
     }
 
     /// A filled convex polygon with a one pixel soft edge.
+    /// Four corners, clockwise, shading from one corner's colour to another's.
+    pub fn quad(&mut self, points: [[f32; 2]; 4], colors: [Color; 4]) {
+        let base = self.vertices.len() as u32;
+        for (p, color) in points.into_iter().zip(colors) {
+            self.vertex(p[0], p[1], 0.0, 0.0, color);
+        }
+        self.triangles.push([base, base + 1, base + 2]);
+        self.triangles.push([base, base + 2, base + 3]);
+        if self.soft && !self.smoothed {
+            self.feather(&[base, base + 1, base + 2, base + 3]);
+        }
+        self.flush(None);
+    }
+
+    /// Four corners anywhere on the box `card` is of, placed as `Card::shows`
+    /// takes them.
+    pub fn solid(&mut self, card: Card, corners: [[f32; 3]; 4], colors: [Color; 4]) {
+        let outer = self.card;
+        let base = self.vertices.len() as u32;
+        for ([x, y, back], color) in corners.into_iter().zip(colors) {
+            self.card = Some(Card { face: BoxFace::At(back), ..card });
+            self.vertex(card.cx + x, y, 0.0, 0.0, color);
+        }
+        self.card = outer;
+        self.triangles.push([base, base + 1, base + 2]);
+        self.triangles.push([base, base + 2, base + 3]);
+        if self.soft && !self.smoothed {
+            self.feather(&[base, base + 1, base + 2, base + 3]);
+        }
+        self.flush(None);
+    }
+
+    /// A band between two edges, shading across: each step is a point on one
+    /// edge, the point facing it on the other, and their colours.
+    pub fn band(&mut self, steps: &[([f32; 2], [f32; 2], Color, Color)]) {
+        let base = self.vertices.len() as u32;
+        for &(one, other, colour, faded) in steps {
+            self.vertex(one[0], one[1], 0.0, 0.0, colour);
+            self.vertex(other[0], other[1], 0.0, 0.0, faded);
+        }
+        let columns = steps.len().saturating_sub(1) as u32;
+        for i in 0..columns {
+            let a = base + i * 2;
+            self.triangles.push([a, a + 2, a + 3]);
+            self.triangles.push([a, a + 3, a + 1]);
+        }
+        if self.soft && !self.smoothed {
+            let ones = (0..=columns).map(|i| base + i * 2);
+            let others = (0..=columns).rev().map(|i| base + i * 2 + 1);
+            let around: Vec<u32> = ones.chain(others).collect();
+            self.feather(&around);
+        }
+        self.flush(None);
+    }
+
     pub fn polygon(&mut self, points: &[[f32; 2]], color: Color) {
         if points.len() < 3 {
             return;
@@ -565,6 +676,38 @@ impl<'a> Canvas<'a> {
         self.flush(Some(texture));
     }
 
+    /// `texture` stretched in perspective onto four corners, clockwise from
+    /// its top left, its far side being the shorter.
+    pub fn stretched(&mut self, corners: [[f32; 2]; 4], texture: TextureId, top: Color, bottom: Color) {
+        self.stretched_part(corners, texture, [0.0, 0.0, 1.0, 1.0], top, bottom);
+    }
+
+    /// As [`Self::stretched`], with the part `uv` of the texture (left, top,
+    /// right, bottom).
+    pub fn stretched_part(&mut self, corners: [[f32; 2]; 4], texture: TextureId, uv: [f32; 4], top: Color, bottom: Color) {
+        let [tl, tr, ..] = corners;
+        // Long enough to be cut into as many strips as the perspective needs.
+        let from = Rect::new(0.0, 0.0, (tr[0] - tl[0]).hypot(tr[1] - tl[1]).max(1.0), 1.0);
+        let outer = (self.warp.replace(Warp { from, to: corners }), std::mem::replace(&mut self.soft, false));
+        self.image_part(from, texture, uv, top, bottom);
+        (self.warp, self.soft) = outer;
+    }
+
+    /// A line a pixel wide from `a` to `b`, fading to nothing either side, so
+    /// that many of them close together do not ripple.
+    pub fn hairline(&mut self, a: [f32; 2], b: [f32; 2], color: Color) {
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]).max(0.001);
+        let pixel = 1.0 / self.scale.max(0.001);
+        let out = [(a[1] - b[1]) / length * pixel, (b[0] - a[0]) / length * pixel];
+        let clear = color.alpha(0.0);
+        let soft = std::mem::replace(&mut self.soft, false);
+        for side in [-1.0, 1.0] {
+            let off = |p: [f32; 2]| [p[0] + out[0] * side, p[1] + out[1] * side];
+            self.quad([a, b, off(b), off(a)], [color, color, clear, clear]);
+        }
+        self.soft = soft;
+    }
+
     pub fn icon(&mut self, icon: Icon, cx: f32, cy: f32, size: f32, color: Color) {
         let uv = self.assets.icon_uv(icon);
         self.grid(Rect::centered(cx, cy, size, size), uv, 1, |_, _| color);
@@ -582,12 +725,19 @@ impl<'a> Canvas<'a> {
         self.assets.measure(face, text) * self.text_scale
     }
 
+    /// Whether what is drawn lies flat on the screen, where lettering is put
+    /// on whole pixels to stay sharp. On a case, which moves by parts of a
+    /// pixel, that would make it jiggle.
+    fn still(&self) -> bool {
+        self.card.is_none() && self.warp.is_none() && self.turn.is_none()
+    }
+
     /// Draws one line with its top at `y` and returns its width.
     pub fn text(&mut self, x: f32, y: f32, face: Face, color: Color, text: &str) -> f32 {
         let font = self.assets.face(face);
         let scale = self.assets.scale(face) * self.text_scale;
         let baseline = y + font.ascent as f32 * scale;
-        let snap = self.card.is_none() && scale == 1.0 && self.scale == 1.0;
+        let snap = self.still() && scale == 1.0 && self.scale == 1.0;
         let (atlas_w, atlas_h) = self.assets.font_atlas_size();
         let mut pen = x;
         // Letters have soft edges of their own.
@@ -619,7 +769,10 @@ impl<'a> Canvas<'a> {
 
     pub fn text_center(&mut self, cx: f32, y: f32, face: Face, color: Color, text: &str) {
         let width = self.measure(face, text);
-        self.text((cx - width / 2.0).floor(), y, face, color, text);
+        let x = cx - width / 2.0;
+        // Lettering sized to what it is on moves and grows with that.
+        let flat = self.still() && self.text_scale == 1.0;
+        self.text(if flat { x.floor() } else { x }, y, face, color, text);
     }
 
     pub fn text_right(&mut self, right: f32, y: f32, face: Face, color: Color, text: &str) -> f32 {

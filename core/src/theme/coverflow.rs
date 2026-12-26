@@ -6,9 +6,9 @@ use crate::app::{Action, Filter, HEIGHT, MenuKind, Model, WIDTH};
 use crate::art::Art;
 use crate::assets::{Face, Icon};
 use crate::canvas::{Canvas, Card, Color, Rect};
-use crate::config::{BoxStyle, ThemeKind};
+use crate::config::{BoxStyle, GameList, ThemeKind};
 use crate::input::Button;
-use crate::theme::{self, Key, Palette};
+use crate::theme::{self, Key, Palette, nxe, shelf};
 
 #[derive(Debug)]
 pub struct State {
@@ -46,12 +46,19 @@ pub fn press(model: &mut Model, button: Button) -> Option<Action> {
     let cursor = model.flow.cursors[filter].min(last);
     let selected = games.get(cursor).copied();
     let move_to = |model: &mut Model, to: usize| model.flow.cursors[filter] = to;
+    // Along the row, past whose ends some lists go round.
+    let travel = |model: &mut Model, by: isize| {
+        let (to, turns) = model.config.game_list().travel(cursor, by, games.len());
+        model.flow.cursors[filter] = to;
+        // The row goes on the way it was going.
+        model.flow.pos.value -= (turns * games.len() as isize) as f32;
+    };
     let count = Filter::ALL.len();
     match button {
-        Button::Left => move_to(model, cursor.saturating_sub(1)),
-        Button::Right => move_to(model, (cursor + 1).min(last)),
-        Button::Lb => move_to(model, cursor.saturating_sub(8)),
-        Button::Rb => move_to(model, (cursor + 8).min(last)),
+        Button::Left => travel(model, -1),
+        Button::Right => travel(model, 1),
+        Button::Lb => travel(model, -8),
+        Button::Rb => travel(model, 8),
         Button::Lt => move_to(model, 0),
         Button::Rt => move_to(model, last),
         Button::Up => model.flow.choose((filter + count - 1) % count),
@@ -82,6 +89,9 @@ pub fn step(model: &mut Model, dt: f32) -> bool {
 }
 
 const FLOOR: f32 = 496.0;
+/// How far above its place in the NXE theme the row stands, to clear the name.
+const ROW_LIFT: f32 = 56.0;
+const STAGE: shelf::Stage = shelf::Stage { k: 1.0, dx: 0.0, dy: 0.0 };
 const COVER_H: f32 = 374.0;
 const COVER_W: f32 = COVER_H / theme::CASE_HEIGHT;
 const COVER_CY: f32 = 288.0;
@@ -101,10 +111,10 @@ const FLAT_GAP: f32 = 22.0;
 /// Covers shown on each side.
 const REACH: f32 = 4.5;
 
-fn background(canvas: &mut Canvas, palette: Palette) {
+fn background(canvas: &mut Canvas, palette: Palette, floor: f32) {
     let Palette { light, base, dark } = palette;
     let night = Color::rgb(0x05060a);
-    canvas.gradient_v(Rect::new(0.0, 0.0, WIDTH, FLOOR), night.mix(dark, 0.25), night.mix(dark, 0.95));
+    canvas.gradient_v(Rect::new(0.0, 0.0, WIDTH, floor), night.mix(dark, 0.25), night.mix(dark, 0.95));
     canvas.glow(WIDTH / 2.0, 330.0, 1150.0, 620.0, base.alpha(0.62));
     canvas.glow(150.0, 110.0, 640.0, 420.0, light.alpha(0.16));
     canvas.glow(1150.0, 80.0, 560.0, 380.0, base.alpha(0.30));
@@ -122,8 +132,8 @@ fn background(canvas: &mut Canvas, palette: Palette) {
     for (x, y, size, alpha) in BOKEH {
         canvas.icon(Icon::Bokeh, x, y, size, light.alpha(alpha * 2.0));
     }
-    canvas.gradient_v(Rect::new(0.0, FLOOR, WIDTH, HEIGHT - FLOOR), night.mix(dark, 0.65), night);
-    canvas.glow(WIDTH / 2.0, FLOOR, 1280.0, 46.0, light.alpha(0.38));
+    canvas.gradient_v(Rect::new(0.0, floor, WIDTH, HEIGHT - floor), night.mix(dark, 0.65), night);
+    canvas.glow(WIDTH / 2.0, floor, 1280.0, 46.0, light.alpha(0.38));
 }
 
 /// Eases `t` from 0 to 1, slowly at both ends.
@@ -159,22 +169,39 @@ fn place(d: f32, style: BoxStyle) -> (Rect, f32) {
     (Rect::new(cx - COVER_W * scale / 2.0, bottom - height, COVER_W * scale, height), yaw)
 }
 
-fn covers(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize]) {
+/// Where a line of covers stands: the height of the middle one, the middle
+/// of the line across, and of that cover down.
+#[derive(Clone, Copy)]
+pub struct Line {
+    pub height: f32,
+    pub cx: f32,
+    pub cy: f32,
+    /// How strongly the covers show in the floor.
+    pub shine: f32,
+}
+
+const OWN_LINE: Line = Line { height: COVER_H, cx: WIDTH / 2.0, cy: COVER_CY, shine: 0.36 };
+
+/// Draws `games` as a line of covers with the one at `pos` in the middle, all
+/// of them `fade` opaque.
+pub fn covers(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize], pos: f32, fade: f32, line: Line) {
     let style = model.config.boxes;
-    let pos = model.flow.pos.value;
+    // The whole line scales with its height.
+    let k = line.height / COVER_H;
     let reach = match style {
         BoxStyle::Solid => BOX_REACH,
         BoxStyle::Flat => REACH,
-    };
+    } / k;
     let mut shown: Vec<usize> = (0..games.len()).filter(|&i| (i as f32 - pos).abs() <= reach).collect();
     shown.sort_by(|&a, &b| (b as f32 - pos).abs().total_cmp(&(a as f32 - pos).abs()));
     for i in shown {
         let d = i as f32 - pos;
-        let (rect, yaw) = place(d, style);
+        let (own, yaw) = place(d, style);
+        let rect = Rect::new(line.cx + (own.x - WIDTH / 2.0) * k, line.cy + (own.y - COVER_CY) * k, own.w * k, own.h * k);
         let index = games[i];
         let game = &model.games[index];
         let edge = ((reach - d.abs()) / 1.2).clamp(0.0, 1.0);
-        let fade = model.flow.fade.value * edge;
+        let fade = fade * edge;
         // Side covers step back into the dark.
         let dim = (d.abs().min(1.0) * 0.18 + (d.abs() - 1.0).max(0.0) * 0.05).min(0.50);
         // The whole case, fading out down the floor.
@@ -182,33 +209,48 @@ fn covers(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize]) {
         canvas.opacity = fade;
         let front = match style {
             BoxStyle::Solid => {
-                canvas.mirrored(axis, depth, 0.36, |canvas| {
+                canvas.mirrored(axis, depth, line.shine, |canvas| {
                     theme::case(canvas, art, index, game, rect, yaw, dim);
                 });
                 // A shadow where it stands, narrower as it turns.
-                canvas.glow(rect.cx(), rect.bottom() + 2.0, rect.w * (0.55 + 0.80 * yaw.cos()), 30.0, Color::BLACK.alpha(0.55));
+                canvas.glow(rect.cx(), rect.bottom() + 2.0, rect.w * (0.55 + 0.80 * yaw.cos()), 30.0 * k, Color::BLACK.alpha(0.55));
                 theme::case(canvas, art, index, game, rect, yaw, dim)
             }
             BoxStyle::Flat => {
-                canvas.mirrored(axis, depth, 0.36, |canvas| theme::cover(canvas, art, index, game, rect));
-                canvas.shadow(rect.offset(0.0, 8.0), 6.0, 26.0, 0.55);
-                theme::cover(canvas, art, index, game, rect);
-                canvas.rect(rect, Color::BLACK.alpha(dim));
+                canvas.mirrored(axis, depth, line.shine, |canvas| theme::cover(canvas, art, index, game, rect));
+                canvas.shadow(rect.offset(0.0, 8.0 * k), 6.0, 26.0 * k, 0.55);
+                theme::case(canvas, art, index, game, rect, 0.0, dim);
                 Card::flat(rect.cx(), rect.cy(), 0.0)
             }
         };
         canvas.card = Some(front);
         if model.config.is_favourite(&game.key()) {
-            canvas.icon(Icon::Star, rect.right() - 22.0, rect.y + 22.0, 32.0, Color::rgb(0xffd23c));
+            canvas.icon(Icon::Star, rect.right() - 22.0 * k, rect.y + 22.0 * k, 32.0 * k, Color::rgb(0xffd23c));
         }
         canvas.card = None;
     }
     canvas.opacity = 1.0;
 }
 
+/// The floor darkens evenly towards the front, taking the reflections with
+/// it, so that they do not muddy the words.
+fn scrim(canvas: &mut Canvas) {
+    let night = Color::rgb(0x05060a);
+    let (from, to) = (FLOOR - 10.0, 566.0);
+    canvas.gradient_v(Rect::new(0.0, from, WIDTH, to - from), night.alpha(0.0), night.alpha(0.62));
+    canvas.gradient_v(Rect::new(0.0, to, WIDTH, HEIGHT - to), night.alpha(0.62), night.alpha(0.90));
+}
+
 pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
     let palette = theme::palette(ThemeKind::Coverflow, model.config.accent);
-    background(canvas, palette);
+    let list = model.config.game_list();
+    let floor = match list {
+        GameList::Coverflow => FLOOR,
+        // The NXE's row recedes towards a horizon, so the floor reaches up.
+        GameList::Nxe => nxe::row_horizon(ROW_LIFT),
+        _ => shelf::floor(list),
+    };
+    background(canvas, palette, floor);
 
     let filter = model.flow.filter;
     let games = model.games_in(Filter::ALL[filter]);
@@ -227,16 +269,22 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
 
     let cursor = model.flow.cursors[filter];
     if let Some(&selected) = games.get(cursor) {
-        covers(canvas, art, model, &games);
+        let (pos, fade) = (model.flow.pos.value, model.flow.fade.value);
+        // The aisle runs off the bottom corner, in front of the darkening.
+        if list == GameList::Aisle {
+            scrim(canvas);
+        }
+        match list {
+            GameList::Coverflow => covers(canvas, art, model, &games, pos, fade, OWN_LINE),
+            GameList::Nxe => nxe::game_row(canvas, art, model, &games, pos, [0.0, -ROW_LIFT], fade),
+            _ => shelf::draw(canvas, art, model, &games, pos, fade, STAGE),
+        }
         let game = &model.games[selected];
         canvas.text(60.0, 36.0, Face::Body, dim_white, &format!("{} of {}", cursor + 1, games.len()));
         let name = canvas.fit(Face::Title, &game.name, 1100.0);
-        // The floor darkens evenly towards the front, taking the reflections
-        // with it, so that they do not muddy the words.
-        let night = Color::rgb(0x05060a);
-        let (from, to) = (FLOOR - 10.0, 566.0);
-        canvas.gradient_v(Rect::new(0.0, from, WIDTH, to - from), night.alpha(0.0), night.alpha(0.62));
-        canvas.gradient_v(Rect::new(0.0, to, WIDTH, HEIGHT - to), night.alpha(0.62), night.alpha(0.90));
+        if list != GameList::Aisle {
+            scrim(canvas);
+        }
         canvas.text_center(WIDTH / 2.0, 558.0, Face::Title, Color::BLACK.alpha(0.55), &name);
         canvas.text_center(WIDTH / 2.0, 556.0, Face::Title, Color::WHITE, &name);
         let mut detail = format!("{}  ·  {}", game.category.name(), game.volume);
