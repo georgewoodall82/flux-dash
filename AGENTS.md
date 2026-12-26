@@ -1,0 +1,169 @@
+# Flux
+
+A dashboard for RGH Xbox 360s, written from scratch in Rust on a fork of
+xenon-forge. The aims, in order: it looks beautiful, it does everything a
+dashboard should, and it is light enough not to heat the console. The NXE,
+Coverflow and Blades themes should look like what they are named after, not like
+a modern take on it.
+
+`README.md` describes what it does for the person using it. Keep it up to date
+when behaviour changes.
+
+## Layout
+
+| Path | What is in it |
+| --- | --- |
+| `core/` | `flux-core`: everything that is not the console itself. Builds on the PC and the console |
+| `console/` | The console program: implements `Platform`, puts frames on screen |
+| `preview/` | PC program that draws screenshots with a software renderer |
+| `core/assets/` | Fonts and icons, baked by `tools/gen_assets.py` |
+| `tools/` | Xenia runner, asset and scaler generators, fake library maker |
+| `xenon-forge/` | Git submodule: the toolchain and console crates |
+| `toolchains/`, `.buckconfig`, `PACKAGE` | Buck2 set-up |
+| `sounds/`, `icons/` | Copied beside `flux.xex` on the console |
+| `dev_assets/` | Gitignored: logs, videos, reference dashboards, built `.xex` files |
+| `avatar/` | Gitignored: an exported avatar, used only by the preview |
+
+In `core/src/`:
+
+| File | What it does |
+| --- | --- |
+| `app.rs` | State, button handling, menus and overlays. The centre of it all |
+| `platform.rs` | The `Platform` trait, all that core asks of the machine |
+| `theme/mod.rs` | What themes share: colours, menus, keyboard and legend |
+| `theme/{nxe,coverflow,blades}.rs` | The three themes |
+| `theme/shelf.rs`, `theme/listing.rs` | The other game list layouts and the list view |
+| `page.rs`, `theme/page.rs` | A game's details page |
+| `canvas.rs` | Shapes, images and text on a draw list |
+| `art.rs`, `case_art.rs`, `card_art.rs` | Cover loading and caching, case and card pictures |
+| `library.rs`, `formats.rs`, `disc.rs` | Finding and naming games, the disc drive |
+| `covers.rs`, `details.rs`, `http.rs` | Downloading art and game details |
+| `updates.rs` | Title updates |
+| `ftp.rs` | The FTP server |
+| `files.rs` | File manager and copying |
+| `config.rs` | `flux.ini`: settings, favourites, recent and hidden games |
+| `input.rs`, `keyboard.rs` | Controller input, on-screen keyboard |
+| `avatar.rs`, `idle.rs`, `xenos.rs` | Avatar drawing and animation, GPU texture layout |
+| `sound.rs`, `anim.rs`, `assets.rs` | Sounds, gliding values, baked assets |
+
+## Build and test
+
+Run from the project root.
+
+```bash
+xenon-forge/bin/buck2 build -m release //console:flux --show-output
+```
+
+```bash
+cargo test -p flux-core
+```
+
+- Cargo builds `core` and `preview` only. Buck2 builds the console program.
+- Always build the console with `-m release`. Debug builds are far too slow.
+- Leave `rewrite = False` in `console/BUCK`, or Xenia hangs before the first
+  frame.
+- A new dependency of `core` goes in both `core/Cargo.toml` and `core/BUCK`.
+- A passing `cargo test` does not show that the console build compiles. Run
+  both.
+- rustfmt is not installed. Match the file you are in (lines run long).
+
+## Seeing it on the PC
+
+Make a pretend library once, then draw screenshots of it (PPM files):
+
+```bash
+python3 tools/fake_library.py preview/out/library
+```
+
+```bash
+cargo run -p flux-preview --release -- preview/out/library preview/out/shots
+```
+
+The library folder holds `hdd` ("Hard drive"), `usb` ("USB 1") and `home` (where
+the dashboard runs). The preview deletes `home/flux.ini` when it starts, and the
+dashboard can move and delete files in the library, so give it a throwaway copy.
+
+| Variable | Effect |
+| --- | --- |
+| `FLUX_PREVIEW_INI` | Text to start `flux.ini` with, such as `theme=blades` |
+| `FLUX_PREVIEW_ONLINE` | Allow downloads |
+| `FLUX_PREVIEW_DISC` | Folder to stand in for the disc drive |
+| `FLUX_PREVIEW_ONLY` | One scenario: `page`, `disc`, `download` or `blades` |
+| `FLUX_PREVIEW_KEYS` | For `page`: buttons that reach a game, such as `right,right` |
+| `FLUX_PREVIEW_UPDATE` | For `page`: also download a title update and use it |
+
+The preview has no anti-aliasing and draws at 1080p. The console draws 1280x720
+and scales it up, so judge looks from a Xenia screenshot.
+
+## Xenia
+
+Xenia Canary and Xvfb live in `tools/xenia/` and `tools/xvfb/`. They are
+gitignored, so a fresh clone does not have them.
+
+```bash
+tools/run-xenia.sh path/to/default.xex preview/out/xenia-run @30:Down,a 35 -- --readback_resolve=full
+```
+
+A number is a screenshot that many seconds in; `@30:keys` presses keys then.
+Keys: `Up`, `Down`, `Left`, `Right`, `a`, `b`, `x`, `y`, `s` (Start), `q` and `e`
+(bumpers). Put a `Library` folder, and `flux.ini` if wanted, beside the `.xex`;
+`boot.log` is written there. `XENIA_GPU=nvidia` uses the graphics card instead of
+the CPU driver.
+
+- Without `--readback_resolve=full` the program cannot see what was drawn.
+- Xenia proves nothing about GPU behaviour. It does not run the resolve's vertex
+  program and ignores the scaler and anti-aliasing registers, all of which have
+  been wrong on hardware while looking right here.
+- It has no avatar system and no internet, and cannot start a game from a
+  folder.
+- Its sockets reach the PC, so the FTP server can be tested at `127.0.0.1`. Set
+  `ftp_port` above 1023. It has no real drives, so nothing is shared.
+- A socket with nothing to read can report "os error 0" instead of
+  "would block". Do not depend on that error's kind.
+
+## The console
+
+- `boot.log` beside `flux.xex` says what each step did and how long slow ones
+  took. `Platform::note` adds to it. Read it first.
+- The user's console runs homebrew through Aurora. Ask before writing to it.
+  Aurora's FTP has corrupted files, so read back anything uploaded and compare.
+- Never block the drawing thread. Start background work on a new thread that
+  calls `platform.worker()` first, which moves it to another core.
+- The networking can listen and connect, but not to loopback. HTTP only, no TLS.
+- Drives are FAT: names are at most 42 characters.
+- Change the copy (resolve) step or other GPU state only with a way to confirm
+  it on the console. Check register values against a primary source.
+- Measure frame rate from one flip to the next, not by loop time.
+- Never shut the avatar system down or free its buffers: it crashed the console.
+  The `ABadAvatar` profile's avatar is never loaded, as that runs an exploit.
+
+## Making changes
+
+- Anything the console must do goes through the `Platform` trait, which both
+  `console/src/console.rs` and `preview/src/main.rs` implement.
+- A setting needs a field, a default, parsing and writing in `config.rs`, and a
+  menu entry and `Action` in `app.rs`.
+- Fixes and missing features in the toolchain go in `xenon-forge/`, not worked
+  around here. Add new GPU paths beside working ones rather than changing them
+  to suit Xenia.
+- `ftp.rs` must never damage a file: no conversion of bytes, uploads replace the
+  old file only when complete, no resuming uploads. Keep it that way.
+
+## Git
+
+- Commit and push only when asked.
+- Short, plain commit messages. No `Co-Authored-By` or "Generated with" lines.
+- No git user may be configured. Use the author already in `git log`.
+- `xenon-forge/` is a separate repository on the `flux-dash` branch of a public
+  fork. Commit there first, then commit the new submodule pointer here. Its
+  `AGENTS.md` has the same commit rules.
+
+## Never publish
+
+- `console/src/scaler_data.rs`, `sounds/` and `icons/` come from Microsoft's and
+  FreeStyle Dash's files. They are committed here for development only. Warn the
+  user before this repository is pushed anywhere public, and never put them in
+  the fork.
+- Anything in `dev_assets/` or `avatar/`: copyrighted files and personal data.
+  Copy nothing from them into either repository.
+- Downloaded covers, game details and title updates.

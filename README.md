@@ -1,12 +1,8 @@
 # Flux
 
 A dashboard for RGH Xbox 360s, written in Rust on a fork of
-[xenon-forge](https://github.com/georgewoodall82/xenon-forge), with two themes:
-**NXE** and **Coverflow**.
-
-> **Not yet seen working on a real console.** The first try froze on a black
-> screen. It has been tested in Xenia Canary and with host tests only. Start it
-> from your current dashboard; do not make it the one your console boots.
+[xenon-forge](https://github.com/georgewoodall82/xenon-forge), with three themes:
+**NXE**, **Coverflow** and **Blades**.
 
 If it stops while starting, hold the power button, then read `boot.log` beside
 `flux.xex`: the last line is the last step that finished. A screen that stays
@@ -272,7 +268,6 @@ console's temperature has not been measured.
 
 ## Not done yet
 
-- FTP.
 - Renaming in the file manager.
 - Summer time: the clock uses the console's time zone only.
 - Blinking and other movement of the avatar's face, and the face layers listed
