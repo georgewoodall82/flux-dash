@@ -14,6 +14,7 @@ use xbox360_draw::dxt::Dxt1;
 use xbox360_draw::image::{AlphaMode, Image};
 use xbox360_draw::texture::TextureStore;
 
+use crate::details::Details;
 use crate::library::Game;
 
 /// Covers kept at once: more than any list shows. Compressed, one takes a
@@ -31,6 +32,8 @@ const TAKEN_A_FRAME: usize = 8;
 /// the largest one drawn.
 const MAX_WIDTH: u32 = 720;
 const MAX_HEIGHT: u32 = 480;
+/// Marks a key that is a file's path, not a game's.
+const FILE_KEY: &str = "file:";
 /// Larger files are not read: a cover is never this big.
 const MAX_FILE: u64 = 4 << 20;
 
@@ -114,6 +117,8 @@ pub struct Art {
     cache: Option<PathBuf>,
     /// Pictures taken in so far.
     loaded: usize,
+    /// What games are about, and pictures from them.
+    pub details: Details,
     /// Covers saved so far, since when, and whether that has been reported.
     prepared: usize,
     preparing: Option<Instant>,
@@ -358,7 +363,8 @@ fn run(job: Job, cache: Option<&Path>) -> Done {
 
 impl Art {
     pub fn new(workers: [fn(); LOADERS], cache: PathBuf) -> Self {
-        Self { workers: workers.map(Some), cache: Some(cache), ..Self::default() }
+        let details = Details::new(cache.with_file_name("Details"));
+        Self { workers: workers.map(Some), cache: Some(cache), details, ..Self::default() }
     }
 
     /// Asks ahead for the small copies of the first games' pictures, so that
@@ -387,6 +393,11 @@ impl Art {
         if self.cache.is_some() {
             self.prepare.push((key, path));
         }
+    }
+
+    /// The same for a picture that is no game's cover.
+    pub fn prepare_file(&mut self, path: PathBuf) {
+        self.prepare_cover(format!("{FILE_KEY}{}", path.to_string_lossy()), path);
     }
 
     pub fn loaded(&self) -> usize {
@@ -420,7 +431,15 @@ impl Art {
         }
         // Past this the half-size copy would look soft.
         let large = width > MAX_WIDTH as f32 / 1.5 || height > MAX_HEIGHT as f32 / 1.5;
-        let key = game.key();
+        self.wanted(game.key(), index, large)
+    }
+
+    /// The picture in a file that is no game's cover.
+    pub fn file(&mut self, path: &Path) -> Option<Picture> {
+        self.wanted(format!("{FILE_KEY}{}", path.to_string_lossy()), usize::MAX, true)
+    }
+
+    fn wanted(&mut self, key: String, index: usize, large: bool) -> Option<Picture> {
         match self.entries.get_mut(&key) {
             Some(Entry::Ready { picture, used, full, asked }) => {
                 *used = self.frame;
@@ -522,10 +541,13 @@ impl Art {
     }
 
     fn job(&self, key: String, index: usize, games: &[Game]) -> Job {
-        let source = games.get(index).filter(|game| game.key() == key).and_then(|game| match &game.cover {
-            Some(path) => Some(Source::File(path.clone())),
-            None => game.thumbnail.clone().map(Source::Bytes),
-        });
+        let source = match key.strip_prefix(FILE_KEY) {
+            Some(path) => Some(Source::File(PathBuf::from(path))),
+            None => games.get(index).filter(|game| game.key() == key).and_then(|game| match &game.cover {
+                Some(path) => Some(Source::File(path.clone())),
+                None => game.thumbnail.clone().map(Source::Bytes),
+            }),
+        };
         // A picture already here is being asked for whole.
         let full = !matches!(self.entries.get(&key), Some(Entry::Wanted { full: false }));
         Job::Load { key, source, full }

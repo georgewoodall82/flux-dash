@@ -109,6 +109,8 @@ pub enum BoxFace {
     Left,
     /// The opening side: drawn from x = 0 (the front) to `depth`.
     Right,
+    /// The back: drawn in place as it looks from behind.
+    Back,
     /// Not a face: a point drawn in place, this far behind the front.
     At(f32),
 }
@@ -126,6 +128,7 @@ impl Card {
             BoxFace::Front => (p[0] - self.cx, 0.0),
             BoxFace::Left => (-self.half, self.depth - p[0]),
             BoxFace::Right => (self.half, p[0]),
+            BoxFace::Back => (self.cx - p[0], self.depth),
             BoxFace::At(back) => (p[0] - self.cx, back),
         };
         let ly = p[1] - self.cy;
@@ -194,6 +197,10 @@ pub struct Canvas<'a> {
     pub assets: &'a Assets,
     pub card: Option<Card>,
     pub warp: Option<Warp>,
+    /// The game whose case is followed, to be flown from where it stands.
+    pub focus: Option<usize>,
+    /// Where the largest case of that game was drawn this frame, and its turn.
+    pub focused: Option<(Rect, f32)>,
     /// A quarter turn, made before anything else is done to a point.
     turn: Option<Warp>,
     /// Multiplies the opacity of everything drawn.
@@ -223,6 +230,8 @@ impl<'a> Canvas<'a> {
             list,
             assets,
             card: None,
+            focus: None,
+            focused: None,
             warp: None,
             turn: None,
             opacity: 1.0,
@@ -377,6 +386,11 @@ impl<'a> Canvas<'a> {
 
     /// Draws the reflection of what `draw` draws: flipped about the line
     /// `axis`, `strength` opaque there and gone `depth` below it.
+    /// Whether what is being drawn is a reflection.
+    pub fn is_mirrored(&self) -> bool {
+        self.mirror.is_some()
+    }
+
     pub fn mirrored(&mut self, axis: f32, depth: f32, strength: f32, draw: impl FnOnce(&mut Self)) {
         self.mirror = Some(Mirror { axis, depth, strength });
         // The far side of a turned card reflects from a little higher up.

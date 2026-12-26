@@ -74,15 +74,41 @@ another folder on every drive, add a line such as `scan=MyGames` to
 game's folder, or a picture named after the title ID or the game in a `Covers`
 folder beside the dashboard. Aurora's `.asset` covers are not read.
 
-Games with no cover have one downloaded into that `Covers` folder, named after
-the title ID. [XboxUnity](https://xboxunity.net) is asked first, as it has whole
-wraps (back, spine and front). When it has none or does not answer, the front
-from Microsoft's store is used, and XboxUnity is tried again at a later start.
+**Downloads:** at each start Flux fetches what any Xbox game is missing, one
+title after another, with a card at the top of the screen showing how many are
+done and left. Covers go into that `Covers` folder, named after the title ID.
+[XboxUnity](https://xboxunity.net) is asked first, as it has whole wraps (back,
+spine and front). When it has none or does not answer, the front from
+Microsoft's store is used, and XboxUnity is tried again at a later start. The
+picture, developer and description shown by the game list come from
+Microsoft's store servers and go into a `Details` folder.
+
 This sends the title IDs of your games to those two services; turn it off under
-Settings, Library, **Download covers**. **Scan drives again** looks once more
+Settings, Library, **Download game art**. **Scan drives again** looks once more
 for covers that were not found. Homebrew and emulators keep a blank case.
 
-Each cover is scaled and compressed once, the first time Flux sees it, and saved
+**Disc drive:** the game in the drive is shown by name in every theme and can
+be started from there: in place of the tray card under NXE, on the Play button
+under Blades, in the games and a corner label under Coverflow, and in the Start
+menu. A game that is installed as well is listed once; its entry starts the
+installed copy and the Play button starts the disc. The name of a game that is
+not installed comes from the disc, or from Microsoft's store.
+
+**Game pages:** Y on a game opens its page: its case spins round out of the
+shelf (not from the list layout), with the maker, genre, release date, star
+rating and description from the store, and buttons to play it, make it a
+favourite, rename it, hide it, delete it, or choose its title update. Hidden
+games come back from Settings, Library, Hidden games. Delete removes the game's
+own folder or package after asking, and refuses one it cannot tell apart from
+other things.
+
+**Title updates:** the page lists the updates already on the console and those
+XboxUnity has for your edition of the game. Downloaded ones wait in
+`TitleUpdates` beside the dashboard; choosing one moves it to where the console
+looks (`Cache` or `Content\…\000B0000` on the hard drive) and moves any other
+back.
+
+Each cover and picture is scaled and compressed once, as soon as Flux has it, and saved
 in a `Cache` folder beside the dashboard. Later starts read those, so a large
 library fills in about as fast as the drive can be read. The folder is safe to
 delete; it is made again.
@@ -119,6 +145,25 @@ The profile card shows your gamertag, gamerscore and gamer picture, or signs
 you in. Your Xbox avatar stands on that card and moves with it; with nobody
 signed in, or for a profile without one, a blank figure stands there.
 
+## Blades
+
+A third theme, made to look like the console's first dashboard: a bowed strip
+with a tab to each of Home, Games, Apps, Files and System, stacked at the sides
+of a coloured panel. Left and right slide the strips across one another, up and
+down choose from the open one, and A opens it; a library of games opens inside
+the panel. Each blade has its own colour (blue, green, orange, purple, slate);
+choosing a colour under Appearance paints every blade with it.
+
+## The game list
+
+"List", under Appearance, Game list, works in every theme and is what Blades
+starts with: names down the left, and on the right a picture from the chosen
+game with its description. Up and down move through it; in Coverflow, left and
+right then change library.
+
+The picture, developer and description are fetched along with the covers (see
+**Downloads** above).
+
 ## Card pictures
 
 The cards use FreeStyle Dash 3's icons and the console's own blank avatar
@@ -127,8 +172,9 @@ plain icons of their own.
 
 ## Sounds
 
-The dashboard makes the NXE's sounds as you move about. Copy the `sounds`
-folder beside `flux.xex`; "Sound effects" under Appearance turns them off.
+The dashboard makes the NXE's sounds as you move about, and Blades those of
+the console's first dashboard. Copy the `sounds` folder beside `flux.xex`;
+"Sound effects" under Appearance turns them off.
 
 ## Files that are not this project's
 
@@ -137,8 +183,8 @@ before publishing the repository:
 
 - `console/src/scaler_data.rs`: numbers computed by Microsoft's code.
 - `icons`: from a FreeStyle Dash 3 skin.
-- `sounds`: from the NXE dashboard, and `btn_focus` and `coverflow` from
-  FreeStyle Dash 3.
+- `sounds`: from the NXE dashboard, `btn_focus` and `coverflow` from
+  FreeStyle Dash 3, and `sounds/blades` from the Blades dashboard.
 
 ## Your avatar
 
@@ -175,7 +221,7 @@ same way. `boot.log` lists what was found.
 | Up / down | Change section | Change list |
 | A | Select, open or play | Play |
 | B | Close a library; back to My Xbox | Back to the first cover, then All Games |
-| Y | Game details | Game details |
+| Y | Game details; eject on the disc card | Game details |
 | X | Favourite | Favourite |
 | LB / RB | Jump 5 | Jump 8 |
 | LT / RT | First / last | First / last |
@@ -183,6 +229,10 @@ same way. `boot.log` lists what was found.
 | Back | | Open or close the tray |
 
 The left stick works like the D-pad. Switch theme from the Start menu.
+
+In Blades, left and right change panel and up and down choose from it; B goes
+back to Home. In an open library LB and RB jump, B closes it, and Y and X do as
+above.
 
 ## Drawing on the console
 
@@ -208,7 +258,7 @@ console's temperature has not been measured.
 
 ## Not done yet
 
-- Menu sounds and FTP.
+- FTP.
 - Renaming in the file manager.
 - Summer time: the clock uses the console's time zone only.
 - Blinking and other movement of the avatar's face, and the face layers listed

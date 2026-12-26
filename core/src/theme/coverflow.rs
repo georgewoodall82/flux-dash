@@ -2,13 +2,13 @@
 //! facing you, the rest turned toward it.
 
 use crate::anim::Smooth;
-use crate::app::{Action, Filter, HEIGHT, MenuKind, Model, WIDTH};
+use crate::app::{Action, Filter, HEIGHT, Model, WIDTH};
 use crate::art::Art;
 use crate::assets::{Face, Icon};
 use crate::canvas::{Canvas, Card, Color, Rect};
 use crate::config::{BoxStyle, GameList, ThemeKind};
 use crate::input::Button;
-use crate::theme::{self, Key, Palette, nxe, shelf};
+use crate::theme::{self, Key, Palette, listing, nxe, shelf};
 
 #[derive(Debug)]
 pub struct State {
@@ -54,15 +54,41 @@ pub fn press(model: &mut Model, button: Button) -> Option<Action> {
         model.flow.pos.value -= (turns * games.len() as isize) as f32;
     };
     let count = Filter::ALL.len();
+    // A list runs down the screen, so the libraries are left and right of it.
+    if model.config.game_list() == GameList::List {
+        match button {
+            Button::Up => travel(model, -1),
+            Button::Down => travel(model, 1),
+            Button::Left => model.flow.choose((filter + count - 1) % count),
+            Button::Right => model.flow.choose((filter + 1) % count),
+            _ => return other(model, button, filter, cursor, last, selected),
+        }
+        return None;
+    }
     match button {
         Button::Left => travel(model, -1),
         Button::Right => travel(model, 1),
-        Button::Lb => travel(model, -8),
-        Button::Rb => travel(model, 8),
         Button::Lt => move_to(model, 0),
         Button::Rt => move_to(model, last),
         Button::Up => model.flow.choose((filter + count - 1) % count),
         Button::Down => model.flow.choose((filter + 1) % count),
+        _ => return other(model, button, filter, cursor, last, selected),
+    }
+    None
+}
+
+/// The buttons that do the same however the games are laid out.
+fn other(model: &mut Model, button: Button, filter: usize, cursor: usize, last: usize, selected: Option<usize>) -> Option<Action> {
+    let move_to = |model: &mut Model, to: usize| model.flow.cursors[filter] = to;
+    match button {
+        Button::Lb => {
+            let (to, _) = model.config.game_list().travel(cursor, -8, last + 1);
+            move_to(model, to);
+        }
+        Button::Rb => {
+            let (to, _) = model.config.game_list().travel(cursor, 8, last + 1);
+            move_to(model, to);
+        }
         Button::B => {
             if cursor > 0 {
                 move_to(model, 0);
@@ -71,7 +97,7 @@ pub fn press(model: &mut Model, button: Button) -> Option<Action> {
             }
         }
         Button::A => return selected.map(Action::Launch),
-        Button::Y => return selected.map(|i| Action::Menu(MenuKind::Game(i))),
+        Button::Y => return selected.map(|i| Action::Details(i)),
         Button::X => return selected.map(Action::ToggleFavourite),
         Button::Back => return Some(Action::ToggleTray),
         _ => {}
@@ -248,6 +274,7 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         GameList::Coverflow => FLOOR,
         // The NXE's row recedes towards a horizon, so the floor reaches up.
         GameList::Nxe => nxe::row_horizon(ROW_LIFT),
+        GameList::List => FLOOR + 90.0,
         _ => shelf::floor(list),
     };
     background(canvas, palette, floor);
@@ -257,14 +284,34 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
     let dim_white = Color::WHITE.alpha(0.66);
 
     canvas.text_center(WIDTH / 2.0, 30.0, Face::Heading, Color::WHITE, Filter::ALL[filter].name());
-    for (y, up) in [(22.0, true), (76.0, false)] {
-        let (x, tip) = (WIDTH / 2.0, if up { -5.0 } else { 5.0 });
-        canvas.polygon(&[[x - 9.0, y], [x, y + tip], [x + 9.0, y]], Color::WHITE.alpha(0.55));
+    // Arrows the way the other libraries are: beside the name of a list's,
+    // above and below it otherwise.
+    let pale = Color::WHITE.alpha(0.55);
+    if list == GameList::List {
+        let reach = canvas.measure(Face::Heading, Filter::ALL[filter].name()) / 2.0 + 24.0;
+        for side in [-1.0, 1.0] {
+            let (x, y) = (WIDTH / 2.0 + side * reach, 48.0);
+            canvas.polygon(&[[x, y - 9.0], [x + side * 5.0, y], [x, y + 9.0]], pale);
+        }
+    } else {
+        for (y, up) in [(22.0, true), (76.0, false)] {
+            let (x, tip) = (WIDTH / 2.0, if up { -5.0 } else { 5.0 });
+            canvas.polygon(&[[x - 9.0, y], [x, y + tip], [x + 9.0, y]], pale);
+        }
     }
     canvas.text_right(WIDTH - 60.0, 30.0, Face::Light, Color::WHITE, &model.clock_text());
     if let Some(t) = model.info.temperatures {
         let text = format!("CPU {:.0}°   GPU {:.0}°", t.cpu, t.gpu);
         canvas.text_right(WIDTH - 60.0, 72.0, Face::Small, dim_white, &text);
+    }
+
+    // Under the temperatures: what is in the drive.
+    if let Some(game) = model.disc_game() {
+        let name = canvas.fit(Face::Small, &game.name, 230.0);
+        let text = format!("In drive: {name}");
+        let width = canvas.measure(Face::Small, &text);
+        canvas.icon(Icon::Disc, WIDTH - 60.0 - width - 16.0, 115.0, 20.0, dim_white);
+        canvas.text_right(WIDTH - 60.0, 104.0, Face::Small, Color::WHITE, &text);
     }
 
     let cursor = model.flow.cursors[filter];
@@ -277,11 +324,17 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         match list {
             GameList::Coverflow => covers(canvas, art, model, &games, pos, fade, OWN_LINE),
             GameList::Nxe => nxe::game_row(canvas, art, model, &games, pos, [0.0, -ROW_LIFT], fade),
+            GameList::List => listing::draw(canvas, art, model, &games, pos, Rect::new(90.0, 110.0, 1100.0, 530.0), 0.0, fade),
             _ => shelf::draw(canvas, art, model, &games, pos, fade, STAGE),
         }
         let game = &model.games[selected];
         canvas.text(60.0, 36.0, Face::Body, dim_white, &format!("{} of {}", cursor + 1, games.len()));
         let name = canvas.fit(Face::Title, &game.name, 1100.0);
+        // The list says all this itself.
+        if list == GameList::List {
+            legend(canvas, list, dim_white);
+            return;
+        }
         if list != GameList::Aisle {
             scrim(canvas);
         }
@@ -307,11 +360,17 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         canvas.text_center(WIDTH / 2.0, 436.0, Face::Body, dim_white, hint);
     }
 
+    legend(canvas, list, dim_white);
+}
+
+fn legend(canvas: &mut Canvas, list: GameList, colour: Color) {
+    // Up and down move along a list, and do the choosing of one otherwise.
+    let upright = if list == GameList::List { "Game" } else { "List" };
     theme::legend(
         canvas,
         232.0,
         680.0,
-        dim_white,
-        &[(Key::A, "Play"), (Key::Y, "Details"), (Key::X, "Favourite"), (Key::Bumpers, "Jump"), (Key::UpDown, "List"), (Key::Start, "Menu")],
+        colour,
+        &[(Key::A, "Play"), (Key::Y, "Details"), (Key::X, "Favourite"), (Key::Bumpers, "Jump"), (Key::UpDown, upright), (Key::Start, "Menu")],
     );
 }

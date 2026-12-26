@@ -39,8 +39,9 @@ impl Platform for Host {
         Ok(())
     }
 
+    /// `FLUX_PREVIEW_DISC` names a folder to stand in for the disc drive.
     fn disc_root(&self) -> Option<PathBuf> {
-        None
+        std::env::var_os("FLUX_PREVIEW_DISC").map(PathBuf::from)
     }
 
     fn system_info(&self) -> SystemInfo {
@@ -141,6 +142,11 @@ impl Preview {
 
     fn shot(&mut self, name: &str) {
         self.settle();
+        self.snap(name);
+    }
+
+    /// A picture of the screen as it is.
+    fn snap(&mut self, name: &str) {
         self.app.draw(&mut self.list, WIDTH, HEIGHT);
         let mut target = RenderTarget::new(&mut self.pixels, WIDTH, HEIGHT, WIDTH).expect("target layout");
         self.renderer.render(&self.list, &mut target);
@@ -169,6 +175,133 @@ fn main() {
     let size = NonZeroU32::new(WIDTH * HEIGHT).expect("pixels").get() as usize;
     let mut preview = Preview { app, renderer, list: DrawList::new(), pixels: vec![Rgba8::default(); size], out };
 
+    // `FLUX_PREVIEW_ONLY=disc`, with `FLUX_PREVIEW_DISC`, pictures what each
+    // theme makes of the game in the drive.
+    if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "disc") {
+        for _ in 0..100 {
+            preview.frame(0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        preview.settle();
+        let model = &preview.app.model;
+        println!("games: {:?}", model.games.iter().map(|game| game.name.as_str()).collect::<Vec<_>>());
+        println!("in drive: {:?}", model.disc_game().map(|game| (game.name.as_str(), game.volume.as_str())));
+        preview.shot("disc-home");
+        preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN]);
+        preview.shot("disc-home-last");
+        return;
+    }
+    // `FLUX_PREVIEW_ONLY=page` presses the buttons in `FLUX_PREVIEW_KEYS` to
+    // reach a game, then pictures its page as it opens, what its buttons lead
+    // to, and as it closes.
+    if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "page") {
+        let button = |name: &str| match name {
+            "up" => pad::UP,
+            "down" => pad::DOWN,
+            "left" => pad::LEFT,
+            "right" => pad::RIGHT,
+            "a" => pad::A,
+            "b" => pad::B,
+            "x" => pad::X,
+            "y" => pad::Y,
+            "start" => pad::START,
+            other => panic!("no button {other}"),
+        };
+        for _ in 0..100 {
+            preview.frame(0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        while preview.app.model.downloading.is_some() {
+            preview.frame(0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        preview.settle();
+        let keys = std::env::var("FLUX_PREVIEW_KEYS").unwrap_or_default();
+        for key in keys.split(',').filter(|key| !key.is_empty()) {
+            preview.press(&[button(key)]);
+        }
+        preview.shot("page-before");
+        // Opening: pictures part way, without waiting for it to finish.
+        preview.frame(pad::Y);
+        for frame in 1..=24 {
+            preview.app.draw(&mut preview.list, WIDTH, HEIGHT);
+            preview.frame(0);
+            if [3, 7, 11, 15, 19].contains(&frame) {
+                preview.snap(&format!("page-open-{frame:02}"));
+            }
+        }
+        preview.shot("page");
+        // Rename.
+        let to_rename = if preview.app.model.disc.is_some_and(|disc| disc.at == 0) { 3 } else { 2 };
+        for _ in 0..to_rename {
+            preview.press(&[pad::RIGHT]);
+        }
+        preview.press(&[pad::A]);
+        preview.shot("page-rename");
+        preview.press(&[pad::B, pad::RIGHT, pad::A]);
+        while preview.app.model.updates.as_ref().is_some_and(|updates| updates.offered.is_none()) {
+            preview.frame(0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        preview.shot("page-updates");
+        // `FLUX_PREVIEW_UPDATE` downloads the last offered and takes it into use.
+        if std::env::var_os("FLUX_PREVIEW_UPDATE").is_some() {
+            let offers = preview.app.model.updates.as_ref().map_or(0, |updates| updates.to_get().0.len());
+            for _ in 0..offers {
+                preview.press(&[pad::DOWN]);
+            }
+            preview.press(&[pad::A]);
+            while preview.app.model.updates.as_ref().is_some_and(|updates| updates.getting.is_some()) {
+                preview.frame(0);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            preview.shot("update-downloaded");
+            // Opened again, it is listed under "No update".
+            preview.press(&[pad::B, pad::A, pad::DOWN, pad::A]);
+            preview.shot("update-used");
+        }
+        preview.press(&[pad::B, pad::RIGHT, pad::RIGHT, pad::A]);
+        preview.shot("page-delete");
+        preview.press(&[pad::B]);
+        preview.frame(pad::B);
+        for _ in 0..4 {
+            preview.app.draw(&mut preview.list, WIDTH, HEIGHT);
+            preview.frame(0);
+        }
+        preview.snap("page-closing");
+        preview.shot("page-after");
+        return;
+    }
+    // `FLUX_PREVIEW_ONLY=download`, with `FLUX_PREVIEW_ONLINE`, pictures the
+    // fetching of game art part way through and after.
+    if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "download") {
+        while preview.app.model.downloading.is_none_or(|got| got.done < 1) && (preview.app.model.scanning.is_some() || preview.app.busy()) {
+            preview.frame(0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        preview.snap("download-running");
+        preview.shot("download-done");
+        preview.press(&[pad::RIGHT, pad::A]);
+        preview.shot("download-list");
+        return;
+    }
+    // `FLUX_PREVIEW_ONLY=blades` takes only the Blades theme's pictures.
+    if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "blades") {
+        preview.shot("blades-home");
+        preview.press(&[pad::DOWN]);
+        preview.shot("blades-home-second");
+        preview.press(&[pad::UP, pad::RIGHT]);
+        preview.shot("blades-games");
+        preview.press(&[pad::A]);
+        preview.shot("blades-list");
+        preview.press(&[pad::DOWN, pad::DOWN]);
+        preview.shot("blades-list-down");
+        preview.press(&[pad::B, pad::RIGHT, pad::RIGHT]);
+        preview.shot("blades-files");
+        preview.press(&[pad::RIGHT]);
+        preview.shot("blades-system");
+        return;
+    }
     preview.shot("nxe-home");
     preview.press(&[pad::RIGHT]);
     preview.shot("nxe-profile");

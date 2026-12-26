@@ -1,6 +1,9 @@
 //! The dashboard: what it knows, what the buttons do, what is on screen.
 
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use xbox360_draw::draw::{DrawList, TextureId};
@@ -10,14 +13,20 @@ use crate::art::{Art, Picture};
 use crate::assets::{Assets, Icon};
 use crate::canvas::Canvas;
 use crate::card_art::CardArt;
-use crate::config::{BoxStyle, Config, ThemeKind};
-use crate::covers::{self, Downloader};
+use crate::config::{GameList, BoxStyle, Config, ThemeKind};
+use crate::covers::{self, Downloader, Folders, Want};
+use crate::details;
 use crate::files::{self, FileManager};
 use crate::input::{Button, Input, PadState};
-use crate::library::{Category, Game, Scanner};
+use crate::disc::{self, Disc};
+use crate::formats;
+use crate::keyboard::{Keyboard, Typed};
+use crate::library::{self, Category, DISC_VOLUME, Game, Scanner};
+use crate::page::{self, Page};
+use crate::updates::{self, Held, Offer, Places};
 use crate::avatar::Actor;
 use crate::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Volume};
-use crate::theme::{self, coverflow, nxe};
+use crate::theme::{self, coverflow, nxe, blades};
 use crate::sound::{self, Place};
 
 /// The logical screen; the canvas scales it to the real one.
@@ -72,7 +81,8 @@ pub enum MenuKind {
     Appearance,
     Library,
     Power,
-    Game(usize),
+    Updates,
+    Hidden,
     File(PathBuf),
     Confirm { question: String, action: Box<Action> },
 }
@@ -106,6 +116,20 @@ pub enum Action {
     Exit(Exit),
     Back,
     File(files::Op),
+    /// A game's own page.
+    Details(usize),
+    Eject,
+    Rename(usize),
+    Updates(usize),
+    /// Takes the update in this file into use, or none.
+    UseUpdate(Option<String>),
+    /// Downloads the update at this position among those offered.
+    GetUpdate(usize),
+    Hide(usize),
+    Unhide(String),
+    Delete(usize),
+    /// A line that only says something.
+    Nothing,
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +138,10 @@ pub struct MenuItem {
     pub value: String,
     pub icon: Icon,
     pub action: Action,
+}
+
+fn offered_name(offer: &Offer, fits: bool) -> String {
+    if fits { offer.name.clone() } else { format!("{} · {:08X}", offer.name, offer.media_id) }
 }
 
 fn item(icon: Icon, label: &str, value: impl Into<String>, action: Action) -> MenuItem {
@@ -125,6 +153,42 @@ pub enum Overlay {
     Files(FileManager),
     SystemInfo,
     Copy(files::CopyJob),
+    Page(Page),
+    Keyboard(Naming),
+}
+
+/// A game being given a name.
+pub struct Naming {
+    pub keys: Keyboard,
+    /// What names the game in the settings.
+    pub game: String,
+}
+
+/// What is known of one title's updates, while they are being looked at.
+pub struct TitleUpdates {
+    pub places: Places,
+    /// The pressing of the game on this console, if it says.
+    pub media_id: Option<u32>,
+    pub held: Vec<Held>,
+    pub offered: Option<Result<Vec<Offer>, String>>,
+    /// The one being downloaded.
+    pub getting: Option<String>,
+}
+
+impl TitleUpdates {
+    /// Those offered that are not here, the ones for this pressing of the game
+    /// if there are any: each with its place in the whole list.
+    pub fn to_get(&self) -> (Vec<(usize, &Offer)>, bool) {
+        let Some(Ok(offered)) = &self.offered else {
+            return (Vec::new(), true);
+        };
+        let new: Vec<_> = offered.iter().enumerate().filter(|(_, offer)| !self.held.iter().any(|held| held.file == offer.file)).collect();
+        let fits = offered.iter().any(|offer| Some(offer.media_id) == self.media_id);
+        if !fits {
+            return (new, false);
+        }
+        (new.into_iter().filter(|(_, offer)| Some(offer.media_id) == self.media_id).collect(), true)
+    }
 }
 
 /// Everything the themes draw from.
@@ -138,12 +202,22 @@ pub enum Avatar {
     Ready(Picture),
 }
 
+/// The game in the drive: where it is among the games. One that is installed
+/// too is the installed copy, so that it is not listed twice.
+#[derive(Clone, Copy, Debug)]
+pub struct InDrive {
+    pub at: usize,
+    /// Whether it is listed only while the disc is in.
+    pub added: bool,
+}
+
 pub struct Model {
     pub config: Config,
     pub games: Vec<Game>,
     pub volumes: Vec<Volume>,
     pub nxe: nxe::State,
     pub flow: coverflow::State,
+    pub blades: blades::State,
     pub overlays: Vec<Overlay>,
     pub toast: Option<(String, f32)>,
     pub idle: f32,
@@ -158,20 +232,52 @@ pub struct Model {
     pub clock: (u8, u8),
     /// Drives still to be scanned.
     pub scanning: Option<(Scanner, Vec<Volume>)>,
+    /// The game in the disc drive.
+    pub disc: Option<InDrive>,
+    /// How far the fetching of game art has got, while it runs.
+    pub downloading: Option<covers::Progress>,
+    pub updates: Option<TitleUpdates>,
+    /// Something that has to finish before anything else is done.
+    pub busy: Option<String>,
 }
 
 impl Model {
     /// Indices into `games`, in the order they are shown.
+    /// The game in the disc drive.
+    pub fn disc_game(&self) -> Option<&Game> {
+        self.games.get(self.disc?.at)
+    }
+
+    /// What the button that starts the disc says.
+    pub fn play_disc_label(&self) -> String {
+        match self.disc_game() {
+            Some(game) => format!("Play {}", game.name),
+            None => "Play Disc".into(),
+        }
+    }
+
     pub fn games_in(&self, filter: Filter) -> Vec<usize> {
         let by_key = |keys: &[String]| -> Vec<usize> {
             keys.iter().filter_map(|key| self.games.iter().position(|g| &g.key() == key)).collect()
         };
-        match filter {
+        let mut games: Vec<usize> = match filter {
             Filter::All => (0..self.games.len()).collect(),
             Filter::Favourites => (0..self.games.len()).filter(|&i| self.config.is_favourite(&self.games[i].key())).collect(),
             Filter::Recent => by_key(&self.config.recent),
             Filter::Category(category) => (0..self.games.len()).filter(|&i| self.games[i].category == category).collect(),
+        };
+        if !self.config.hidden.is_empty() {
+            games.retain(|&i| !self.config.is_hidden(&self.games[i].key()));
         }
+        // A disc that is only in the drive is kept last among the games, and
+        // listed first.
+        if let Some(InDrive { at, added: true }) = self.disc
+            && filter != Filter::Recent
+            && games.last() == Some(&at)
+        {
+            games.rotate_right(1);
+        }
+        games
     }
 
     pub fn clock_text(&self) -> String {
@@ -195,7 +301,7 @@ impl Model {
         match kind {
             MenuKind::Start => vec![
                 item(Icon::Palette, "Theme", self.config.theme.name(), Action::SwitchTheme),
-                item(Icon::Disc, "Play Disc", "", Action::PlayDisc),
+                item(Icon::Disc, &self.play_disc_label(), "", Action::PlayDisc),
                 item(Icon::Eject, tray, "", Action::ToggleTray),
                 item(Icon::Folder, "File Manager", "", Action::Files(None)),
                 item(Icon::Gear, "Settings", "", Action::Menu(MenuKind::Settings)),
@@ -236,7 +342,8 @@ impl Model {
                     item(Icon::Folder, &label, value, Action::Menu(MenuKind::Confirm { question, action }))
                 }));
                 let downloads = if self.config.download_covers { "On" } else { "Off" };
-                items.push(item(Icon::Disc, "Download covers", downloads, Action::ToggleDownloads));
+                items.push(item(Icon::Disc, "Download game art", downloads, Action::ToggleDownloads));
+                items.push(item(Icon::Ring, "Hidden games", self.config.hidden.len().to_string(), Action::Menu(MenuKind::Hidden)));
                 items.push(item(Icon::Refresh, "Scan drives again", "", Action::Rescan));
                 items
             }
@@ -245,20 +352,21 @@ impl Model {
                 item(Icon::Refresh, "Restart console", "", Action::Exit(Exit::Restart)),
                 item(Icon::Power, "Turn off console", "", Action::Exit(Exit::PowerOff)),
             ],
-            MenuKind::Game(index) => {
-                let favourite = self.games.get(*index).is_some_and(|g| self.config.is_favourite(&g.key()));
-                let folder = self.games.get(*index).and_then(|g| g.path.parent()).map(PathBuf::from);
-                vec![
-                    item(Icon::Play, "Play", "", Action::Launch(*index)),
-                    item(
-                        Icon::Star,
-                        if favourite { "Remove from Favourites" } else { "Add to Favourites" },
-                        "",
-                        Action::ToggleFavourite(*index),
-                    ),
-                    item(Icon::Folder, "Show files", "", Action::Files(folder)),
-                ]
-            }
+            MenuKind::Hidden if self.config.hidden.is_empty() => vec![item(Icon::Info, "Nothing is hidden", "", Action::Back)],
+            MenuKind::Hidden => self
+                .config
+                .hidden
+                .iter()
+                .map(|key| {
+                    let name = match self.games.iter().find(|game| game.key() == *key) {
+                        Some(game) => game.name.clone(),
+                        // Its drive is not connected.
+                        None => key.rsplit(['\\', '/']).nth(1).unwrap_or(key).to_string(),
+                    };
+                    item(Icon::Ring, &name, "Show again", Action::Unhide(key.clone()))
+                })
+                .collect(),
+            MenuKind::Updates => self.update_items(),
             MenuKind::File(path) => self
                 .overlays
                 .iter()
@@ -273,6 +381,39 @@ impl Model {
                 item(Icon::Play, "Yes", "", (**action).clone()),
             ],
         }
+    }
+
+    fn update_items(&self) -> Vec<MenuItem> {
+        let Some(updates) = &self.updates else {
+            return vec![item(Icon::Info, "No updates", "", Action::Back)];
+        };
+        let size = |bytes: u64| if bytes < 1 << 20 { format!("{} KB", bytes.div_ceil(1 << 10)) } else { format!("{:.1} MB", bytes as f32 / (1 << 20) as f32) };
+        let none = !updates.held.iter().any(|held| held.in_use);
+        let mut items = vec![item(Icon::Play, "No update", if none { "In use" } else { "" }, Action::UseUpdate(None))];
+        items.extend(updates.held.iter().map(|held| {
+            let state = if held.in_use { "In use" } else { "Downloaded" };
+            item(Icon::Disc, &held.name, state, Action::UseUpdate(Some(held.file.clone())))
+        }));
+        if let Some(name) = &updates.getting {
+            items.push(item(Icon::Clock, &format!("Downloading {name}…"), "", Action::Nothing));
+            return items;
+        }
+        let (offers, fits) = updates.to_get();
+        // Editions that match none of XboxUnity's: say which each is for.
+        if !fits && !offers.is_empty() {
+            items.push(item(Icon::Info, "None is listed for this copy of the game", "", Action::Nothing));
+        }
+        items.extend(offers.iter().map(|&(n, offer)| {
+            item(Icon::Refresh, &offered_name(offer, fits), format!("Download {}", size(offer.size)), Action::GetUpdate(n))
+        }));
+        let said = match &updates.offered {
+            None => Some("Asking XboxUnity…"),
+            Some(Err(_)) => Some("XboxUnity did not answer"),
+            Some(Ok(list)) if list.is_empty() => Some("XboxUnity has none for this game"),
+            Some(Ok(_)) => None,
+        };
+        items.extend(said.map(|said| item(Icon::Info, said, "", Action::Nothing)));
+        items
     }
 
     /// A chosen folder as the drive's name and the path on it, and whether
@@ -293,7 +434,8 @@ impl Model {
             MenuKind::Appearance => "Appearance".into(),
             MenuKind::Library => "Library".into(),
             MenuKind::Power => "Power".into(),
-            MenuKind::Game(index) => self.games.get(*index).map(|g| g.name.clone()).unwrap_or_default(),
+            MenuKind::Updates => "Title updates".into(),
+            MenuKind::Hidden => "Hidden games".into(),
             MenuKind::File(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Folder".into()),
             MenuKind::Confirm { question, .. } => question.clone(),
         }
@@ -333,8 +475,17 @@ pub struct App<P: Platform> {
     /// The pictures being loaded now, timed to show whether it slows frames.
     loading: Option<Loading>,
     loads_noted: u8,
-    /// Covers being fetched.
+    /// Covers and details being fetched.
     downloads: Option<Downloader>,
+    /// A disc's game appeared while they were.
+    fetch_again: bool,
+    watcher: Option<disc::Watcher>,
+    /// What the drive holds.
+    drive: Option<Disc>,
+    /// What games were called before they were renamed.
+    own_names: HashMap<String, String>,
+    asking: Option<Receiver<updates::Answer>>,
+    deleting: Option<Receiver<Result<String, String>>>,
     input: Input,
     /// Which set of card pictures is loaded: the grey one or not.
     card_art_grey: Option<bool>,
@@ -344,6 +495,19 @@ pub struct App<P: Platform> {
     actor: Option<Actor>,
     poll: f32,
     profile_poll: f32,
+}
+
+/// The title ids the store may know, each once. Homebrew carries made-up ids,
+/// which would find other games.
+fn store_ids(games: &[Game]) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for game in games {
+        let Some(id) = game.title_id.filter(|&id| id != 0) else { continue };
+        if matches!(game.category, Category::Xbox360 | Category::Arcade | Category::Originals) && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 impl<P: Platform> App<P> {
@@ -358,6 +522,7 @@ impl<P: Platform> App<P> {
             volumes: Vec::new(),
             nxe: nxe::State::default(),
             flow: coverflow::State::default(),
+            blades: blades::State::default(),
             overlays: Vec::new(),
             toast: None,
             idle: 0.0,
@@ -369,9 +534,14 @@ impl<P: Platform> App<P> {
             avatar: Avatar::Loading,
             clock,
             scanning: None,
+            downloading: None,
+            disc: None,
+            updates: None,
+            busy: None,
         };
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
-        let mut app = Self { smoothed: false, platform, model, assets: Assets::new(store), art, downloads: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
+        let mut app = Self { smoothed: false, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
+        app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
         app.rescan();
         app.read_profile(store);
         app.load_card_art(store);
@@ -474,40 +644,109 @@ impl<P: Platform> App<P> {
             self.art.clear(store);
             self.model.games = scanner.finish();
             self.art.prefetch(&self.model.games);
+            self.prepare_screenshots();
+            // The games are new ones: the disc's is to be found among them.
+            self.model.disc = None;
+            self.own_names.clear();
+            self.apply_names();
+            self.place_disc(store);
             // Menus that name games by position are stale now.
-            self.model.overlays.retain(|o| !matches!(o, Overlay::Menu { kind: MenuKind::Game(_), .. }));
-            self.fetch_covers();
+            self.close_pages(0);
+            self.fetch_missing();
         }
         true
     }
 
-    /// Starts fetching the covers that games are missing.
-    fn fetch_covers(&mut self) {
+    /// Takes in a change of disc. True when the screen changed.
+    fn watch_disc(&mut self, store: &mut dyn TextureStore) -> bool {
+        let Some(found) = self.watcher.as_mut().and_then(disc::Watcher::poll) else {
+            return false;
+        };
+        match &found {
+            Some(disc) => {
+                self.platform.note(&format!("disc: {:08X} {}", disc.title_id.unwrap_or(0), disc.name.as_deref().unwrap_or("unnamed")));
+                self.model.tray_open = false;
+            }
+            None => self.platform.note("disc: none"),
+        }
+        self.drive = found;
+        self.place_disc(store);
+        true
+    }
+
+    /// Puts the game in the drive among the games, or notes which of them it
+    /// is.
+    fn place_disc(&mut self, store: &mut dyn TextureStore) {
+        if let Some(InDrive { at, added: true }) = self.model.disc.take()
+            && at + 1 == self.model.games.len()
+            && let Some(game) = self.model.games.pop()
+        {
+            self.art.forget(&game.key(), store);
+            self.close_pages(at);
+        }
+        let Some(disc) = self.drive.clone() else {
+            return;
+        };
+        let installed = disc.title_id.and_then(|id| {
+            self.model.games.iter().position(|game| {
+                game.title_id == Some(id) && matches!(game.category, Category::Xbox360 | Category::Arcade | Category::Originals)
+            })
+        });
+        if let Some(at) = installed {
+            self.model.disc = Some(InDrive { at, added: false });
+            return;
+        }
+        let home = self.platform.home_dir();
+        let cover = disc.title_id.and_then(|id| ["jpg", "png"].iter().map(|kind| home.join("Covers").join(format!("{id:08X}.{kind}"))).find(|path| path.is_file()));
+        let name = disc.name.or_else(|| details::title(&home.join("Details"), disc.title_id?)).unwrap_or_else(|| "Game Disc".into());
+        let category = if disc.kind == LaunchKind::Xbe { Category::Originals } else { Category::Xbox360 };
+        self.model.disc = Some(InDrive { at: self.model.games.len(), added: true });
+        self.model.games.push(Game { name, path: disc.path, kind: disc.kind, category, title_id: disc.title_id, cover, thumbnail: disc.thumbnail, volume: DISC_VOLUME.into() });
+        self.apply_names();
+        if self.downloads.is_some() {
+            self.fetch_again = true;
+        } else {
+            self.fetch_missing();
+        }
+    }
+
+    /// Reads what is saved about the games, now rather than while drawing,
+    /// when the drive may be busy, and has their pictures made ready.
+    fn prepare_screenshots(&mut self) {
+        for id in store_ids(&self.model.games) {
+            if let Some(path) = self.art.details.get(id).picture {
+                self.art.prepare_file(path);
+            }
+        }
+    }
+
+    /// Starts fetching the covers, details and pictures that games are missing.
+    fn fetch_missing(&mut self) {
         if self.downloads.is_some() || self.model.scanning.is_some() || !self.model.config.download_covers || !self.platform.online() {
             return;
         }
-        let dir = self.platform.home_dir().join("Covers");
-        let mut ids: Vec<u32> = Vec::new();
-        for game in &self.model.games {
-            let Some(id) = game.title_id.filter(|&id| id != 0) else { continue };
-            // Homebrew carries made-up ids, which would find other games.
-            if !matches!(game.category, Category::Xbox360 | Category::Arcade | Category::Originals) || ids.contains(&id) {
-                continue;
-            }
-            // A cover the user put there is left alone.
-            let fetched = game.cover.as_deref().is_some_and(|path| path.starts_with(&dir));
-            if (game.cover.is_none() || fetched) && covers::wanted(&dir, id, game.cover.is_some()) {
-                ids.push(id);
-            }
-        }
-        if !ids.is_empty() {
-            self.platform.note(&format!("looking for {} covers", ids.len()));
-            self.downloads = Downloader::start(dir, ids, self.platform.worker());
+        let home = self.platform.home_dir();
+        let folders = Folders { covers: home.join("Covers"), details: home.join("Details") };
+        let wants: Vec<Want> = store_ids(&self.model.games)
+            .into_iter()
+            .filter_map(|title_id| {
+                // A cover the user put there is left alone.
+                let cover = self.model.games.iter().filter(|game| game.title_id == Some(title_id)).any(|game| {
+                    let fetched = game.cover.as_deref().is_some_and(|path| path.starts_with(&folders.covers));
+                    (game.cover.is_none() || fetched) && covers::wanted(&folders.covers, title_id, game.cover.is_some())
+                });
+                let details = details::wanted(&folders.details, title_id);
+                (cover || details).then_some(Want { title_id, cover, details })
+            })
+            .collect();
+        if !wants.is_empty() {
+            self.platform.note(&format!("fetching what {} titles are missing", wants.len()));
+            self.downloads = Downloader::start(folders, wants, self.platform.worker());
         }
     }
 
     /// Takes in what the fetching has done. True when the screen changed.
-    fn take_covers(&mut self, store: &mut dyn TextureStore) -> bool {
+    fn take_downloads(&mut self, store: &mut dyn TextureStore) -> bool {
         let Some(downloads) = &mut self.downloads else {
             return false;
         };
@@ -526,21 +765,207 @@ impl<P: Platform> App<P> {
                 }
                 true
             }
+            covers::Event::Described { title_id, info, name } => {
+                if let Some(path) = info.picture.clone() {
+                    self.art.prepare_file(path);
+                }
+                self.art.details.put(title_id, info);
+                // A disc with no name of its own now has the store's.
+                if let Some(InDrive { at, added: true }) = self.model.disc
+                    && let Some(game) = self.model.games.get_mut(at)
+                    && game.title_id == Some(title_id)
+                    && game.name == "Game Disc"
+                    && !name.is_empty()
+                {
+                    game.name = name;
+                }
+                true
+            }
+            covers::Event::Progress(progress) => {
+                self.model.downloading = Some(progress);
+                true
+            }
             covers::Event::Note(line) => {
                 self.platform.note(&line);
                 false
             }
-            covers::Event::Done { saved, offline } => {
+            covers::Event::Done { got, offline } => {
                 self.downloads = None;
+                self.model.downloading = None;
+                if std::mem::take(&mut self.fetch_again) && !offline {
+                    self.fetch_missing();
+                }
                 if offline {
-                    self.platform.note("covers: nothing answered; trying again at the next scan");
-                    self.model.show("Covers could not be downloaded");
-                } else if saved > 0 {
-                    self.model.show(format!("Downloaded {saved} {}", if saved == 1 { "cover" } else { "covers" }));
+                    self.platform.note("downloads: nothing answered; trying again at the next scan");
+                    self.model.show("Game art could not be downloaded");
+                } else if got.covers + got.screenshots > 0 {
+                    self.model.show(format!("Downloaded {} and {}", theme::counted(got.covers, "cover"), theme::counted(got.screenshots, "screenshot")));
                 }
                 true
             }
         }
+    }
+
+    /// Closes the pages of the games from `at` on, and what is over them.
+    fn close_pages(&mut self, at: usize) {
+        if let Some(first) = self.model.overlays.iter().position(|o| matches!(o, Overlay::Page(page) if page.game >= at)) {
+            self.model.overlays.truncate(first);
+        }
+    }
+
+    /// Calls renamed games what they were renamed to, and the rest what they
+    /// are called.
+    fn apply_names(&mut self) {
+        for game in &mut self.model.games {
+            let key = game.key();
+            match self.model.config.name_of(&key) {
+                Some(name) => {
+                    self.own_names.entry(key).or_insert_with(|| game.name.clone());
+                    game.name = name.to_string();
+                }
+                None => {
+                    if let Some(own) = self.own_names.remove(&key) {
+                        game.name = own;
+                    }
+                }
+            }
+        }
+    }
+
+    fn rename(&mut self, game: &str, name: &str) {
+        // The game's own name again is no renaming.
+        let current = self.model.games.iter().find(|g| g.key() == game).map(|g| g.name.clone());
+        let own = self.own_names.get(game).cloned().or(current);
+        let name = if own.as_deref() == Some(name.trim()) { "" } else { name };
+        self.model.config.set_name(game, name);
+        self.apply_names();
+        self.save();
+    }
+
+    fn delete(&mut self, index: usize) {
+        let Some(game) = self.model.games.get(index) else { return };
+        let home = self.platform.home_dir();
+        let Some(paths) = library::removable(game, &self.model.volumes, &self.model.config.scan, &home) else {
+            self.model.show("This game shares its folder, so use the File Manager");
+            return;
+        };
+        let name = game.name.clone();
+        self.platform.note(&format!("deleting {}", paths[0].display()));
+        self.close_pages(0);
+        let (send, done) = mpsc::channel();
+        let worker = self.platform.worker();
+        self.model.busy = Some(format!("Deleting {name}…"));
+        let started = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
+            worker();
+            let remove = |path: &PathBuf| match fs::metadata(path) {
+                Ok(found) if found.is_dir() => fs::remove_dir_all(path),
+                Ok(_) => fs::remove_file(path),
+                // A package with no folder of data beside it.
+                Err(_) => Ok(()),
+            };
+            let result = paths.iter().try_for_each(remove);
+            let _ = send.send(result.map(|()| format!("Deleted {name}")).map_err(|error| format!("Could not delete it all: {error}")));
+        });
+        match started {
+            Ok(_) => self.deleting = Some(done),
+            Err(_) => self.model.busy = None,
+        }
+    }
+
+    /// Where the console takes updates from: its hard drive if it has one.
+    fn update_places(&self, title_id: u32) -> Option<Places> {
+        let volumes = &self.model.volumes;
+        let drive = volumes.iter().find(|v| v.name == "Hard drive").or_else(|| volumes.first())?;
+        Some(Places::new(&self.platform.home_dir(), &drive.root, title_id))
+    }
+
+    fn show_updates(&mut self, index: usize) {
+        let Some(game) = self.model.games.get(index) else { return };
+        let Some(title_id) = page::published(game) else { return };
+        let Some(places) = self.update_places(title_id) else { return };
+        let media_id = library::read_start(&game.path, formats::HEADER_BYTES).as_deref().and_then(formats::media_id);
+        // One being downloaded for this title is carried on with.
+        let going = self.model.updates.take().filter(|u| u.places.title_id == title_id && u.getting.is_some());
+        let updates = going.unwrap_or_else(|| {
+            let held = updates::held(&places);
+            let online = self.platform.online();
+            self.asking = online.then(|| updates::ask(title_id, self.platform.worker())).flatten();
+            let offered = self.asking.is_none().then(|| Err("no network".to_string()));
+            TitleUpdates { places, media_id, held, offered, getting: None }
+        });
+        self.model.updates = Some(updates);
+        self.model.overlays.push(Overlay::Menu { kind: MenuKind::Updates, selected: 0 });
+    }
+
+    fn use_update(&mut self, file: Option<String>) {
+        let Some(shown) = &mut self.model.updates else { return };
+        if shown.getting.is_some() {
+            return;
+        }
+        let result = updates::choose(&shown.places, file.as_deref());
+        shown.held = updates::held(&shown.places);
+        self.platform.note(&format!("title update {:08X}: {}", shown.places.title_id, file.as_deref().unwrap_or("none")));
+        match result {
+            Ok(()) => self.model.show(if file.is_some() { "Update in use from the next start of the game" } else { "No update in use" }),
+            Err(error) => self.model.show(format!("Could not change the update: {error}")),
+        }
+    }
+
+    fn get_update(&mut self, at: usize) {
+        let worker = self.platform.worker();
+        let Some(shown) = &mut self.model.updates else { return };
+        let fits = shown.to_get().1;
+        let Some(Ok(offered)) = &shown.offered else { return };
+        let Some(mut offer) = offered.get(at).cloned() else { return };
+        offer.name = offered_name(&offer, fits);
+        if shown.getting.is_some() {
+            return;
+        }
+        shown.getting = Some(offer.name.clone());
+        self.asking = updates::download(shown.places.clone(), offer, worker);
+        if self.asking.is_none() {
+            shown.getting = None;
+        }
+    }
+
+    /// Takes in what XboxUnity and the deleting have come back with. True when
+    /// the screen changed.
+    fn take_answers(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(done) = self.deleting.as_ref().and_then(|done| done.try_recv().ok()) {
+            self.deleting = None;
+            self.model.busy = None;
+            let said = done.unwrap_or_else(|why| why);
+            self.platform.note(&said);
+            self.model.show(said);
+            self.rescan();
+            changed = true;
+        }
+        let Some(answer) = self.asking.as_ref().and_then(|answer| answer.try_recv().ok()) else {
+            return changed;
+        };
+        self.asking = None;
+        let Some(shown) = &mut self.model.updates else { return true };
+        match answer {
+            updates::Answer::Offered(offered) => {
+                if let Err(why) = &offered {
+                    self.platform.note(&format!("title updates: {why}"));
+                }
+                shown.offered = Some(offered);
+            }
+            updates::Answer::Downloaded(got) => {
+                shown.getting = None;
+                shown.held = updates::held(&shown.places);
+                match got {
+                    Ok(name) => self.model.show(format!("Downloaded {name}. Choose it to use it")),
+                    Err(why) => {
+                        self.platform.note(&format!("title update not downloaded: {why}"));
+                        self.model.show("The update could not be downloaded");
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn save(&mut self) {
@@ -549,8 +974,8 @@ impl<P: Platform> App<P> {
         }
     }
 
-    fn launch(&mut self, path: PathBuf, kind: LaunchKind) {
-        let key = path.to_string_lossy().into_owned();
+    /// Starts `path`, remembering it in the recent games as `key`.
+    fn launch(&mut self, key: String, path: PathBuf, kind: LaunchKind) {
         let previous = self.model.config.recent.clone();
         self.model.config.played(&key);
         self.save();
@@ -573,20 +998,13 @@ impl<P: Platform> App<P> {
     }
 
     fn play_disc(&mut self) {
-        let found = self.platform.disc_root().and_then(|root| {
-            let entries = crate::library::list(&root).ok()?;
-            let named = |name: &str| entries.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name)).map(|e| e.1.clone());
-            named("default.xex")
-                .map(|p| (p, LaunchKind::Xex))
-                .or_else(|| named("default.xbe").map(|p| (p, LaunchKind::Xbe)))
-        });
-        match found {
-            Some((path, kind)) => {
-                if let Err(error) = self.platform.launch(&path, kind) {
-                    self.model.show(error);
-                }
+        // As the drive was last seen: what is known of it from the watcher.
+        match (self.drive.clone(), self.model.disc_game().map(Game::key)) {
+            (Some(disc), Some(key)) => {
+                self.model.overlays.clear();
+                self.launch(key, disc.path, disc.kind);
             }
-            None => self.model.show("No game disc in the drive"),
+            _ => self.model.show("No game disc in the drive"),
         }
     }
 
@@ -598,9 +1016,9 @@ impl<P: Platform> App<P> {
         match action {
             Action::Launch(index) => {
                 if let Some(game) = model.games.get(index) {
-                    let (path, kind) = (game.path.clone(), game.kind);
+                    let (key, path, kind) = (game.key(), game.path.clone(), game.kind);
                     model.overlays.clear();
-                    self.launch(path, kind);
+                    self.launch(key, path, kind);
                 }
             }
             Action::ToggleFavourite(index) => {
@@ -616,6 +1034,41 @@ impl<P: Platform> App<P> {
                 self.set_tray(open);
             }
             Action::Menu(kind) => model.overlays.push(Overlay::Menu { kind, selected: 0 }),
+            Action::Details(index) => {
+                if index < model.games.len() {
+                    // The 2D list has no case to fly from.
+                    let spin = model.config.game_list() != GameList::List;
+                    model.overlays.push(Overlay::Page(Page::new(index, spin)));
+                }
+            }
+            Action::Eject => self.set_tray(true),
+            Action::Rename(index) => {
+                if let Some(game) = model.games.get(index) {
+                    let naming = Naming { keys: Keyboard::new(&game.name), game: game.key() };
+                    model.overlays.push(Overlay::Keyboard(naming));
+                }
+            }
+            Action::Hide(index) => {
+                if let Some(game) = model.games.get(index) {
+                    let key = game.key();
+                    model.config.set_hidden(&key, true);
+                    model.show("Hidden. Bring it back under Settings, Library");
+                    self.close_pages(0);
+                    changed = true;
+                }
+            }
+            Action::Unhide(key) => {
+                model.config.set_hidden(&key, false);
+                if model.config.hidden.is_empty() {
+                    model.overlays.pop();
+                }
+                changed = true;
+            }
+            Action::Delete(index) => self.delete(index),
+            Action::Updates(index) => self.show_updates(index),
+            Action::UseUpdate(file) => self.use_update(file),
+            Action::GetUpdate(at) => self.get_update(at),
+            Action::Nothing => {}
             Action::Files(dir) => {
                 model.overlays.retain(|o| !matches!(o, Overlay::Menu { .. }));
                 model.overlays.push(Overlay::Files(FileManager::new(dir, &model.volumes)));
@@ -730,7 +1183,7 @@ impl<P: Platform> App<P> {
             self.save();
         }
         if fetch {
-            self.fetch_covers();
+            self.fetch_missing();
         }
     }
 
@@ -740,7 +1193,7 @@ impl<P: Platform> App<P> {
             self.model.overlays.pop();
         }
         if let files::Op::Launch(path, kind) = op {
-            self.launch(path, kind);
+            self.launch(path.to_string_lossy().into_owned(), path, kind);
             return;
         }
         let Some(Overlay::Files(manager)) = self.model.overlays.last_mut() else {
@@ -759,10 +1212,13 @@ impl<P: Platform> App<P> {
         let (channel, inside, card) = match model.config.theme {
             ThemeKind::Nxe => nxe::whereabouts(model),
             ThemeKind::Coverflow => coverflow::whereabouts(model),
+            ThemeKind::Blades => blades::whereabouts(model),
         };
         let (selected, folder) = match model.overlays.last() {
             Some(Overlay::Menu { selected, .. }) => (*selected, None),
             Some(Overlay::Files(manager)) => (manager.cursor, manager.dir.clone()),
+            Some(Overlay::Page(page)) => (page.at, None),
+            Some(Overlay::Keyboard(naming)) => (naming.keys.row * 16 + naming.keys.column, None),
             _ => (0, None),
         };
         Place { overlays: model.overlays.len(), selected, folder, channel, inside, card }
@@ -780,6 +1236,31 @@ impl<P: Platform> App<P> {
 
     /// True when the press asked for something to be done.
     fn act(&mut self, button: Button) -> bool {
+        if self.model.busy.is_some() {
+            return false;
+        }
+        if let Some(Overlay::Keyboard(naming)) = self.model.overlays.last_mut() {
+            let typed = naming.keys.press(button);
+            if typed != Typed::More {
+                let (game, name) = (naming.game.clone(), naming.keys.text.clone());
+                self.model.overlays.pop();
+                if typed == Typed::Done {
+                    self.rename(&game, &name);
+                }
+            }
+            return true;
+        }
+        if let Some(Overlay::Page(page)) = self.model.overlays.last() {
+            let choices = page::choices(&self.model, page.game);
+            let Some(Overlay::Page(page)) = self.model.overlays.last_mut() else { return false };
+            page.at = page.at.min(choices.len().saturating_sub(1));
+            let action = page.press(button, &choices);
+            let acted = action.is_some();
+            if let Some(action) = action {
+                self.perform(action);
+            }
+            return acted;
+        }
         let model = &mut self.model;
         let action = match model.overlays.last_mut() {
             Some(Overlay::Menu { kind, selected }) => {
@@ -816,6 +1297,8 @@ impl<P: Platform> App<P> {
             }
             Some(Overlay::Files(manager)) => manager.press(button),
             Some(Overlay::SystemInfo) => matches!(button, Button::A | Button::B | Button::Start).then_some(Action::Back),
+            // Both are seen to above.
+            Some(Overlay::Page(_) | Overlay::Keyboard(_)) => None,
             Some(Overlay::Copy(job)) => {
                 if button == Button::B {
                     job.cancel();
@@ -829,6 +1312,7 @@ impl<P: Platform> App<P> {
                     match model.config.theme {
                         ThemeKind::Nxe => nxe::press(model, button),
                         ThemeKind::Coverflow => coverflow::press(model, button),
+                        ThemeKind::Blades => blades::press(model, button),
                     }
                 }
             }
@@ -864,14 +1348,30 @@ impl<P: Platform> App<P> {
             }
         } else if self.load_card_art(store) {
             redraw = Redraw::Yes;
-        } else if self.scan_step(store) || self.art.load_some(&self.model.games, store) {
+        } else if {
+            self.scan_step(store) || self.art.load_some(&self.model.games, store)
+        } {
             redraw = Redraw::Yes;
         }
 
         if self.update_avatar(store) {
             redraw = Redraw::Yes;
         }
-        if self.take_covers(store) {
+        if self.take_answers() {
+            redraw = Redraw::Yes;
+        }
+        for overlay in &mut self.model.overlays {
+            if let Overlay::Page(page) = overlay
+                && page.step(dt)
+            {
+                redraw = Redraw::Yes;
+            }
+        }
+        self.model.overlays.retain(|o| !matches!(o, Overlay::Page(page) if page.gone()));
+        if self.watch_disc(store) {
+            redraw = Redraw::Yes;
+        }
+        if self.take_downloads(store) {
             redraw = Redraw::Yes;
         }
         self.time_loading();
@@ -909,7 +1409,7 @@ impl<P: Platform> App<P> {
             }
         }
 
-        let moving = nxe::step(&mut self.model, dt) | coverflow::step(&mut self.model, dt);
+        let moving = nxe::step(&mut self.model, dt) | coverflow::step(&mut self.model, dt) | blades::step(&mut self.model, dt);
         if moving || self.art.is_loading() {
             redraw = Redraw::Yes;
         }
@@ -927,7 +1427,7 @@ impl<P: Platform> App<P> {
     /// longest gap between frames while they did.
     fn time_loading(&mut self) {
         if let Some((count, took)) = self.art.take_prepared() {
-            self.platform.note(&format!("{count} covers prepared in {took} ms"));
+            self.platform.note(&format!("{count} pictures prepared in {took} ms"));
         }
         let now = Instant::now();
         if self.art.is_loading() {
@@ -963,15 +1463,28 @@ impl<P: Platform> App<P> {
         let mut canvas = Canvas::new(list, &self.assets);
         canvas.fit_screen(width as f32, height as f32);
         canvas.smoothed = self.smoothed;
+        let page = self.model.overlays.iter().find_map(|o| match o {
+            Overlay::Page(page) => Some(page),
+            _ => None,
+        });
+        // The case its page flies from is noted, and left out, as the theme
+        // is drawn.
+        canvas.focus = page.filter(|page| page.spin).map(|page| page.game);
         match self.model.config.theme {
             ThemeKind::Nxe => nxe::draw(&mut canvas, &mut self.art, &self.model),
             ThemeKind::Coverflow => coverflow::draw(&mut canvas, &mut self.art, &self.model),
+            ThemeKind::Blades => blades::draw(&mut canvas, &mut self.art, &self.model),
+        }
+        canvas.focus = None;
+        match page {
+            Some(page) => theme::page::draw(&mut canvas, &mut self.art, &self.model, page),
+            None => theme::draw_downloads(&mut canvas, &self.model),
         }
         theme::draw_overlays(&mut canvas, &self.model);
     }
 
     /// True while drives, pictures or files are still being worked on.
     pub fn is_busy(&self) -> bool {
-        self.model.scanning.is_some() || self.art.is_loading() || matches!(self.model.overlays.last(), Some(Overlay::Copy(_)))
+        self.model.scanning.is_some() || self.art.is_loading() || self.model.busy.is_some() || matches!(self.model.overlays.last(), Some(Overlay::Copy(_)))
     }
 }

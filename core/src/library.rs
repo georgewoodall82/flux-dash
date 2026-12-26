@@ -44,9 +44,16 @@ pub struct Game {
     pub volume: String,
 }
 
+/// Where a game that is only on the disc in the drive says it is.
+pub const DISC_VOLUME: &str = "Disc drive";
+
 impl Game {
     /// What names the game in the settings file.
     pub fn key(&self) -> String {
+        // Every disc's program has the same path.
+        if self.volume == DISC_VOLUME {
+            return format!("disc:{:08X}", self.title_id.unwrap_or(0));
+        }
         self.path.to_string_lossy().into_owned()
     }
 }
@@ -76,7 +83,7 @@ const DEPTH: u32 = 2;
 /// Stops a scan of a damaged or enormous drive.
 const GAME_LIMIT: usize = 4000;
 
-fn read_start(path: &Path, limit: usize) -> Option<Vec<u8>> {
+pub(crate) fn read_start(path: &Path, limit: usize) -> Option<Vec<u8>> {
     let file = fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     file.take(limit as u64).read_to_end(&mut bytes).ok()?;
@@ -112,6 +119,26 @@ fn stem(name: &str) -> &str {
 
 fn is_package(path: &Path) -> bool {
     read_start(path, 4).is_some_and(|magic| matches!(&magic[..], b"CON " | b"LIVE" | b"PIRS"))
+}
+
+/// What deleting `game` would remove, or `None` where it cannot be told apart
+/// from things that are not the game: a drive, a folder that holds games, a
+/// folder chosen for searching, or the dashboard's own.
+pub fn removable(game: &Game, volumes: &[Volume], chosen: &[String], home: &Path) -> Option<Vec<PathBuf>> {
+    if game.volume == DISC_VOLUME {
+        return None;
+    }
+    let inside = |path: &Path| volumes.iter().any(|v| path != v.root && path.starts_with(&v.root));
+    if game.kind == LaunchKind::Package {
+        let name = game.path.file_name()?.to_string_lossy();
+        let data = game.path.with_file_name(format!("{name}.data"));
+        return inside(&game.path).then(|| vec![game.path.clone(), data]);
+    }
+    let folder = game.path.parent()?;
+    let top = folder.parent().is_some_and(|above| volumes.iter().any(|v| v.root == above));
+    let usual = folder.file_name().is_some_and(|name| FOLDERS.iter().any(|(f, _)| name.eq_ignore_ascii_case(f)) || name.eq_ignore_ascii_case("Content"));
+    let kept = (top && usual) || chosen.iter().any(|c| Path::new(c).starts_with(folder)) || home.starts_with(folder);
+    (inside(folder) && !kept).then(|| vec![folder.to_path_buf()])
 }
 
 pub struct Scanner {
@@ -353,5 +380,20 @@ mod tests {
             ]
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deleting_takes_a_games_own_folder_and_nothing_that_holds_more() {
+        let volumes = [Volume { name: "Drive".into(), root: "/d".into(), total: 0, free: 0 }];
+        let chosen = ["/d/Mine".to_string()];
+        let game = |path: &str, kind| Game { name: "G".into(), path: path.into(), kind, category: Category::Xbox360, title_id: None, cover: None, thumbnail: None, volume: "Drive".into() };
+        let removes = |path: &str| removable(&game(path, LaunchKind::Xex), &volumes, &chosen, Path::new("/d/Apps/flux"));
+        assert_eq!(removes("/d/Games/Halo/default.xex"), Some(vec![PathBuf::from("/d/Games/Halo")]));
+        assert_eq!(removes("/d/Halo/default.xex"), Some(vec![PathBuf::from("/d/Halo")]));
+        for held_back in ["/d/default.xex", "/d/Games/default.xex", "/d/Mine/default.xex", "/d/Apps/flux/default.xex", "/d/Apps/default.xex", "/e/Games/Halo/default.xex"] {
+            assert_eq!(removes(held_back), None, "{held_back}");
+        }
+        let package = game("/d/Content/0/A/00007000/ABCD", LaunchKind::Package);
+        assert_eq!(removable(&package, &volumes, &chosen, Path::new("/h")), Some(vec!["/d/Content/0/A/00007000/ABCD".into(), "/d/Content/0/A/00007000/ABCD.data".into()]));
     }
 }

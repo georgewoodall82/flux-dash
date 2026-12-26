@@ -23,11 +23,16 @@ pub enum Sound {
     Focus,
     Select,
     Back,
+    /// Along the blades, and into and out of a list on one.
+    BladeLeft,
+    BladeRight,
+    BladeOpen,
+    BladeClose,
 }
 
 impl Sound {
     /// In the order of the variants.
-    pub const ALL: [Sound; 10] = [
+    pub const ALL: [Sound; 14] = [
         Self::ChannelUp,
         Self::ChannelDown,
         Self::CardLeft,
@@ -38,6 +43,10 @@ impl Sound {
         Self::Focus,
         Self::Select,
         Self::Back,
+        Self::BladeLeft,
+        Self::BladeRight,
+        Self::BladeOpen,
+        Self::BladeClose,
     ];
 
     /// The file holding it, named as the NXE dashboard names it. A menu's
@@ -54,6 +63,10 @@ impl Sound {
             Self::Focus => "btn_focus.wav",
             Self::Select => "snd_buttonselect.wav",
             Self::Back => "snd_buttonback.wav",
+            Self::BladeLeft => "blades/left.wav",
+            Self::BladeRight => "blades/right.wav",
+            Self::BladeOpen => "blades/open.wav",
+            Self::BladeClose => "blades/close.wav",
         }
     }
 }
@@ -136,6 +149,19 @@ pub fn cue(theme: ThemeKind, before: &Place, after: &Place, button: Button, acte
         };
     }
     let up = button == Button::Up;
+    if theme == ThemeKind::Blades {
+        if after.inside != before.inside {
+            return Some(if after.inside { Sound::BladeOpen } else { Sound::BladeClose });
+        }
+        if after.channel != before.channel {
+            let leftward = matches!(button, Button::Left | Button::Lb);
+            return Some(if leftward { Sound::BladeLeft } else { Sound::BladeRight });
+        }
+        if after.card != before.card {
+            return Some(Sound::Focus);
+        }
+        return acted.then_some(Sound::Select);
+    }
     if after.inside != before.inside {
         return Some(if after.inside { Sound::Into } else { Sound::From });
     }
@@ -152,7 +178,7 @@ pub fn cue(theme: ThemeKind, before: &Place, after: &Place, button: Button, acte
             _ if button == Button::B => Sound::Back,
             ThemeKind::Coverflow => Sound::Cover,
             ThemeKind::Nxe if matches!(button, Button::Left | Button::Lb | Button::Lt) => Sound::CardLeft,
-            ThemeKind::Nxe => Sound::CardRight,
+            _ => Sound::CardRight,
         });
     }
     acted.then_some(Sound::Select)

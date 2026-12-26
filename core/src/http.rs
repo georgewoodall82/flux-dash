@@ -83,7 +83,7 @@ fn parse(received: &[u8], ended: bool) -> io::Result<Option<(u16, String, Vec<u8
     }
 }
 
-fn request(url: &str, limit: usize) -> io::Result<(u16, String, Vec<u8>)> {
+fn request(url: &str, limit: usize, total: Duration) -> io::Result<(u16, String, Vec<u8>)> {
     let (host, port, path) = split(url).ok_or_else(|| bad("not a plain http address"))?;
     let started = Instant::now();
     let address = (host, port).to_socket_addrs()?.find(|a| a.is_ipv4()).ok_or_else(|| bad("no address"))?;
@@ -104,7 +104,7 @@ fn request(url: &str, limit: usize) -> io::Result<(u16, String, Vec<u8>)> {
         if let Some(answer) = parse(&received, read == 0)? {
             return Ok(answer);
         }
-        if started.elapsed() > TOTAL_TIMEOUT {
+        if started.elapsed() > total {
             return Err(io::ErrorKind::TimedOut.into());
         }
     }
@@ -113,9 +113,14 @@ fn request(url: &str, limit: usize) -> io::Result<(u16, String, Vec<u8>)> {
 /// Fetches `url`, following redirects to other plain addresses. A body over
 /// `limit` bytes is an error.
 pub fn get(url: &str, limit: usize) -> io::Result<Response> {
+    get_within(url, limit, TOTAL_TIMEOUT)
+}
+
+/// The same, for something that may take as long as `total`.
+pub fn get_within(url: &str, limit: usize, total: Duration) -> io::Result<Response> {
     let mut url = url.to_string();
     for _ in 0..=REDIRECTS {
-        let (status, head, body) = request(&url, limit)?;
+        let (status, head, body) = request(&url, limit, total)?;
         match header(&head, "Location") {
             Some(next) if matches!(status, 301 | 302 | 303 | 307 | 308) => url = next.to_string(),
             _ => return Ok(Response { status, body }),

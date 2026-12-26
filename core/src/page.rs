@@ -1,0 +1,104 @@
+//! A game's own page: its case, what it is, and what can be done with it.
+//!
+//! Opening it spins the case out of wherever it was and across to the left,
+//! and the words come in behind it.
+
+use crate::app::{Action, MenuKind, Model};
+use crate::assets::Icon;
+use crate::input::Button;
+use crate::library::{Category, DISC_VOLUME, Game};
+
+/// Seconds the case takes to arrive; it leaves in half that.
+const ARRIVES: f32 = 0.75;
+
+#[derive(Debug)]
+pub struct Page {
+    /// The game, as a position among the games.
+    pub game: usize,
+    /// The button chosen.
+    pub at: usize,
+    /// From 0, not there, to 1, all there.
+    pub t: f32,
+    pub closing: bool,
+    /// Whether its case flies from where it stood.
+    pub spin: bool,
+}
+
+/// A button along the foot of the page.
+pub struct Choice {
+    pub icon: Icon,
+    pub label: &'static str,
+    pub action: Action,
+}
+
+/// Whether the store and XboxUnity know of this game: homebrew's title ids are
+/// made up.
+pub fn published(game: &Game) -> Option<u32> {
+    game.title_id.filter(|&id| id != 0 && matches!(game.category, Category::Xbox360 | Category::Arcade | Category::Originals))
+}
+
+pub fn choices(model: &Model, index: usize) -> Vec<Choice> {
+    let Some(game) = model.games.get(index) else {
+        return Vec::new();
+    };
+    let only_disc = game.volume == DISC_VOLUME;
+    let choice = |icon, label, action| Choice { icon, label, action };
+    let mut list = vec![choice(Icon::Play, "Play", Action::Launch(index))];
+    if model.disc.is_some_and(|disc| disc.at == index) {
+        list.push(choice(Icon::Eject, "Eject", Action::Eject));
+    }
+    let favourite = model.config.is_favourite(&game.key());
+    list.push(choice(Icon::Star, if favourite { "Unfavourite" } else { "Favourite" }, Action::ToggleFavourite(index)));
+    list.push(choice(Icon::File, "Rename", Action::Rename(index)));
+    // Updates are for this console's games.
+    if published(game).is_some() && game.category != Category::Originals {
+        list.push(choice(Icon::Refresh, "Updates", Action::Updates(index)));
+    }
+    if !only_disc {
+        list.push(choice(Icon::Ring, "Hide", Action::Hide(index)));
+        let question = "Delete this game and its files?".to_string();
+        let action = Box::new(Action::Delete(index));
+        list.push(choice(Icon::Trash, "Delete", Action::Menu(MenuKind::Confirm { question, action })));
+    }
+    list
+}
+
+impl Page {
+    /// A page for the game at `game`; `spin` is whether its case flies in.
+    pub fn new(game: usize, spin: bool) -> Self {
+        Self { game, at: 0, t: if spin { 0.0 } else { 1.0 }, closing: false, spin }
+    }
+
+    /// True when the press asked for the action given.
+    pub fn press(&mut self, button: Button, choices: &[Choice]) -> Option<Action> {
+        if self.closing {
+            return None;
+        }
+        let count = choices.len().max(1);
+        match button {
+            Button::Left => self.at = (self.at + count - 1) % count,
+            Button::Right => self.at = (self.at + 1) % count,
+            Button::A => return choices.get(self.at).map(|choice| choice.action.clone()),
+            Button::B | Button::Y => self.closing = true,
+            _ => {}
+        }
+        None
+    }
+
+    /// Moves the page on by `dt` seconds. True while it is moving.
+    pub fn step(&mut self, dt: f32) -> bool {
+        // With no case to fly, it is there or not.
+        if !self.spin && self.closing {
+            self.t = 0.0;
+            return true;
+        }
+        let before = self.t;
+        self.t = if self.closing { self.t - dt / (ARRIVES / 2.0) } else { self.t + dt / ARRIVES }.clamp(0.0, 1.0);
+        self.t != before
+    }
+
+    /// Whether it has finished leaving.
+    pub fn gone(&self) -> bool {
+        self.closing && self.t <= 0.0
+    }
+}

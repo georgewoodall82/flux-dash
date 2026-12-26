@@ -1,5 +1,6 @@
-//! Fetches the covers games are missing, in the background, into the `Covers`
-//! folder beside the dashboard.
+//! Fetches what games are missing, in the background: covers into the
+//! `Covers` folder beside the dashboard, and what each is about, with a
+//! picture from it, into `Details`.
 //!
 //! XboxUnity has whole wraps (back, spine and front) and is asked first. When
 //! it has none or does not answer, Microsoft's store picture of the front is
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use crate::details;
 use crate::http;
 
 /// The most a cover or a list of covers may weigh.
@@ -30,11 +32,13 @@ const RETRY: &str = "retry";
 pub struct Sources {
     pub unity: String,
     pub store: String,
+    pub catalog: String,
 }
 
 impl Default for Sources {
     fn default() -> Self {
-        Self { unity: "http://xboxunity.net".into(), store: "http://download.xbox.com".into() }
+        let details = details::Sources::default();
+        Self { unity: "http://xboxunity.net".into(), store: details.store, catalog: details.catalog }
     }
 }
 
@@ -48,14 +52,36 @@ pub enum Found {
     Unreachable(String),
 }
 
+/// One title, and what of it is to be fetched.
+#[derive(Clone, Copy, Debug)]
+pub struct Want {
+    pub title_id: u32,
+    pub cover: bool,
+    pub details: bool,
+}
+
+/// How far a run has got.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// Titles dealt with, and titles there are to deal with.
+    pub done: usize,
+    pub total: usize,
+    /// Covers and pictures saved.
+    pub covers: usize,
+    pub screenshots: usize,
+}
+
 #[derive(Debug)]
 pub enum Event {
     Saved { title_id: u32, path: PathBuf },
+    /// What a title is about has been saved, with the store's name for it.
+    Described { title_id: u32, info: details::Info, name: String },
+    Progress(Progress),
     /// A line for the log.
     Note(String),
-    /// The run has ended, with how many covers it saved. `offline` when it
-    /// was given up because nothing answered.
-    Done { saved: usize, offline: bool },
+    /// The run has ended. `offline` when it was given up because nothing
+    /// answered.
+    Done { got: Progress, offline: bool },
 }
 
 /// The file ending of the picture `bytes` hold.
@@ -92,7 +118,7 @@ fn string(text: &str) -> Option<(String, &str)> {
 }
 
 /// The fields of each object in a JSON list of flat objects, values as text.
-fn objects(mut text: &str) -> Vec<Vec<(String, String)>> {
+pub(crate) fn objects(mut text: &str) -> Vec<Vec<(String, String)>> {
     let mut list = Vec::new();
     let mut fields = Vec::new();
     let mut key: Option<String> = None;
@@ -226,43 +252,87 @@ fn keep(dir: &Path, title_id: u32, found: &Found) -> std::io::Result<Option<Path
     }
 }
 
-fn run(sources: &Sources, dir: &Path, ids: &[u32], wait: Duration, send: &dyn Fn(Event)) {
+/// Where a run saves to.
+pub struct Folders {
+    pub covers: PathBuf,
+    pub details: PathBuf,
+}
+
+fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, send: &dyn Fn(Event)) {
+    let dir = &folders.covers;
     let _ = fs::create_dir_all(dir);
-    let (mut saved, mut failures, mut start_tries) = (0, 0, 0);
+    let store = details::Sources { catalog: sources.catalog.clone(), store: sources.store.clone() };
+    let mut got = Progress { total: wants.len(), ..Progress::default() };
+    let (mut failures, mut start_tries) = (0, 0);
     let mut answered = false;
-    let mut at = 0;
-    while let Some(&title_id) = ids.get(at) {
-        let found = fetch(sources, title_id);
-        if let Found::Unreachable(why) = &found {
-            send(Event::Note(format!("cover {title_id:08X}: {why}")));
-            // The console may still be getting onto the network.
-            if !answered && start_tries < START_TRIES {
-                start_tries += 1;
-                std::thread::sleep(wait);
-                continue;
+    send(Event::Progress(got));
+    for &want in wants {
+        let title_id = want.title_id;
+        let mut unreached = false;
+        if want.cover {
+            let found = loop {
+                let found = fetch(sources, title_id);
+                // The console may still be getting onto the network.
+                if matches!(found, Found::Unreachable(_)) && !answered && start_tries < START_TRIES {
+                    start_tries += 1;
+                    std::thread::sleep(wait);
+                    continue;
+                }
+                break found;
+            };
+            match &found {
+                Found::Unreachable(why) => {
+                    unreached = true;
+                    send(Event::Note(format!("cover {title_id:08X}: {why}")));
+                }
+                _ => answered = true,
             }
+            match keep(dir, title_id, &found) {
+                Ok(Some(path)) => {
+                    got.covers += 1;
+                    send(Event::Note(format!("cover {title_id:08X}: saved")));
+                    send(Event::Saved { title_id, path });
+                }
+                Ok(None) if found == Found::Nothing => send(Event::Note(format!("cover {title_id:08X}: none to be had"))),
+                Ok(None) => {}
+                Err(error) => send(Event::Note(format!("cover {title_id:08X}: could not be saved: {error}"))),
+            }
+        }
+        if want.details {
+            let fetched = loop {
+                let fetched = details::fetch(&store, &folders.details, title_id);
+                if fetched.is_err() && !answered && start_tries < START_TRIES {
+                    start_tries += 1;
+                    std::thread::sleep(wait);
+                    continue;
+                }
+                break fetched;
+            };
+            match fetched {
+                Ok((info, name)) => {
+                    answered = true;
+                    got.screenshots += usize::from(info.picture.is_some());
+                    send(Event::Described { title_id, info, name });
+                }
+                Err(why) => {
+                    unreached = true;
+                    send(Event::Note(format!("details {title_id:08X}: {why}")));
+                }
+            }
+        }
+        if unreached {
             failures += 1;
             if failures >= UNREACHABLE {
-                send(Event::Done { saved, offline: true });
+                send(Event::Done { got, offline: true });
                 return;
             }
         } else {
-            answered = true;
             failures = 0;
         }
-        match keep(dir, title_id, &found) {
-            Ok(Some(path)) => {
-                saved += 1;
-                send(Event::Note(format!("cover {title_id:08X}: saved")));
-                send(Event::Saved { title_id, path });
-            }
-            Ok(None) if found == Found::Nothing => send(Event::Note(format!("cover {title_id:08X}: none to be had"))),
-            Ok(None) => {}
-            Err(error) => send(Event::Note(format!("cover {title_id:08X}: could not be saved: {error}"))),
-        }
-        at += 1;
+        got.done += 1;
+        send(Event::Progress(got));
     }
-    send(Event::Done { saved, offline: false });
+    send(Event::Done { got, offline: false });
 }
 
 /// A run in the background.
@@ -271,16 +341,16 @@ pub struct Downloader {
 }
 
 impl Downloader {
-    /// Fetches the covers of `ids` into `dir`, on a thread that runs `worker`
-    /// first. `None` when no thread could be started.
-    pub fn start(dir: PathBuf, ids: Vec<u32>, worker: fn()) -> Option<Self> {
+    /// Fetches what is in `wants` into `folders`, on a thread that runs
+    /// `worker` first. `None` when no thread could be started.
+    pub fn start(folders: Folders, wants: Vec<Want>, worker: fn()) -> Option<Self> {
         let (sender, events) = mpsc::channel();
         std::thread::Builder::new()
             .stack_size(256 << 10)
             .spawn(move || {
                 worker();
                 let send = |event| drop(sender.send(event));
-                run(&Sources::default(), &dir, &ids, START_WAIT, &send);
+                run(&Sources::default(), &folders, &wants, START_WAIT, &send);
             })
             .ok()?;
         Some(Self { events })
@@ -341,7 +411,7 @@ mod tests {
             "/api/Covers/00000004" => (200, b"[]".to_vec()),
             _ => (404, Vec::new()),
         });
-        let sources = Sources { unity: base.clone(), store: base };
+        let sources = Sources { unity: base.clone(), store: base.clone(), catalog: base };
         let picture = |again| Found::Picture { bytes: JPEG.to_vec(), again };
         assert_eq!(fetch(&sources, 1), picture(false));
         assert_eq!(fetch(&sources, 2), picture(false));
@@ -352,8 +422,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("flux-covers-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let events = RefCell::new(Vec::new());
-        run(&sources, &dir, &[1, 3, 4], Duration::ZERO, &|event| events.borrow_mut().push(event));
-        assert!(matches!(events.borrow().last(), Some(Event::Done { saved: 2, offline: false })));
+        let folders = Folders { covers: dir.clone(), details: dir.join("details") };
+        let wants = |ids: &[u32]| ids.iter().map(|&title_id| Want { title_id, cover: true, details: true }).collect::<Vec<_>>();
+        run(&sources, &folders, &wants(&[1, 3, 4]), Duration::ZERO, &|event| events.borrow_mut().push(event));
+        assert!(matches!(events.borrow().last(), Some(Event::Done { got: Progress { done: 3, total: 3, covers: 2, screenshots: 0 }, offline: false })));
+        // The catalogue's answer that it has nothing settles it.
+        assert!(!details::wanted(&folders.details, 4));
         assert!(dir.join("00000001.jpg").exists());
         assert!(!wanted(&dir, 1, true) && wanted(&dir, 3, true));
         assert!(!wanted(&dir, 4, false));
@@ -366,11 +440,15 @@ mod tests {
     fn gives_up_when_nothing_answers() {
         // A port that nothing listens on.
         let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let sources = Sources { unity: format!("http://{closed}"), store: format!("http://{closed}") };
+        let nothing = format!("http://{closed}");
+        let sources = Sources { unity: nothing.clone(), store: nothing.clone(), catalog: nothing };
         let dir = std::env::temp_dir().join(format!("flux-offline-{}", std::process::id()));
         let events = RefCell::new(Vec::new());
-        run(&sources, &dir, &[1, 2, 3, 4, 5], Duration::ZERO, &|event| events.borrow_mut().push(event));
-        assert!(matches!(events.borrow().last(), Some(Event::Done { saved: 0, offline: true })));
+        let folders = Folders { covers: dir.clone(), details: dir.join("details") };
+        let wants: Vec<Want> = (1..=5).map(|title_id| Want { title_id, cover: true, details: true }).collect();
+        run(&sources, &folders, &wants, Duration::ZERO, &|event| events.borrow_mut().push(event));
+        assert!(matches!(events.borrow().last(), Some(Event::Done { got: Progress { covers: 0, .. }, offline: true })));
+        assert!(details::wanted(&folders.details, 1), "an unreachable game is asked about again");
         assert!(wanted(&dir, 1, false), "an unreachable game is not marked as missing");
         let _ = fs::remove_dir_all(&dir);
     }

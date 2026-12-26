@@ -12,7 +12,7 @@ use crate::canvas::{Canvas, Color, Rect};
 use crate::config::{BoxStyle, GameList, ThemeKind};
 use crate::input::Button;
 use crate::library::Category;
-use crate::theme::{self, Key, Palette, coverflow, shelf};
+use crate::theme::{self, Key, Palette, coverflow, listing, shelf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
@@ -39,6 +39,8 @@ impl Section {
 
 enum Card {
     Game(usize),
+    /// The game in the disc drive.
+    Disc(usize),
     Action { label: String, caption: String, icon: Icon, action: Action },
     /// Opens the row of one library.
     Library(Filter),
@@ -55,9 +57,16 @@ fn cards(model: &Model, section: Section) -> Vec<Card> {
     match section {
         Section::MyXbox => {
             let tray = if model.tray_open { "Close Tray" } else { "Open Tray" };
+            let tray = action(Icon::TrayDisc, tray, "", Action::ToggleTray);
+            // With a game in, it takes the tray's place and the tray moves to
+            // where Play Disc is.
+            let (first, last) = match model.disc {
+                Some(disc) => (Card::Disc(disc.at), tray),
+                None => (tray, action(Icon::Play, "Play Disc", "", Action::PlayDisc)),
+            };
             let library = |category| Card::Library(Filter::Category(category));
             vec![
-                action(Icon::TrayDisc, tray, "", Action::ToggleTray),
+                first,
                 Card::Profile,
                 library(Category::Xbox360),
                 library(Category::Arcade),
@@ -66,7 +75,7 @@ fn cards(model: &Model, section: Section) -> Vec<Card> {
                 library(Category::Emulators),
                 Card::Library(Filter::Favourites),
                 Card::Library(Filter::Recent),
-                action(Icon::Play, "Play Disc", "", Action::PlayDisc),
+                last,
                 action(Icon::Folder, "File Manager", "", Action::Files(None)),
                 action(Icon::Grid, "Coverflow", "", Action::SwitchTheme),
                 Card::Section { label: "System Settings", icon: Icon::Gear, section: SETTINGS },
@@ -227,6 +236,9 @@ pub fn press(model: &mut Model, button: Button) -> Option<Action> {
         Button::Rb => travel(state, 5),
         Button::Lt => state.set_cursor(0),
         Button::Rt => state.set_cursor(last),
+        // A list runs down the screen.
+        Button::Up if !browsing && list == GameList::List => travel(state, -1),
+        Button::Down if !browsing && list == GameList::List => travel(state, 1),
         Button::Up if browsing && section > 0 => state.go_to(section - 1),
         Button::Down if browsing && section + 1 < SECTIONS.len() => state.go_to(section + 1),
         Button::B => {
@@ -241,6 +253,7 @@ pub fn press(model: &mut Model, button: Button) -> Option<Action> {
         Button::A => {
             return match cards.into_iter().nth(cursor)? {
                 Card::Game(index) => Some(Action::Launch(index)),
+                Card::Disc(_) => Some(Action::PlayDisc),
                 Card::Action { action, .. } => Some(action),
                 Card::Library(filter) => {
                     state.open(filter);
@@ -254,8 +267,11 @@ pub fn press(model: &mut Model, button: Button) -> Option<Action> {
             };
         }
         Button::Y => {
+            if let Some(Card::Disc(_)) = cards.get(cursor) {
+                return Some(Action::Eject);
+            }
             if let Some(Card::Game(index)) = cards.get(cursor) {
-                return Some(Action::Menu(MenuKind::Game(*index)));
+                return Some(Action::Details(*index));
             }
         }
         Button::X => {
@@ -570,7 +586,7 @@ fn art_name(card: &Card) -> Option<&'static str> {
             Action::Rescan => "XlinkKai",
             _ => return None,
         },
-        Card::Game(_) => return None,
+        Card::Game(_) | Card::Disc(_) => return None,
     })
 }
 
@@ -653,6 +669,14 @@ fn action_card(canvas: &mut Canvas, art: &mut Art, model: &Model, card: &Card, r
             label(canvas, rect, s, text, "");
         }
         Card::Profile => profile_card(canvas, art, model, rect, s),
+        Card::Disc(index) => {
+            let game = &model.games[*index];
+            let height = rect.h - 124.0 * s;
+            let case = Rect::centered(rect.cx(), rect.y + 18.0 * s + height / 2.0, height / theme::CASE_HEIGHT, height);
+            theme::cover(canvas, art, *index, game, case);
+            let name = canvas.fit(Face::Body, &game.name, (rect.w - 36.0 * s) / (1.22 * s));
+            label(canvas, rect, s, &name, "In the disc drive");
+        }
         Card::Game(_) => {}
     }
 }
@@ -664,6 +688,7 @@ fn card_name<'a>(model: &'a Model, card: &'a Card) -> &'a str {
         Card::Library(filter) => filter.name(),
         Card::Section { label, .. } => label,
         Card::Profile => model.profile.as_ref().map_or("Sign In", |_| ""),
+        Card::Disc(index) => &model.games[*index].name,
         Card::Game(_) => "",
     }
 }
@@ -926,7 +951,12 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         // An empty library has a card saying so, which the row shows.
         let list = model.config.game_list();
         if list != GameList::Nxe && !games.is_empty() {
-            if list == GameList::Coverflow {
+            if list == GameList::List {
+                // The picture may stand beside the names of the sections;
+                // the list starts under them.
+                let area = Rect::new(116.0, 186.0 + (1.0 - depth) * 60.0, 1060.0, 450.0);
+                listing::draw(canvas, art, model, &games, pos, area, 56.0, depth);
+            } else if list == GameList::Coverflow {
                 cover_line(canvas, art, model, &games, pos, depth);
             } else {
                 let mut stage = shelf::Stage { dx: (1.0 - depth) * 360.0, ..STAGE };
@@ -936,7 +966,7 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
                 }
                 shelf::draw(canvas, art, model, &games, pos, depth, stage);
             }
-            if open {
+            if open && list != GameList::List {
                 line_caption(canvas, model, &games, depth);
             }
         } else {
@@ -957,6 +987,10 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
     }
     if on_game {
         hints.extend([(Key::Y, "Details"), (Key::X, "Favourite")]);
+    }
+    let cards = current_cards(model);
+    if matches!(cards.get(model.nxe.cursor().min(cards.len().saturating_sub(1))), Some(Card::Disc(_))) {
+        hints.push((Key::Y, "Eject"));
     }
     theme::legend(canvas, ROW_X + 2.0, 650.0, Color::WHITE, &hints);
 }

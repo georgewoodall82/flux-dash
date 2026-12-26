@@ -2,9 +2,13 @@
 
 pub mod coverflow;
 pub mod nxe;
+pub mod listing;
+pub mod page;
 pub mod shelf;
+pub mod blades;
 
-use crate::app::{HEIGHT, Model, Overlay, WIDTH};
+use crate::keyboard;
+use crate::app::{Naming, HEIGHT, Model, Overlay, WIDTH};
 use crate::art::{Art, Picture};
 use crate::assets::{Face, Icon};
 use crate::canvas::{BoxFace, Canvas, Card, Color, Rect};
@@ -47,6 +51,7 @@ pub fn palette(theme: ThemeKind, accent: u8) -> Palette {
         index = match theme {
             ThemeKind::Nxe => 1,
             ThemeKind::Coverflow => 3,
+            ThemeKind::Blades => 6,
         };
     }
     let [light, base, dark] = ACCENT_TABLE[index].shades.map(Color::rgb);
@@ -356,6 +361,14 @@ pub fn case(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect:
     let (cut, back) = (rect.w * ROUNDED, rect.w * ROUNDED_BACK);
     let front = Card { cx: rect.cx(), cy: rect.cy(), yaw, depth, half: rect.w / 2.0, face: BoxFace::Front };
     let outer = (canvas.card, canvas.shade, canvas.soft);
+    let shown = canvas.opacity;
+    // The case that has flown to its page is no longer where it stood.
+    if canvas.focus == Some(index) {
+        if !canvas.is_mirrored() && canvas.focused.is_none_or(|(at, _)| at.w < rect.w) {
+            canvas.focused = Some((rect, yaw));
+        }
+        canvas.opacity = 0.0;
+    }
     canvas.soft = true;
     // Down the screen, where the flats of the faces start and stop.
     let (upper, lower) = (rect.y + cut, rect.bottom() - cut);
@@ -378,6 +391,14 @@ pub fn case(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect:
         opening_edge(canvas, game, side);
     }
     (canvas.card, canvas.shade) = (Some(front), shade);
+    // Turned right round, the back shows.
+    let behind = Card { face: BoxFace::Back, ..front };
+    let whole = Rect::new(rect.x + back, upper, rect.w - 2.0 * back, lower - upper);
+    if behind.visible(whole) {
+        (canvas.card, canvas.shade) = (Some(behind), shade);
+        back_cover(canvas, art, index, game, whole);
+        (canvas.card, canvas.shade) = (Some(front), shade);
+    }
     // Turned far enough, the front faces away.
     if front.visible(rect) {
         face(canvas, art, index, game, Rect::new(rect.x, upper, rect.w - cut, lower - upper));
@@ -452,7 +473,26 @@ pub fn case(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect:
         }
     }
     (canvas.card, canvas.shade, canvas.soft) = outer;
+    canvas.opacity = shown;
     front
+}
+
+/// The paper on the back of a case: a whole wrap has it on the left.
+fn back_cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect) {
+    let turned = canvas.card.map_or(1.0, |card| card.yaw.cos().abs());
+    let (width, height) = (rect.w * turned * canvas.scale(), rect.h * canvas.scale());
+    let picture = art.get(index, game, width / WRAP_SPINE[0], height);
+    match picture.filter(|&picture| is_wrap(picture)) {
+        Some(picture) => {
+            let texture = picture.sized(width / WRAP_SPINE[0], height);
+            canvas.image_part(rect, texture, [0.0, 0.0, WRAP_SPINE[0], 1.0], Color::WHITE, Color::WHITE);
+        }
+        // No picture of the back: the case's own plastic.
+        None => {
+            let colour = plastic(game.category);
+            canvas.gradient_v(rect, colour.mix(Color::WHITE, 0.10), colour.mix(Color::BLACK, 0.30));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -538,13 +578,26 @@ fn row(canvas: &mut Canvas, rect: Rect, selected: bool, palette: Palette) -> (Co
     }
 }
 
+/// The most rows of a menu on the screen at once.
+const MENU_ROWS: usize = 11;
+
 fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::MenuItem], selected: usize) {
     let palette = palette(model.config.theme, model.config.accent);
-    let height = 92.0 + items.len() as f32 * 48.0;
-    let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, 520.0, height);
+    // A long menu scrolls to keep what is chosen in sight.
+    let rows = items.len().min(MENU_ROWS);
+    let first = selected.saturating_sub(rows / 2).min(items.len() - rows);
+    let height = 92.0 + rows as f32 * 48.0;
+    let widest = items.iter().map(|item| canvas.measure(Face::Body, &item.label) + canvas.measure(Face::Small, &item.value)).fold(0.0, f32::max);
+    let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, (widest + 124.0).clamp(520.0, 720.0), height);
     window(canvas, rect, title, palette);
-    for (i, item) in items.iter().enumerate() {
-        let line = Rect::new(rect.x + 12.0, rect.y + 76.0 + i as f32 * 48.0, rect.w - 24.0, 44.0);
+    if rows < items.len() {
+        let track = Rect::new(rect.right() - 8.0, rect.y + 76.0, 4.0, rows as f32 * 48.0 - 4.0);
+        let step = track.h / items.len() as f32;
+        canvas.round_rect(track, 2.0, INK.alpha(0.12));
+        canvas.round_rect(Rect::new(track.x, track.y + first as f32 * step, track.w, rows as f32 * step), 2.0, palette.base);
+    }
+    for (i, item) in items.iter().enumerate().skip(first).take(rows) {
+        let line = Rect::new(rect.x + 12.0, rect.y + 76.0 + (i - first) as f32 * 48.0, rect.w - 24.0, 44.0);
         let (ink, ink_dim) = row(canvas, line, i == selected, palette);
         canvas.icon(item.icon, line.x + 28.0, line.cy(), 26.0, ink);
         let room = line.w - 74.0 - canvas.measure(Face::Small, &item.value) - 16.0;
@@ -653,6 +706,74 @@ fn copy_window(canvas: &mut Canvas, model: &Model, job: &files::CopyJob) {
     legend(canvas, rect.right() - 110.0, rect.bottom() - 30.0, INK, &[(Key::B, "Stop")]);
 }
 
+/// "1 cover", "2 covers".
+pub fn counted(count: usize, thing: &str) -> String {
+    format!("{count} {thing}{}", if count == 1 { "" } else { "s" })
+}
+
+/// How far the fetching of game art has got: a small card at the top of the
+/// screen, over any theme, while it runs.
+pub fn draw_downloads(canvas: &mut Canvas, model: &Model) {
+    let Some(got) = model.downloading else { return };
+    let palette = palette(model.config.theme, model.config.accent);
+    let rect = Rect::centered(WIDTH / 2.0, 46.0, 440.0, 78.0);
+    canvas.shadow(rect.offset(0.0, 4.0), 12.0, 14.0, 0.35);
+    canvas.round_rect(rect, 12.0, Color::rgb(0x1d2126).alpha(0.94));
+    let (left, right) = (rect.x + 18.0, rect.right() - 18.0);
+    canvas.text(left, rect.y + 6.0, Face::Small, Color::WHITE, &format!("Getting game art: {} of {} titles", got.done, got.total));
+    let remaining = format!("{} left", got.total - got.done);
+    canvas.text(right - canvas.measure(Face::Small, &remaining), rect.y + 6.0, Face::Small, Color::WHITE.alpha(0.70), &remaining);
+    let bar = Rect::new(left, rect.y + 31.0, right - left, 6.0);
+    canvas.round_rect(bar, 3.0, Color::WHITE.alpha(0.16));
+    let fraction = got.done as f32 / got.total.max(1) as f32;
+    if fraction > 0.0 {
+        canvas.round_rect(Rect { w: (bar.w * fraction).max(6.0), ..bar }, 3.0, palette.base);
+    }
+    let saved = format!("Downloaded {} and {}", counted(got.covers, "cover"), counted(got.screenshots, "screenshot"));
+    canvas.text(left, rect.y + 45.0, Face::Small, Color::WHITE.alpha(0.70), &saved);
+}
+
+fn keyboard_window(canvas: &mut Canvas, model: &Model, naming: &Naming) {
+    let palette = palette(model.config.theme, model.config.accent);
+    let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, 760.0, 500.0);
+    window(canvas, rect, "Rename", palette);
+    let field = Rect::new(rect.x + 30.0, rect.y + 82.0, rect.w - 60.0, 48.0);
+    canvas.round_rect(field, 8.0, Color::WHITE);
+    // The end of a long name is what is being typed.
+    let mut shown = naming.keys.text.as_str();
+    while canvas.measure(Face::Body, shown) > field.w - 40.0 {
+        let mut rest = shown.chars();
+        rest.next();
+        shown = rest.as_str();
+    }
+    let end = field.x + 14.0 + canvas.measure(Face::Body, shown);
+    canvas.text(field.x + 14.0, field.y + 9.0, Face::Body, INK, shown);
+    canvas.rect(Rect::new(end + 2.0, field.y + 10.0, 2.0, 28.0), palette.base);
+    let top = field.bottom() + 16.0;
+    let key = |canvas: &mut Canvas, at: Rect, chosen: bool, label: &str| {
+        let (ink, _) = if chosen {
+            row(canvas, at, true, palette)
+        } else {
+            canvas.round_rect(at, 7.0, Color::WHITE.alpha(0.75));
+            (INK, INK_DIM)
+        };
+        canvas.text_center(at.cx(), at.y + 9.0, Face::Body, ink, label);
+    };
+    for line in 0..keyboard::ROWS.len() {
+        for column in 0..10 {
+            let Some(letter) = naming.keys.key(line, column) else { continue };
+            let at = Rect::new(rect.x + 30.0 + column as f32 * 70.5, top + line as f32 * 56.0, 64.0, 48.0);
+            key(canvas, at, naming.keys.row == line && naming.keys.column == column, &letter.to_string());
+        }
+    }
+    for (column, word) in keyboard::WORDS.iter().enumerate() {
+        let at = Rect::new(rect.x + 30.0 + column as f32 * 176.5, top + keyboard::ROWS.len() as f32 * 56.0, 170.0, 48.0);
+        let chosen = naming.keys.row == keyboard::ROWS.len() && naming.keys.column == column;
+        key(canvas, at, chosen || (column == 0 && naming.keys.shift), word);
+    }
+    legend(canvas, rect.x + 30.0, rect.bottom() - 30.0, INK, &[(Key::A, "Type"), (Key::X, "Delete"), (Key::Y, "Space"), (Key::Start, "Done"), (Key::B, "Cancel")]);
+}
+
 pub fn draw_overlays(canvas: &mut Canvas, model: &Model) {
     // Only the topmost window and what it was opened from are drawn.
     for (depth, overlay) in model.overlays.iter().enumerate() {
@@ -660,7 +781,9 @@ pub fn draw_overlays(canvas: &mut Canvas, model: &Model) {
         if !top && matches!(overlay, Overlay::Menu { .. }) {
             continue;
         }
-        dim(canvas);
+        if !matches!(overlay, Overlay::Page(_)) {
+            dim(canvas);
+        }
         match overlay {
             Overlay::Menu { kind, selected } => {
                 menu(canvas, model, &model.menu_title(kind), &model.menu_items(kind), *selected);
@@ -668,7 +791,18 @@ pub fn draw_overlays(canvas: &mut Canvas, model: &Model) {
             Overlay::Files(manager) => file_window(canvas, model, manager),
             Overlay::SystemInfo => system_window(canvas, model),
             Overlay::Copy(job) => copy_window(canvas, model, job),
+            Overlay::Keyboard(naming) => keyboard_window(canvas, model, naming),
+            // Drawn with the art it needs, before the windows over it.
+            Overlay::Page(_) => {}
         }
+    }
+    if let Some(doing) = &model.busy {
+        dim(canvas);
+        let palette = palette(model.config.theme, model.config.accent);
+        let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, 560.0, 140.0);
+        window(canvas, rect, "Please wait", palette);
+        let doing = canvas.fit(Face::Body, doing, rect.w - 40.0);
+        canvas.text_center(rect.cx(), rect.y + 86.0, Face::Body, INK, &doing);
     }
     if let Some((message, left)) = &model.toast {
         let width = canvas.measure(Face::Body, message) + 90.0;

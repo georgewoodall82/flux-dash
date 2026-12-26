@@ -645,6 +645,15 @@ impl<'a> Scene<'a, '_> {
         let spine = [[-1.0, -1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [-1.0, 1.0, -1.0]].map(|at| pose.point(stage, shape.spine_vertex(at)));
         let cover = [[-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]].map(|at| pose.point(stage, shape.front_vertex(at)));
         let edge = shape.face(0, [[1.0, -1.0, 1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0]]);
+        // The chosen one, when its page is to fly it from here: note where it
+        // stands and leave it out.
+        if self.canvas.focus == Some(index) && t > 0.5 {
+            let tall = (cover[3][1] - cover[0][1] + cover[2][1] - cover[1][1]) / 2.0;
+            let [x, y] = [0, 1].map(|axis| cover.iter().map(|corner| corner[axis]).sum::<f32>() / 4.0);
+            let yaw = if self.model.config.boxes == BoxStyle::Solid { HERO_YAW } else { 0.0 };
+            self.canvas.focused = Some((Rect::centered(x, y, tall / theme::CASE_HEIGHT, tall), yaw));
+            return;
+        }
         // How wide the spine is on screen.
         let wide = (spine[1][0] - spine[0][0]).abs();
         // Far down the aisle a reflection is too small to be worth drawing.

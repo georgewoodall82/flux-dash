@@ -28,8 +28,19 @@ fn utf16(bytes: &[u8], at: usize, length: usize, big_endian: bool) -> String {
         .to_string()
 }
 
-/// The title id in the execution info of a XEX2 header.
-pub fn xex_title_id(bytes: &[u8]) -> Option<u32> {
+/// Which pressing of a game this is, which its updates are made for: from the
+/// header of an executable or of a package.
+pub fn media_id(bytes: &[u8]) -> Option<u32> {
+    let id = match bytes.get(..4)? {
+        b"XEX2" => be32(bytes, execution_info(bytes)?)?,
+        b"CON " | b"LIVE" | b"PIRS" => be32(bytes, 0x354)?,
+        _ => return None,
+    };
+    Some(id).filter(|&id| id != 0)
+}
+
+/// Where the execution info of a XEX2 header is.
+fn execution_info(bytes: &[u8]) -> Option<usize> {
     const EXECUTION_INFO: u32 = 0x0004_0006;
     if bytes.get(..4)? != b"XEX2" {
         return None;
@@ -39,7 +50,15 @@ pub fn xex_title_id(bytes: &[u8]) -> Option<u32> {
         let entry = 0x18 + i * 8;
         (be32(bytes, entry)? == EXECUTION_INFO).then(|| be32(bytes, entry + 4))?
     })?;
-    be32(bytes, offset as usize + 0x0c)
+    Some(offset as usize)
+}
+
+/// The title id in the execution info of a XEX2 header.
+pub fn xex_title_id(bytes: &[u8]) -> Option<u32> {
+    if bytes.get(..4)? != b"XEX2" {
+        return None;
+    }
+    be32(bytes, execution_info(bytes)? + 0x0c)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,6 +97,12 @@ pub struct PackageHeader {
 }
 
 /// The header of a `CON`, `LIVE` or `PIRS` package.
+/// The name of the game a package belongs to, which is not always what the
+/// package calls itself.
+pub fn package_title(bytes: &[u8]) -> Option<String> {
+    Some(utf16(bytes, 0x1691, 0x80, true)).filter(|title| !title.is_empty())
+}
+
 pub fn package_header(bytes: &[u8]) -> Option<PackageHeader> {
     let magic = bytes.get(..4)?;
     if magic != b"CON " && magic != b"LIVE" && magic != b"PIRS" {

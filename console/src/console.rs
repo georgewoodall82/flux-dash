@@ -1,6 +1,7 @@
 //! The console as `flux_core` sees it.
 
 use crate::bootlog::BootLog;
+use std::sync::mpsc::{self, Sender};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,6 +23,24 @@ use crate::profile;
 const WORKER_MASK: u32 = 1 << 4;
 /// The second hardware thread of the second core.
 const SECOND_LOADER_MASK: u32 = 1 << 3;
+
+/// A thread that writes the lines sent to it to `boot.log`, those that have
+/// gathered all at once.
+fn start_notes() -> Option<Sender<String>> {
+    let (send, lines) = mpsc::channel::<String>();
+    std::thread::Builder::new()
+        .stack_size(64 << 10)
+        .spawn(move || {
+            move_to(WORKER_MASK);
+            for line in &lines {
+                let mut batch = vec![line];
+                batch.extend(lines.try_iter());
+                BootLog::append().lines(&batch);
+            }
+        })
+        .ok()?;
+    Some(send)
+}
 
 /// Moves the running thread to the hardware threads in `mask`.
 fn move_to(mask: u32) {
@@ -145,6 +164,8 @@ pub struct Console {
     /// The last profile read, by XUID: reading it again is not free.
     profile: Option<(u64, Profile)>,
     avatars: Avatars,
+    /// Where lines for `boot.log` are sent to be written.
+    notes: Option<Sender<String>>,
     /// The sound output, once there is something to play, and each sound's
     /// place in it.
     audio: Option<(Output, [Option<usize>; Sound::ALL.len()])>,
@@ -152,7 +173,7 @@ pub struct Console {
 
 impl Console {
     pub fn new() -> Self {
-        Self { leave: None, watch: false, profile: None, avatars: Avatars::default(), audio: None }
+        Self { leave: None, watch: false, notes: start_notes(), profile: None, avatars: Avatars::default(), audio: None }
     }
 }
 
@@ -289,8 +310,13 @@ impl Platform for Console {
         [|| move_to(WORKER_MASK), || move_to(SECOND_LOADER_MASK)]
     }
 
+    /// Written off the drawing loop: making a line stick waits for all else
+    /// that is being written to the drive, which during downloads is seconds.
     fn note(&mut self, line: &str) {
-        BootLog::append().line(line);
+        match &self.notes {
+            Some(notes) if notes.send(line.to_string()).is_ok() => {}
+            _ => BootLog::append().line(line),
+        }
     }
 
     fn sign_in(&mut self) -> Result<(), String> {

@@ -11,6 +11,7 @@ mod scaler_data;
 
 use std::time::{Duration, Instant};
 
+use flux_core::platform::Platform;
 use flux_core::{App, Redraw};
 use xbox360_draw::draw::DrawList;
 use xbox360::sys::mmio::GpuRegisters;
@@ -25,6 +26,8 @@ use crate::presenter::Presenter;
 
 /// How long the loop sleeps when there is nothing to draw: often enough for
 /// the controller to feel immediate.
+/// A step of the drawing loop this long is a stall worth noting.
+const SLOW: Duration = Duration::from_millis(250);
 const IDLE_SLEEP: Duration = Duration::from_millis(16);
 /// How long leaving waits for the sound of the choice to be heard.
 const LAST_SOUND: Duration = Duration::from_millis(200);
@@ -228,7 +231,11 @@ fn dashboard() -> Result<Leave, String> {
         }
 
         let pad = console::controller();
+        let updating = Instant::now();
         let redraw = app.update(&pad, dt, &mut gpu);
+        if updating.elapsed() >= SLOW {
+            app.platform.note(&format!("slow: updating took {} ms", updating.elapsed().as_millis()));
+        }
         if let Some(leave) = app.platform.leave.take() {
             // Each step is noted: a launch that fails is found by the last.
             log.line("leaving: waiting for the graphics chip");
@@ -291,7 +298,11 @@ fn dashboard() -> Result<Leave, String> {
         let smoothing = samples(app.model.config.smoothing);
         // Waits for the previous frame to reach the screen, which paces the
         // loop at the refresh rate.
+        let showing = Instant::now();
         let attempts = presenter.show(&mut display, &mut gpu, &list, smoothing).map_err(|e| format!("frame: {e}"))?;
+        if showing.elapsed() >= SLOW {
+            app.platform.note(&format!("slow: showing took {} ms", showing.elapsed().as_millis()));
+        }
         if smoothing != Samples::One && !smoothed_noted {
             smoothed_noted = true;
             log.line(&format!("first smoothed frame: {attempts} attempts"));

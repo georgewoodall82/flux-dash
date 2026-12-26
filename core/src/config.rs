@@ -13,6 +13,9 @@ pub enum ThemeKind {
     #[default]
     Nxe,
     Coverflow,
+    /// Coloured panels that slide across one another, one to a part of the
+    /// dashboard.
+    Blades,
 }
 
 impl ThemeKind {
@@ -20,13 +23,15 @@ impl ThemeKind {
         match self {
             Self::Nxe => "NXE",
             Self::Coverflow => "Coverflow",
+            Self::Blades => "Blades",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
             Self::Nxe => Self::Coverflow,
-            Self::Coverflow => Self::Nxe,
+            Self::Coverflow => Self::Blades,
+            Self::Blades => Self::Nxe,
         }
     }
 }
@@ -65,10 +70,13 @@ pub enum GameList {
     Lineup,
     /// Spines side by side, the chosen game out in front.
     Bookshelf,
+    /// Names down the left, a picture of the chosen game and what it is about
+    /// on the right.
+    List,
 }
 
 impl GameList {
-    pub const ALL: [GameList; 6] = [Self::Coverflow, Self::Nxe, Self::Aisle, Self::Carousel, Self::Lineup, Self::Bookshelf];
+    pub const ALL: [GameList; 7] = [Self::Coverflow, Self::Nxe, Self::Aisle, Self::Carousel, Self::Lineup, Self::Bookshelf, Self::List];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -78,6 +86,7 @@ impl GameList {
             Self::Carousel => "Carousel",
             Self::Lineup => "Lineup",
             Self::Bookshelf => "Bookshelf",
+            Self::List => "List",
         }
     }
 
@@ -89,7 +98,7 @@ impl GameList {
 
     /// Whether past the last game comes the first again.
     pub fn loops(self) -> bool {
-        !matches!(self, Self::Coverflow | Self::Nxe)
+        !matches!(self, Self::Coverflow | Self::Nxe | Self::List)
     }
 
     /// Where `by` places from `cursor` among `count` games is, and how many
@@ -119,6 +128,7 @@ pub struct Config {
     /// How each theme lays out its games.
     pub nxe_list: GameList,
     pub coverflow_list: GameList,
+    pub blades_list: GameList,
     /// How games are shown in the rows.
     pub boxes: BoxStyle,
     /// Samples of each pixel on the console, which smooth edges: 1, 2 or 4.
@@ -140,6 +150,10 @@ pub struct Config {
     pub favourites: Vec<String>,
     /// Most recent first.
     pub recent: Vec<String>,
+    /// Games left out of every list.
+    pub hidden: Vec<String>,
+    /// Games given another name: what names the game, and the name.
+    pub names: Vec<(String, String)>,
 }
 
 impl Default for Config {
@@ -147,6 +161,7 @@ impl Default for Config {
         Self {
             nxe_list: GameList::Coverflow,
             coverflow_list: GameList::Coverflow,
+            blades_list: GameList::List,
             boxes: BoxStyle::Solid,
             smoothing: 4,
             sounds: true,
@@ -159,6 +174,8 @@ impl Default for Config {
             scan: Vec::new(),
             favourites: Vec::new(),
             recent: Vec::new(),
+            hidden: Vec::new(),
+            names: Vec::new(),
         }
     }
 }
@@ -180,10 +197,12 @@ impl Config {
             let byte = number.and_then(|n| u8::try_from(n).ok());
             match key {
                 "theme" => {
-                    config.theme = if value.eq_ignore_ascii_case("coverflow") { ThemeKind::Coverflow } else { ThemeKind::Nxe };
+                    let named = [ThemeKind::Coverflow, ThemeKind::Blades].into_iter().find(|theme| theme.name().eq_ignore_ascii_case(value));
+                    config.theme = named.unwrap_or(ThemeKind::Nxe);
                 }
                 "nxe_list" => config.nxe_list = GameList::parse(value),
                 "coverflow_list" => config.coverflow_list = GameList::parse(value),
+                "blades_list" => config.blades_list = GameList::parse(value),
                 "boxes" => config.boxes = if value.eq_ignore_ascii_case("flat") { BoxStyle::Flat } else { BoxStyle::Solid },
                 "smoothing" => config.smoothing = byte.filter(|n| SMOOTHING.contains(n)).unwrap_or(config.smoothing),
                 "sounds" => config.sounds = value != "0",
@@ -195,6 +214,13 @@ impl Config {
                 "scan" if !value.is_empty() => config.scan.push(value.to_string()),
                 "favourite" if !value.is_empty() => config.favourites.push(value.to_string()),
                 "recent" if !value.is_empty() && config.recent.len() < RECENT_LIMIT => config.recent.push(value.to_string()),
+                "hidden" if !value.is_empty() => config.hidden.push(value.to_string()),
+                // No file name holds a `|`.
+                "rename" => {
+                    if let Some((game, name)) = value.split_once('|') {
+                        config.set_name(game, name);
+                    }
+                }
                 _ => {}
             }
         }
@@ -212,6 +238,7 @@ impl Config {
         line("theme", &self.theme.name().to_lowercase());
         line("nxe_list", &self.nxe_list.name().to_lowercase());
         line("coverflow_list", &self.coverflow_list.name().to_lowercase());
+        line("blades_list", &self.blades_list.name().to_lowercase());
         line("boxes", &self.boxes.name().to_lowercase());
         line("smoothing", &self.smoothing.to_string());
         line("sounds", if self.sounds { "1" } else { "0" });
@@ -229,6 +256,12 @@ impl Config {
         for path in &self.recent {
             line("recent", path);
         }
+        for path in &self.hidden {
+            line("hidden", path);
+        }
+        for (game, name) in &self.names {
+            line("rename", &format!("{game}|{name}"));
+        }
         out
     }
 
@@ -237,6 +270,7 @@ impl Config {
         match self.theme {
             ThemeKind::Nxe => self.nxe_list,
             ThemeKind::Coverflow => self.coverflow_list,
+            ThemeKind::Blades => self.blades_list,
         }
     }
 
@@ -249,6 +283,7 @@ impl Config {
         let list = match self.theme {
             ThemeKind::Nxe => &mut self.nxe_list,
             ThemeKind::Coverflow => &mut self.coverflow_list,
+            ThemeKind::Blades => &mut self.blades_list,
         };
         *list = list.step(by);
     }
@@ -273,6 +308,30 @@ impl Config {
         }
     }
 
+    pub fn is_hidden(&self, game: &str) -> bool {
+        self.hidden.iter().any(|p| p == game)
+    }
+
+    pub fn set_hidden(&mut self, game: &str, hidden: bool) {
+        self.hidden.retain(|p| p != game);
+        if hidden {
+            self.hidden.push(game.to_string());
+        }
+    }
+
+    pub fn name_of(&self, game: &str) -> Option<&str> {
+        self.names.iter().find(|(p, _)| p == game).map(|(_, name)| name.as_str())
+    }
+
+    /// Gives a game another name; an empty one gives it its own back.
+    pub fn set_name(&mut self, game: &str, name: &str) {
+        self.names.retain(|(p, _)| p != game);
+        let name = name.trim();
+        if !name.is_empty() {
+            self.names.push((game.to_string(), name.to_string()));
+        }
+    }
+
     pub fn played(&mut self, path: &str) {
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_string());
@@ -292,7 +351,7 @@ mod tests {
         assert_eq!(GameList::Coverflow.travel(4, 1, 5), (4, 0));
         assert_eq!(GameList::Nxe.travel(2, -5, 5), (0, 0));
         assert_eq!(GameList::Aisle.travel(0, 1, 0), (0, 0));
-        assert_eq!(GameList::Coverflow.step(-1), GameList::Bookshelf);
+        assert_eq!(GameList::Coverflow.step(-1), GameList::List);
         for list in GameList::ALL {
             assert_eq!(GameList::parse(&list.name().to_lowercase()), list);
         }
