@@ -9,7 +9,7 @@ use crate::app::{Avatar, Action, Filter, HEIGHT, MenuKind, Model, WIDTH};
 use crate::art::{Art, Picture};
 use crate::assets::{Face, Icon};
 use crate::canvas::{Canvas, Color, Rect};
-use crate::config::ThemeKind;
+use crate::config::{BoxStyle, ThemeKind};
 use crate::input::Button;
 use crate::library::Category;
 use crate::theme::{self, Key, Palette};
@@ -261,6 +261,18 @@ pub fn step(model: &mut Model, dt: f32) -> bool {
     state.pos.step(dt) | state.vpos.step(dt) | state.depth.step(dt)
 }
 
+/// Whether the profile card, and so the avatar, is on the screen.
+pub fn shows_avatar(model: &Model) -> bool {
+    let state = &model.nxe;
+    model.config.theme == ThemeKind::Nxe
+        && model.config.avatar
+        && state.section == HOME
+        && state.open.is_none()
+        && model.overlays.is_empty()
+        // Cards left of the chosen one soon go off the screen.
+        && state.cursors[HOME] <= 1
+}
+
 // The layout is measured from the console's own dashboard at 1280x720.
 
 /// Left edge of the selected card.
@@ -268,7 +280,7 @@ const ROW_X: f32 = 96.0;
 /// The height on screen that the row recedes towards.
 const VANISH_Y: f32 = 379.0;
 const CARD_W: f32 = 420.0;
-const COVER_W: f32 = 230.0;
+const COVER_W: f32 = (CARD_ABOVE + CARD_BELOW) / theme::CASE_HEIGHT;
 const CARD_ABOVE: f32 = 130.0;
 const CARD_BELOW: f32 = 188.0;
 /// Width of a card picture on a selected card.
@@ -335,6 +347,8 @@ fn floor_edge(x: f32) -> f32 {
 }
 
 const COLUMNS: usize = 16;
+/// The floor's colors where it meets the wall.
+const FLOOR_COLORS: [u32; 5] = [0x66696e, 0x74777c, 0x6e7275, 0x64676a, 0x505254];
 
 /// Five colors spread evenly across the screen.
 fn across(colors: &[u32; 5], x: f32, accent: Option<Palette>) -> Color {
@@ -351,6 +365,23 @@ fn surface(canvas: &mut Canvas, rows: &[(fn(f32) -> f32, [u32; 5])], accent: Opt
                 .map(|i| {
                     let x = WIDTH * i as f32 / COLUMNS as f32;
                     ([x, height(x)], across(colors, x, accent))
+                })
+                .collect()
+        })
+        .collect();
+    canvas.mesh(&rows);
+}
+
+/// Fades the floor into the wall over a pixel and a half, so that the slope
+/// where they meet does not show as steps.
+fn soften_horizon(canvas: &mut Canvas) {
+    let rows: Vec<Vec<([f32; 2], Color)>> = [(1.5, 0.0), (0.0, 1.0)]
+        .iter()
+        .map(|&(above, alpha)| {
+            (0..=COLUMNS)
+                .map(|i| {
+                    let x = WIDTH * i as f32 / COLUMNS as f32;
+                    ([x, floor_edge(x) - above], across(&FLOOR_COLORS, x, None).alpha(alpha))
                 })
                 .collect()
         })
@@ -376,7 +407,7 @@ fn background(canvas: &mut Canvas, accent: Option<Palette>) {
     surface(
         canvas,
         &[
-            (floor_edge, [0x66696e, 0x74777c, 0x6e7275, 0x64676a, 0x505254]),
+            (floor_edge, FLOOR_COLORS),
             (|x| floor_edge(x) + 40.0, [0x54575d, 0x74787c, 0x767a7c, 0x686b6e, 0x494b4c]),
             (|_| 530.0, [0x747a81, 0x90969c, 0x868c90, 0x74787c, 0x4f5358]),
             (|_| 610.0, [0x959fa4, 0xb6c4c8, 0x9199a1, 0x70747a, 0x505256]),
@@ -384,6 +415,7 @@ fn background(canvas: &mut Canvas, accent: Option<Palette>) {
         ],
         None,
     );
+    soften_horizon(canvas);
     const BOKEH: [(f32, f32, f32, f32); 9] = [
         (540.0, 236.0, 26.0, 0.16),
         (602.0, 214.0, 14.0, 0.14),
@@ -628,7 +660,7 @@ fn avatar(canvas: &mut Canvas, avatar: Avatar, blank: Option<Picture>, card: Rec
     match picture {
         Some(picture) => {
             let (w, h) = (picture.width * s, picture.height * s);
-            shadow(canvas, w * 1.5);
+            shadow(canvas, h * 0.44);
             // A faint reflection in the floor, then the figure.
             let mirror = Rect::new(x - w / 2.0, feet - 5.0 * s, w, h * 0.22);
             let uv = [0.0, 1.0, 1.0, 0.78];
@@ -651,6 +683,11 @@ fn avatar(canvas: &mut Canvas, avatar: Avatar, blank: Option<Picture>, card: Rec
     }
 }
 
+/// The turn of a game's box in the row, which shows its spine, and how much
+/// more the others are turned than the chosen one.
+const BOX_YAW: f32 = 0.34;
+const BOX_YAW_MORE: f32 = 0.42;
+
 /// A row of cards, `offset` from its place.
 fn row(canvas: &mut Canvas, art: &mut Art, model: &Model, cards: &[Card], pos: f32, offset: [f32; 2], alpha: f32) {
     let game_row = matches!(cards.first(), Some(Card::Game(_)));
@@ -665,19 +702,39 @@ fn row(canvas: &mut Canvas, art: &mut Art, model: &Model, cards: &[Card], pos: f
         }
         let rect = rect.offset(offset[0], offset[1]);
         canvas.opacity = alpha * visible;
-        let axis = rect.bottom() + 3.0;
-        canvas.shadow(rect.offset(5.0 * s, 6.0 * s), 8.0, 20.0 * s, 0.28);
+        // A game's reflection starts where it stands; a card floats a little.
+        let gap = if matches!(cards[i], Card::Game(_)) { 0.5 } else { 3.0 };
+        let axis = rect.bottom() + gap;
+        let boxed = matches!(cards[i], Card::Game(_)) && model.config.boxes == BoxStyle::Solid;
+        if boxed {
+            // A rectangle's shadow would show past a turned box.
+            canvas.glow(rect.cx(), rect.bottom() + 2.0, rect.w * 1.3, 30.0 * s, Color::BLACK.alpha(0.45));
+        } else {
+            canvas.shadow(rect.offset(5.0 * s, 6.0 * s), 8.0, 20.0 * s, 0.28);
+        }
         match &cards[i] {
             Card::Game(index) => {
                 let game = &model.games[*index];
-                canvas.mirrored(axis, 80.0 * s, 0.30, |canvas| theme::cover(canvas, art, *index, game, rect));
-                theme::cover(canvas, art, *index, game, rect);
-                let gloss = Rect::new(rect.x, rect.y, rect.w, rect.h * 0.30);
-                canvas.gradient_v(gloss, Color::WHITE.alpha(0.20), Color::WHITE.alpha(0.02));
-                canvas.round_frame(rect, 2.0, 1.0, Color::WHITE.alpha(0.40));
+                // The chosen one is turned a little less, and its reflection,
+                // with the name over it, is fainter.
+                let away = (i as f32 - pos).abs().min(1.0);
+                let shine = 0.17 + 0.15 * away;
+                let front = if boxed {
+                    let yaw = BOX_YAW + BOX_YAW_MORE * away * away * (3.0 - 2.0 * away);
+                    canvas.mirrored(axis, rect.h * 0.6, shine, |canvas| {
+                        theme::case(canvas, art, *index, game, rect, yaw, 0.0);
+                    });
+                    Some(theme::case(canvas, art, *index, game, rect, yaw, 0.0))
+                } else {
+                    canvas.mirrored(axis, rect.h * 0.6, shine, |canvas| theme::cover(canvas, art, *index, game, rect));
+                    theme::cover(canvas, art, *index, game, rect);
+                    None
+                };
+                canvas.card = front;
                 if model.config.is_favourite(&game.key()) {
                     canvas.icon(Icon::Star, rect.right() - 20.0 * s, rect.y + 20.0 * s, 34.0 * s, Color::rgb(0xffd23c));
                 }
+                canvas.card = None;
             }
             card => {
                 let accent = accent(model);

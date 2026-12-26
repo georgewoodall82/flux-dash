@@ -31,8 +31,30 @@ impl ThemeKind {
     }
 }
 
+/// How a game is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoxStyle {
+    /// A case with depth, turned.
+    Solid,
+    /// Its front alone.
+    Flat,
+}
+
+impl BoxStyle {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Solid => "3D",
+            Self::Flat => "Flat",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    /// How games are shown in the rows.
+    pub boxes: BoxStyle,
+    /// Fetch missing covers from the internet.
+    pub download_covers: bool,
     pub theme: ThemeKind,
     /// Index into the accent colors.
     pub accent: u8,
@@ -51,6 +73,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            boxes: BoxStyle::Solid,
+            download_covers: true,
             theme: ThemeKind::Nxe,
             accent: 0,
             avatar: true,
@@ -82,6 +106,8 @@ impl Config {
                 "theme" => {
                     config.theme = if value.eq_ignore_ascii_case("coverflow") { ThemeKind::Coverflow } else { ThemeKind::Nxe };
                 }
+                "boxes" => config.boxes = if value.eq_ignore_ascii_case("flat") { BoxStyle::Flat } else { BoxStyle::Solid },
+                "download_covers" => config.download_covers = value != "0",
                 "accent" => config.accent = byte.unwrap_or(config.accent),
                 "avatar" => config.avatar = value != "0",
                 "rest_after" => config.rest_after = number.unwrap_or(config.rest_after),
@@ -104,6 +130,8 @@ impl Config {
             out.push_str("\r\n");
         };
         line("theme", &self.theme.name().to_lowercase());
+        line("boxes", &self.boxes.name().to_lowercase());
+        line("download_covers", if self.download_covers { "1" } else { "0" });
         line("accent", &self.accent.to_string());
         line("avatar", if self.avatar { "1" } else { "0" });
         line("rest_after", &self.rest_after.to_string());

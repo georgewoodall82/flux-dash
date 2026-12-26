@@ -33,7 +33,7 @@ impl CardArt {
                 let image = xbox360_image::decode(&fs::read(path).ok()?).ok()?;
                 let (width, height) = (image.width().get() as f32, image.height().get() as f32);
                 let texture = store.create_texture(image).ok()?;
-                Some((name, Picture { texture, width, height }))
+                Some((name, Picture::new(texture, width, height)))
             })
             .collect();
         Self { pictures }

@@ -5,15 +5,16 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use flux_core::input::{PadState, pad};
+use flux_core::avatar::{self, Puppet};
+use flux_core::idle::{self, Clip};
 use flux_core::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Temperatures, Volume};
 use flux_core::{App, Redraw};
 use xbox360_draw::draw::{DrawList, Rgba8};
-use xbox360_draw::image::Image;
 use xbox360_raster::{RenderTarget, SoftwareRenderer};
 
 struct Host {
     root: PathBuf,
-    avatar: Option<Option<Image>>,
+    avatar: Option<Option<Box<Puppet>>>,
 }
 
 impl Platform for Host {
@@ -51,6 +52,16 @@ impl Platform for Host {
         }
     }
 
+    /// Covers are only fetched when asked for, so that screenshots do not
+    /// depend on the network.
+    fn online(&self) -> bool {
+        std::env::var_os("FLUX_PREVIEW_ONLINE").is_some()
+    }
+
+    fn note(&mut self, line: &str) {
+        println!("{line}");
+    }
+
     fn profile(&mut self) -> Option<Profile> {
         Some(Profile { name: "Player1".into(), gamerscore: 1250, picture: None })
     }
@@ -60,10 +71,10 @@ impl Platform for Host {
     }
 
     fn load_avatar(&mut self, height: u32) {
-        self.avatar = Some(flux_core::avatar::load(&self.home_dir().join("avatar"), height));
+        self.avatar = Some(load_avatar(&self.home_dir(), height));
     }
 
-    fn avatar(&mut self) -> Option<Option<Image>> {
+    fn avatar(&mut self) -> Option<Option<Box<Puppet>>> {
         self.avatar.take()
     }
 
@@ -74,6 +85,21 @@ impl Platform for Host {
     fn exit(&mut self, _how: Exit) -> Result<(), String> {
         Err("Preview has nothing to exit to".into())
     }
+}
+
+/// The avatar exported to `home`, animated if the console's clips are there
+/// too, in `anim`.
+fn load_avatar(home: &Path, height: u32) -> Option<Box<Puppet>> {
+    avatar::with_export(&home.join("avatar"), |export| {
+        let clips: Option<Vec<Clip>> = idle::clips(Puppet::is_female(export)?)
+            .iter()
+            .map(|id| {
+                let read = |kind| std::fs::read(home.join("anim").join(format!("{}.{kind}", id.name()))).ok();
+                Clip::parse(&read("clip")?, &read("data")?)
+            })
+            .collect();
+        Puppet::new(export, &clips.unwrap_or_default(), height).map(Box::new)
+    })?
 }
 
 const WIDTH: u32 = 1280;
@@ -98,6 +124,11 @@ impl Preview {
         for _ in 0..60 {
             self.app.draw(&mut self.list, WIDTH, HEIGHT);
             self.frame(0);
+            // Pictures are decoded on a thread of their own.
+            while self.app.busy() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                self.frame(0);
+            }
         }
     }
 
@@ -128,6 +159,10 @@ fn main() {
     std::fs::create_dir_all(&out).expect("output directory");
     let _ = std::fs::remove_file(root.join("home").join("flux.ini"));
     std::fs::create_dir_all(root.join("home")).expect("home directory");
+    // Settings to start with, such as `boxes=flat`.
+    if let Some(settings) = std::env::var_os("FLUX_PREVIEW_INI") {
+        std::fs::write(root.join("home").join("flux.ini"), settings.into_encoded_bytes()).expect("settings");
+    }
 
     let mut renderer = SoftwareRenderer::new();
     let app = App::new(Host { root, avatar: None }, &mut renderer);

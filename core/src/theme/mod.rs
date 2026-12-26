@@ -4,9 +4,9 @@ pub mod coverflow;
 pub mod nxe;
 
 use crate::app::{HEIGHT, Model, Overlay, WIDTH};
-use crate::art::Art;
+use crate::art::{Art, Picture};
 use crate::assets::{Face, Icon};
-use crate::canvas::{Canvas, Color, Rect};
+use crate::canvas::{BoxFace, Canvas, Card, Color, Rect};
 use crate::config::ThemeKind;
 use crate::files::{self, FileManager};
 use crate::library::{Category, Game};
@@ -62,13 +62,6 @@ pub fn category_icon(category: Category) -> Icon {
     }
 }
 
-/// A colour that is the same every time for the same name.
-fn name_colour(name: &str) -> Color {
-    const HUES: [u32; 10] = [0x2f6fb0, 0x8a3fa8, 0xb8433c, 0x2f8a6a, 0xb5741c, 0x4753b5, 0x9a2f66, 0x3d7d2c, 0x22778f, 0x6a5a4a];
-    let hash = name.bytes().fold(2166136261u32, |h, b| (h ^ u32::from(b)).wrapping_mul(16777619));
-    Color::rgb(HUES[hash as usize % HUES.len()])
-}
-
 /// Splits `text` into at most `lines` lines no wider than `width`.
 pub fn wrap(canvas: &Canvas, face: Face, text: &str, width: f32, lines: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -86,82 +79,195 @@ pub fn wrap(canvas: &Canvas, face: Face, text: &str, width: f32, lines: usize) -
     out.iter().map(|line| canvas.fit(face, line, width)).collect()
 }
 
-/// The cover of `game` filling `rect`: its picture, or one made from its
-/// name.
-pub fn cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect) {
-    draw_cover(canvas, art, index, game, rect, true);
+// A case is 135 by 190 millimetres and 14 thick, with 129 by 183 of its paper
+// showing on the front. These are shares of the front's width.
+
+/// Height of the front.
+pub const CASE_HEIGHT: f32 = 190.0 / 135.0;
+const CASE_DEPTH: f32 = 14.0 / 135.0;
+/// The plastic above and below the paper, and right of it. On the left the
+/// paper wraps round to the spine.
+const CASE_RIM: f32 = 3.5 / 135.0;
+const EDGE_RIM: f32 = 4.5 / 135.0;
+const CASE_CORNER: f32 = 2.0 / 135.0;
+/// Where the spine lies across a full wrap; the front is right of it.
+const WRAP_SPINE: [f32; 2] = [0.4767, 0.53];
+/// The height of the band across the top of a blank case.
+const BAND: f32 = 0.13;
+
+/// A picture of a whole case: back, spine and front.
+fn is_wrap(picture: Picture) -> bool {
+    (1.3..1.7).contains(&(picture.width / picture.height))
 }
 
-/// A cover too small for lettering: its picture alone, or the sign of its
-/// category.
+fn band_colour(category: Category) -> Color {
+    Color::rgb(match category {
+        Category::Xbox360 => 0x8dc21f,
+        Category::Arcade => 0xf28c1b,
+        Category::Originals => 0x2c7a3c,
+        Category::Homebrew => 0x3f7fbf,
+        Category::Emulators => 0x7a55c0,
+    })
+}
+
+/// The colour of a case's plastic.
+fn plastic(category: Category) -> Color {
+    Color::rgb(match category {
+        Category::Xbox360 => 0x92d22c,
+        Category::Arcade => 0xf59b25,
+        Category::Originals => 0x35933f,
+        Category::Homebrew => 0x4b93d3,
+        Category::Emulators => 0x8d68cf,
+    })
+}
+
+/// The paper of a case with no picture, its band across the top.
+fn blank(canvas: &mut Canvas, game: &Game, rect: Rect) {
+    canvas.gradient_v(rect, Color::rgb(0xf4f6f7), Color::rgb(0xbfc6cc));
+    let band = Rect { h: rect.h * BAND, ..rect };
+    let colour = band_colour(game.category);
+    canvas.gradient_v(band, colour.mix(Color::WHITE, 0.18), colour.mix(Color::BLACK, 0.12));
+    canvas.rect(Rect::new(rect.x, band.bottom(), rect.w, rect.h * 0.008), colour.mix(Color::BLACK, 0.40));
+}
+
+/// The front of `game`'s case filling `rect`: its picture, or blank paper
+/// with its name, in a rim of plastic.
+pub fn cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect) {
+    front(canvas, art, index, game, rect, false);
+}
+
+/// `cover`, `joined` on the right to the side the case opens at. On the left
+/// it is always joined to the spine, so it is square there.
+fn front(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, joined: bool) {
+    let colour = plastic(game.category);
+    let soft = std::mem::replace(&mut canvas.soft, true);
+    let corner = if joined { 0.0 } else { rect.w * CASE_CORNER };
+    canvas.smooth_corners(rect, [0.0, corner, corner, 0.0], colour.mix(Color::WHITE, 0.24), colour.mix(Color::BLACK, 0.12));
+    // A pixel over at the hinge, to cover the soft edge of the plastic there.
+    let paper = Rect::new(rect.x - 1.0, rect.y + rect.w * CASE_RIM, rect.w * (1.0 - EDGE_RIM) + 1.0, rect.h - rect.w * CASE_RIM * 2.0);
+    draw_cover(canvas, art, index, game, paper, true);
+    canvas.soft = false;
+    // The paper folding away at the hinge, and light on the film over it.
+    canvas.gradient_h(Rect { w: rect.w * 0.035, ..paper }, Color::BLACK.alpha(0.16), Color::BLACK.alpha(0.0));
+    canvas.gradient_v(Rect { h: paper.h * 0.30, ..paper }, Color::WHITE.alpha(0.11), Color::WHITE.alpha(0.0));
+    canvas.soft = soft;
+}
+
+/// The spine of a case, drawn from the back (left) to the front.
+fn spine(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, side: Rect, rim: f32) {
+    let colour = plastic(game.category);
+    canvas.gradient_h(side, colour.mix(Color::BLACK, 0.14), colour.mix(Color::WHITE, 0.20));
+    let paper = Rect::new(side.x, side.y + rim, side.w, side.h - rim * 2.0);
+    // As many pixels of the picture as the spine is wide on screen.
+    let turned = canvas.card.map_or(1.0, |card| card.yaw.sin().abs());
+    let across = side.w / (WRAP_SPINE[1] - WRAP_SPINE[0]) * turned;
+    match art.get(index, game).filter(|&picture| is_wrap(picture)) {
+        Some(picture) => {
+            let uv = [WRAP_SPINE[0], 0.0, WRAP_SPINE[1], 1.0];
+            canvas.image_part(paper, picture.sized(across * canvas.scale(), paper.h * canvas.scale()), uv, Color::WHITE, Color::WHITE);
+        }
+        None => blank(canvas, game, paper),
+    }
+}
+
+/// The side a case opens at: where its two halves meet, down the middle, and
+/// the hollow for a thumb.
+fn opening_edge(canvas: &mut Canvas, game: &Game, side: Rect) {
+    let colour = plastic(game.category);
+    canvas.gradient_h(side, colour.mix(Color::WHITE, 0.26), colour.mix(Color::BLACK, 0.12));
+    let middle = side.x + side.w / 2.0;
+    let line = side.w * 0.055;
+    canvas.rect(Rect::new(middle - line, side.y, line, side.h), colour.mix(Color::BLACK, 0.34));
+    canvas.rect(Rect::new(middle, side.y, line, side.h), colour.mix(Color::WHITE, 0.46));
+    let hollow = Rect::centered(middle, side.y + side.h * 0.5, side.w * 0.52, side.h * 0.34);
+    let radius = hollow.w / 2.0;
+    canvas.smooth_round(hollow, radius, colour.mix(Color::BLACK, 0.36), colour.mix(Color::BLACK, 0.20));
+    let floor = Rect::new(hollow.x + hollow.w * 0.22, hollow.y + hollow.w * 0.22, hollow.w * 0.66, hollow.h - hollow.w * 0.36);
+    canvas.smooth_round(floor, floor.w / 2.0, colour.mix(Color::BLACK, 0.04), colour.mix(Color::WHITE, 0.22));
+}
+
+/// A cover too small for lettering.
 pub fn tile(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect) {
     draw_cover(canvas, art, index, game, rect, false);
 }
 
 fn draw_cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, named: bool) {
     let picture = art.get(index, game);
+    // The pixels of screen the rectangle takes, so that no more of a picture
+    // is squeezed into them than looks smooth.
+    let turned = canvas.card.map_or(1.0, |card| card.yaw.cos().abs());
+    let (width, height) = (rect.w * turned * canvas.scale(), rect.h * canvas.scale());
     if let Some(picture) = picture {
-        let aspect = picture.width / picture.height;
         // A portrait picture is a cover; a full wrap has the front on the
         // right.
-        if aspect < 0.95 {
-            canvas.image(rect, picture.texture, Color::WHITE);
+        if picture.width / picture.height < 0.95 {
+            canvas.image(rect, picture.sized(width, height), Color::WHITE);
             return;
         }
-        if (1.3..1.7).contains(&aspect) {
-            canvas.image_part(rect, picture.texture, [0.525, 0.0, 1.0, 1.0], Color::WHITE, Color::WHITE);
+        if is_wrap(picture) {
+            let texture = picture.sized(width / (1.0 - WRAP_SPINE[1]), height);
+            canvas.image_part(rect, texture, [WRAP_SPINE[1], 0.0, 1.0, 1.0], Color::WHITE, Color::WHITE);
             return;
         }
     }
 
-    let colour = name_colour(&game.name);
-    canvas.gradient_v(rect, colour.mix(Color::WHITE, 0.22), colour.mix(Color::BLACK, 0.62));
-    let unit = rect.w / 220.0;
-    canvas.icon(Icon::Rings, rect.right() - 30.0 * unit, rect.y + 40.0 * unit, 190.0 * unit, Color::WHITE.alpha(0.10));
-    // In the middle, unless the name goes underneath.
-    let (middle, share) = if named { (0.40, 0.6) } else { (0.50, 0.82) };
+    blank(canvas, game, rect);
+    // In the middle of what the band leaves, unless the name goes underneath.
+    let (middle, share) = if named { (0.44, 0.56) } else { (0.57, 0.78) };
     match picture {
         // A small square picture, as packages carry.
         Some(picture) => {
             let side = rect.w * share;
             let height = side * picture.height / picture.width;
             let at = Rect::centered(rect.cx(), rect.y + rect.h * middle, side, height.min(side));
-            canvas.shadow(at.offset(0.0, 6.0), 8.0, 18.0 * unit, 0.45);
+            canvas.shadow(at.offset(0.0, rect.w * 0.02), rect.w * 0.03, rect.w * 0.07, 0.30);
             canvas.image(at, picture.texture, Color::WHITE);
         }
-        None => canvas.icon(category_icon(game.category), rect.cx(), rect.y + rect.h * middle, rect.w * share, Color::WHITE.alpha(0.85)),
+        None => canvas.icon(category_icon(game.category), rect.cx(), rect.y + rect.h * middle, rect.w * share, Color::rgb(0x6d777f)),
     }
     if !named {
         return;
     }
-    canvas.rect(Rect::new(rect.x, rect.y + rect.h * 0.68, rect.w, rect.h * 0.32), Color::BLACK.alpha(0.30));
     let face = if rect.w >= 170.0 { Face::Heading } else { Face::Label };
     let lines = wrap(canvas, face, &game.name, rect.w - 20.0, 3);
     let line_height = canvas.assets.line_height(face) * 0.9;
-    let mut y = rect.y + rect.h * 0.84 - line_height * lines.len() as f32 / 2.0;
+    let mut y = rect.y + rect.h * 0.82 - line_height * lines.len() as f32 / 2.0;
     for line in &lines {
-        canvas.text_center(rect.cx(), y, face, Color::WHITE, line);
+        canvas.text_center(rect.cx(), y, face, Color::rgb(0x2c333a), line);
         y += line_height;
     }
 }
 
-/// The flipped, fading image of `rect`'s cover on a glossy floor.
-pub fn reflection(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, strength: f32) {
-    let below = Rect::new(rect.x, rect.bottom() + 4.0, rect.w, rect.h * 0.34);
-    let top = Color::WHITE.alpha(strength);
-    let bottom = Color::WHITE.alpha(0.0);
-    match art.get(index, game) {
-        Some(picture) if picture.width / picture.height < 0.95 => {
-            canvas.image_part(below, picture.texture, [0.0, 1.0, 1.0, 0.62], top, bottom);
+/// `game`'s case as a box standing in `rect`, turned by `yaw` and darkened by
+/// `shade`. Returns the card of its front, for what is drawn over that.
+pub fn case(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, yaw: f32, shade: f32) -> Card {
+    let depth = rect.w * CASE_DEPTH;
+    let front = Card { cx: rect.cx(), cy: rect.cy(), yaw, depth, half: rect.w / 2.0, face: BoxFace::Front };
+    let outer = (canvas.card, canvas.shade, canvas.soft);
+    canvas.soft = true;
+    let side = Rect::new(0.0, rect.y, depth, rect.h);
+    let mut opening = false;
+    for face in [BoxFace::Left, BoxFace::Right] {
+        let card = Card { face, ..front };
+        if !card.visible(side) {
+            continue;
         }
-        Some(picture) if (1.3..1.7).contains(&(picture.width / picture.height)) => {
-            canvas.image_part(below, picture.texture, [0.525, 1.0, 1.0, 0.62], top, bottom);
-        }
-        _ => {
-            let colour = name_colour(&game.name).mix(Color::BLACK, 0.4);
-            canvas.gradient_v(below, colour.alpha(strength), colour.alpha(0.0));
+        canvas.card = Some(card);
+        // Lit from the front, so the sides are darker.
+        let lit = if face == BoxFace::Left { 0.16 } else { 0.08 };
+        canvas.shade = shade + (1.0 - shade) * lit;
+        if face == BoxFace::Left {
+            spine(canvas, art, index, game, side, rect.w * CASE_RIM);
+        } else {
+            opening_edge(canvas, game, side);
+            opening = true;
         }
     }
+    canvas.card = Some(front);
+    canvas.shade = shade;
+    self::front(canvas, art, index, game, rect, opening);
+    (canvas.card, canvas.shade, canvas.soft) = outer;
+    front
 }
 
 #[derive(Clone, Copy)]

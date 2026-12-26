@@ -1,8 +1,9 @@
 //! What the dashboard needs from the machine beyond files and sockets, which
 //! it reaches through the standard library.
 
-use xbox360_draw::image::Image;
 use std::path::{Path, PathBuf};
+
+use crate::avatar::Puppet;
 
 /// A storage device.
 #[derive(Clone, Debug)]
@@ -78,16 +79,30 @@ pub trait Platform {
     /// Who is signed in, if anyone.
     fn profile(&mut self) -> Option<Profile>;
 
+    /// Whether covers may be fetched from the internet.
+    fn online(&self) -> bool {
+        false
+    }
+
+    /// What a thread working in the background runs first, so that it does
+    /// not take time from the drawing.
+    fn worker(&self) -> fn() {
+        || {}
+    }
+
+    /// Records something worth knowing later.
+    fn note(&mut self, _line: &str) {}
+
     /// Opens the console's sign-in screen.
     fn sign_in(&mut self) -> Result<(), String>;
 
-    /// Starts on a picture of the signed-in profile's avatar, `height` pixels
-    /// tall, without waiting for it: `avatar` gives the answer.
+    /// Starts loading the signed-in profile's avatar, to be shown `height`
+    /// pixels tall, without waiting for it: `avatar` gives the answer.
     fn load_avatar(&mut self, height: u32);
 
     /// The answer to the last `load_avatar`, given once: `Some(None)` when
     /// there is no avatar to show.
-    fn avatar(&mut self) -> Option<Option<Image>>;
+    fn avatar(&mut self) -> Option<Option<Box<Puppet>>>;
 
     /// Hour (0-23) and minute.
     fn local_time(&self) -> (u8, u8);

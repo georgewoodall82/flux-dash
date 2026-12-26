@@ -8,12 +8,16 @@ use std::time::Duration;
 use flux_core::input::PadState;
 use flux_core::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Temperatures, Volume};
 use xbox360::sys::xam::{self, UserIndex, XnCaller};
-use xbox360::sys::xboxkrnl::{self, FirmwareRequest};
+use xbox360::sys::xboxkrnl::{self, FirmwareRequest, Kthread};
 use xbox360::xam::user::{self, SigninKind};
-use xbox360_draw::image::Image;
 
 use crate::avatar::Avatars;
+use flux_core::avatar::Puppet;
 use crate::profile;
+
+/// The first hardware thread of the third core, which the dashboard does not
+/// draw on.
+const WORKER_MASK: u32 = 1 << 4;
 
 /// The drives looked at, by kernel object name.
 const DRIVES: [(&str, &str); 5] = [
@@ -133,8 +137,7 @@ pub struct Console {
 
 impl Console {
     pub fn new() -> Self {
-        let avatars = Avatars::new(Path::new(HOME).join("avatar.cache"));
-        Self { leave: None, watch: false, profile: None, avatars }
+        Self { leave: None, watch: false, profile: None, avatars: Avatars::default() }
     }
 }
 
@@ -222,6 +225,25 @@ impl Platform for Console {
         }
     }
 
+    fn online(&self) -> bool {
+        true
+    }
+
+    fn worker(&self) -> fn() {
+        // A new thread shares the processor of the one that made it, which
+        // here is the one drawing.
+        || {
+            let thread = xbox360::thread::current_object().raw() as usize as *mut Kthread;
+            let mut previous = 0u32;
+            // SAFETY: this thread's own object, and a live local.
+            let _ = unsafe { xboxkrnl::KeSetAffinityThread(thread, WORKER_MASK, &mut previous) };
+        }
+    }
+
+    fn note(&mut self, line: &str) {
+        BootLog::append().line(line);
+    }
+
     fn sign_in(&mut self) -> Result<(), String> {
         self.watch = true;
         BootLog::append().line("asking for the sign-in screen");
@@ -235,7 +257,7 @@ impl Platform for Console {
         self.avatars.request(signed_in().filter(|&slot| !booby_trapped(slot)), height);
     }
 
-    fn avatar(&mut self) -> Option<Option<Image>> {
+    fn avatar(&mut self) -> Option<Option<Box<Puppet>>> {
         self.avatars.answer()
     }
 

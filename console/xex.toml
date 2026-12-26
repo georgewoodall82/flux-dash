@@ -1,5 +1,6 @@
 # "FLUX" in ASCII.
 title_id = 0x464C5558
 # The console restarts a title when the disc tray opens unless it says it can
-# carry on.
-system_flags = ["NO_FORCED_REBOOT"]
+# carry on. Covers are fetched over plain connections, which take a privilege
+# of their own.
+system_flags = ["NO_FORCED_REBOOT", "INSECURE_SOCKETS"]

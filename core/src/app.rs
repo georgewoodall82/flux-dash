@@ -1,6 +1,7 @@
 //! The dashboard: what it knows, what the buttons do, what is on screen.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use xbox360_draw::draw::{DrawList, TextureId};
 use xbox360_draw::texture::TextureStore;
@@ -9,10 +10,12 @@ use crate::art::{Art, Picture};
 use crate::assets::{Assets, Icon};
 use crate::canvas::Canvas;
 use crate::card_art::CardArt;
-use crate::config::{Config, ThemeKind};
+use crate::config::{BoxStyle, Config, ThemeKind};
+use crate::covers::{self, Downloader};
 use crate::files::{self, FileManager};
 use crate::input::{Button, Input, PadState};
 use crate::library::{Category, Game, Scanner};
+use crate::avatar::Actor;
 use crate::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Volume};
 use crate::theme::{self, coverflow, nxe};
 
@@ -88,6 +91,8 @@ pub enum Action {
     SignIn,
     NextRest,
     ToggleClock,
+    ToggleBoxes,
+    ToggleDownloads,
     Rescan,
     /// Opens the folder picker.
     PickFolder,
@@ -211,6 +216,7 @@ impl Model {
                 item(Icon::Monitor, "Theme", self.config.theme.name(), Action::SwitchTheme),
                 item(Icon::Palette, "Colour", theme::accent_name(self.config.accent), Action::NextAccent),
                 item(Icon::Person, "Avatar", if self.config.avatar { "On" } else { "Off" }, Action::ToggleAvatar),
+                item(Icon::Grid, "Game boxes", self.config.boxes.name(), Action::ToggleBoxes),
             ],
             MenuKind::Library => {
                 let mut items = vec![item(Icon::Folder, "Add a game folder", "", Action::PickFolder)];
@@ -221,6 +227,8 @@ impl Model {
                     let action = Box::new(Action::RemoveFolder(i));
                     item(Icon::Folder, &label, value, Action::Menu(MenuKind::Confirm { question, action }))
                 }));
+                let downloads = if self.config.download_covers { "On" } else { "Off" };
+                items.push(item(Icon::Disc, "Download covers", downloads, Action::ToggleDownloads));
                 items.push(item(Icon::Refresh, "Scan drives again", "", Action::Rescan));
                 items
             }
@@ -299,16 +307,31 @@ pub enum Redraw {
     Yes,
 }
 
+/// Pictures being loaded: since when, the last frame and the longest so far.
+struct Loading {
+    since: Instant,
+    last: Instant,
+    longest: Duration,
+    before: usize,
+}
+
 pub struct App<P: Platform> {
     pub platform: P,
     pub model: Model,
     pub assets: Assets,
     art: Art,
+    /// The pictures being loaded now, timed to show whether it slows frames.
+    loading: Option<Loading>,
+    loads_noted: u8,
+    /// Covers being fetched.
+    downloads: Option<Downloader>,
     input: Input,
     /// Which set of card pictures is loaded: the grey one or not.
     card_art_grey: Option<bool>,
     /// The avatar is still to be asked for.
     avatar_wanted: bool,
+    /// The avatar on show.
+    actor: Option<Actor>,
     poll: f32,
     profile_poll: f32,
 }
@@ -337,7 +360,8 @@ impl<P: Platform> App<P> {
             clock,
             scanning: None,
         };
-        let mut app = Self { platform, model, assets: Assets::new(store), art: Art::default(), input: Input::default(), card_art_grey: None, avatar_wanted: true, poll: 0.0, profile_poll: 0.0 };
+        let art = Art::new(platform.worker());
+        let mut app = Self { platform, model, assets: Assets::new(store), art, downloads: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
         app.rescan();
         app.read_profile(store);
         app.load_card_art(store);
@@ -378,33 +402,41 @@ impl<P: Platform> App<P> {
         true
     }
 
-    fn set_avatar(&mut self, store: &mut dyn TextureStore, avatar: Avatar) {
-        if let Avatar::Ready(old) = std::mem::replace(&mut self.model.avatar, avatar) {
-            let _ = store.destroy_texture(old.texture);
+    fn set_avatar(&mut self, store: &mut dyn TextureStore, avatar: Avatar, actor: Option<Actor>) {
+        self.model.avatar = avatar;
+        if let Some(old) = std::mem::replace(&mut self.actor, actor) {
+            old.release(store);
         }
     }
 
     /// Asks for the avatar of whoever has signed in, and takes it when it
-    /// arrives. True when what is shown changed.
+    /// has loaded. True when what is shown changed.
     fn update_avatar(&mut self, store: &mut dyn TextureStore) -> bool {
         if !self.model.config.avatar {
             return false;
         }
         let asked = std::mem::take(&mut self.avatar_wanted);
         if asked {
-            self.set_avatar(store, Avatar::Loading);
+            self.set_avatar(store, Avatar::Loading, None);
             self.platform.load_avatar(AVATAR_HEIGHT);
         }
         let Some(answer) = self.platform.avatar() else {
             return asked;
         };
-        let avatar = answer.and_then(|image| {
-            let (width, height) = (image.width().get() as f32, image.height().get() as f32);
-            let texture = store.create_texture(image).ok()?;
-            Some(Avatar::Ready(Picture { texture, width, height }))
-        });
-        self.set_avatar(store, avatar.unwrap_or(Avatar::Blank));
+        match answer.and_then(|puppet| Actor::new(*puppet, store)) {
+            Some(actor) => self.set_avatar(store, Avatar::Ready(actor.picture()), Some(actor)),
+            None => self.set_avatar(store, Avatar::Blank, None),
+        }
         true
+    }
+
+    /// Moves the avatar's animation on, while it is on screen and the console
+    /// is not resting. True when its pose changed.
+    fn animate_avatar(&mut self, dt: f32) -> bool {
+        if self.model.resting() || !nxe::shows_avatar(&self.model) {
+            return false;
+        }
+        self.actor.as_mut().is_some_and(|actor| actor.advance(dt))
     }
 
     fn rescan(&mut self) {
@@ -430,10 +462,73 @@ impl<P: Platform> App<P> {
         if let Some((scanner, _)) = self.model.scanning.take() {
             self.art.clear(store);
             self.model.games = scanner.finish();
+            self.art.prefetch(&self.model.games);
             // Menus that name games by position are stale now.
             self.model.overlays.retain(|o| !matches!(o, Overlay::Menu { kind: MenuKind::Game(_), .. }));
+            self.fetch_covers();
         }
         true
+    }
+
+    /// Starts fetching the covers that games are missing.
+    fn fetch_covers(&mut self) {
+        if self.downloads.is_some() || self.model.scanning.is_some() || !self.model.config.download_covers || !self.platform.online() {
+            return;
+        }
+        let dir = self.platform.home_dir().join("Covers");
+        let mut ids: Vec<u32> = Vec::new();
+        for game in &self.model.games {
+            let Some(id) = game.title_id.filter(|&id| id != 0) else { continue };
+            // Homebrew carries made-up ids, which would find other games.
+            if !matches!(game.category, Category::Xbox360 | Category::Arcade | Category::Originals) || ids.contains(&id) {
+                continue;
+            }
+            // A cover the user put there is left alone.
+            let fetched = game.cover.as_deref().is_some_and(|path| path.starts_with(&dir));
+            if (game.cover.is_none() || fetched) && covers::wanted(&dir, id, game.cover.is_some()) {
+                ids.push(id);
+            }
+        }
+        if !ids.is_empty() {
+            self.platform.note(&format!("looking for {} covers", ids.len()));
+            self.downloads = Downloader::start(dir, ids, self.platform.worker());
+        }
+    }
+
+    /// Takes in what the fetching has done. True when the screen changed.
+    fn take_covers(&mut self, store: &mut dyn TextureStore) -> bool {
+        let Some(downloads) = &mut self.downloads else {
+            return false;
+        };
+        let Some(event) = downloads.poll() else {
+            return false;
+        };
+        match event {
+            covers::Event::Saved { title_id, path } => {
+                for game in self.model.games.iter_mut().filter(|game| game.title_id == Some(title_id)) {
+                    let replaceable = game.cover.as_ref().is_none_or(|old| old.parent() == path.parent());
+                    if replaceable {
+                        game.cover = Some(path.clone());
+                        self.art.forget(&game.key(), store);
+                    }
+                }
+                true
+            }
+            covers::Event::Note(line) => {
+                self.platform.note(&line);
+                false
+            }
+            covers::Event::Done { saved, offline } => {
+                self.downloads = None;
+                if offline {
+                    self.platform.note("covers: nothing answered; trying again at the next scan");
+                    self.model.show("Covers could not be downloaded");
+                } else if saved > 0 {
+                    self.model.show(format!("Downloaded {saved} {}", if saved == 1 { "cover" } else { "covers" }));
+                }
+                true
+            }
+        }
     }
 
     fn save(&mut self) {
@@ -487,6 +582,7 @@ impl<P: Platform> App<P> {
         let model = &mut self.model;
         let step = |v: &mut u8, count: usize| *v = (usize::from(*v) + 1).rem_euclid(count) as u8;
         let mut changed = false;
+        let mut fetch = false;
         match action {
             Action::Launch(index) => {
                 if let Some(game) = model.games.get(index) {
@@ -547,9 +643,23 @@ impl<P: Platform> App<P> {
                 model.config.clock_24h ^= true;
                 changed = true;
             }
+            Action::ToggleBoxes => {
+                model.config.boxes = match model.config.boxes {
+                    BoxStyle::Solid => BoxStyle::Flat,
+                    BoxStyle::Flat => BoxStyle::Solid,
+                };
+                changed = true;
+            }
+            Action::ToggleDownloads => {
+                model.config.download_covers ^= true;
+                changed = true;
+                fetch = model.config.download_covers;
+            }
             Action::Rescan => {
                 model.overlays.clear();
                 model.show("Scanning drives…");
+                // What could not be found before is looked for again.
+                covers::forget_misses(&self.platform.home_dir().join("Covers"));
                 self.rescan();
             }
             Action::PickFolder => model.overlays.push(Overlay::Files(FileManager::picker(&model.volumes))),
@@ -594,6 +704,9 @@ impl<P: Platform> App<P> {
         }
         if changed {
             self.save();
+        }
+        if fetch {
+            self.fetch_covers();
         }
     }
 
@@ -703,6 +816,10 @@ impl<P: Platform> App<P> {
         if self.update_avatar(store) {
             redraw = Redraw::Yes;
         }
+        if self.take_covers(store) {
+            redraw = Redraw::Yes;
+        }
+        self.time_loading();
 
         self.profile_poll += dt;
         if self.profile_poll >= PROFILE_SECONDS {
@@ -741,17 +858,50 @@ impl<P: Platform> App<P> {
         if moving || self.art.is_loading() {
             redraw = Redraw::Yes;
         }
-        // Nothing moves by itself; the picture only changes back from rest.
+        // The picture changes back from rest.
         if was_resting != self.model.resting() {
             redraw = Redraw::Yes;
         }
+        if self.animate_avatar(dt) {
+            redraw = redraw.max(Redraw::Ambient);
+        }
         redraw
+    }
+
+    /// Notes, the first few times, how long pictures took to load and the
+    /// longest gap between frames while they did.
+    fn time_loading(&mut self) {
+        let now = Instant::now();
+        if self.art.is_loading() {
+            let loading = self.loading.get_or_insert(Loading { since: now, last: now, longest: Duration::ZERO, before: self.art.loaded() });
+            loading.longest = loading.longest.max(now - loading.last);
+            loading.last = now;
+        } else if let Some(loading) = self.loading.take() {
+            let count = self.art.loaded() - loading.before;
+            if count > 0 && self.loads_noted < 5 {
+                self.loads_noted += 1;
+                let line = format!("{count} pictures loaded in {} ms, longest frame {} ms", loading.since.elapsed().as_millis(), loading.longest.as_millis());
+                self.platform.note(&line);
+            }
+        }
+    }
+
+    /// Whether something is still being loaded in the background.
+    pub fn busy(&self) -> bool {
+        self.art.is_loading() || self.downloads.is_some()
     }
 
     /// Draws the screen into `list`, scaled to `width` by `height` pixels.
     pub fn draw(&mut self, list: &mut DrawList, width: u32, height: u32) {
         list.clear();
         self.art.begin_frame();
+        // The avatar's picture is drawn before the frame that shows it. It
+        // keeps what was drawn while the avatar is off the screen.
+        if let Some(actor) = &mut self.actor
+            && nxe::shows_avatar(&self.model)
+        {
+            actor.draw(list);
+        }
         let mut canvas = Canvas::new(list, &self.assets);
         canvas.fit_screen(width as f32, height as f32);
         match self.model.config.theme {

@@ -1,5 +1,5 @@
-//! Loading the signed-in profile's Xbox avatar and drawing it, on a thread of
-//! its own so that the dashboard does not wait.
+//! Loading the signed-in profile's Xbox avatar and its idle animation, on a
+//! thread of its own so that the dashboard does not wait.
 //!
 //! The start-up values and the five texture callbacks are the ones the
 //! console's own dashboard passes.
@@ -8,19 +8,16 @@
 //! given is never taken back: freeing the buffers and shutting it down crashed
 //! the console. The buffers are used again for the next avatar.
 //!
-//! The finished picture is kept in a file with the description of the avatar
-//! it shows. While that stays the same, the next start only reads the file.
+//! Only loading happens here; the dashboard draws the avatar.
 
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use flux_core::avatar::{self, Export};
+use flux_core::avatar::{Export, Puppet};
+use flux_core::idle::{self, Clip, ClipId};
 use flux_core::xenos::{self, Texture};
 use xbox360::sys::xam::{self, Overlapped, UserIndex};
 use xbox360::sys::xboxkrnl::{self, Kthread, PageProtection};
-use xbox360_draw::image::Image;
 
 use crate::bootlog::BootLog;
 
@@ -34,10 +31,11 @@ const METADATA_BYTES: u32 = 1000;
 const PENDING: u32 = 997;
 /// Far more than an avatar needs; guards against a nonsense size.
 const SIZE_LIMIT: u32 = 64 << 20;
-/// Far more than a cached picture takes.
-const CACHE_LIMIT: u64 = 4 << 20;
 /// A core the dashboard is not drawing on.
 const PROCESSOR_MASK: u32 = 1 << 2;
+/// Room for the system's animation structure, and for its data.
+const CLIP_BYTES: u32 = 0x8000;
+const CLIP_DATA_BYTES: u32 = 0x2_8000;
 const STACK: usize = 512 << 10;
 
 extern "C" fn tile(
@@ -207,11 +205,11 @@ struct Request {
 }
 
 /// An answer, with the number of the request it is to.
-type Answer = (u32, Option<Image>);
+type Answer = (u32, Option<Box<Puppet>>);
 
 /// The thread that loads avatars, started when the first is asked for.
+#[derive(Default)]
 pub struct Avatars {
-    cache: PathBuf,
     worker: Option<(Sender<Request>, Receiver<Answer>)>,
     /// The request whose answer is wanted.
     number: u32,
@@ -220,11 +218,6 @@ pub struct Avatars {
 }
 
 impl Avatars {
-    /// `cache` is where the drawn picture is kept.
-    pub fn new(cache: PathBuf) -> Self {
-        Self { cache, worker: None, number: 0, none: false }
-    }
-
     /// Asks for the avatar of the profile in `slot`, `height` pixels tall.
     pub fn request(&mut self, slot: Option<UserIndex>, height: u32) {
         self.number += 1;
@@ -233,8 +226,7 @@ impl Avatars {
         if self.worker.is_none() {
             let (requests, wanted) = mpsc::channel();
             let (answers, given) = mpsc::channel();
-            let cache = self.cache.clone();
-            let started = std::thread::Builder::new().stack_size(STACK).spawn(move || work(&cache, &wanted, &answers));
+            let started = std::thread::Builder::new().stack_size(STACK).spawn(move || work(&wanted, &answers));
             match started {
                 Ok(_) => self.worker = Some((requests, given)),
                 Err(error) => BootLog::append().line(&format!("avatar: no thread: {error}")),
@@ -245,17 +237,17 @@ impl Avatars {
     }
 
     /// The answer to the last request, once: `Some(None)` for no avatar.
-    pub fn answer(&mut self) -> Option<Option<Image>> {
+    pub fn answer(&mut self) -> Option<Option<Box<Puppet>>> {
         if std::mem::take(&mut self.none) {
             return Some(None);
         }
         let (_, answers) = self.worker.as_ref()?;
-        answers.try_iter().find_map(|(number, image)| (number == self.number).then_some(image))
+        answers.try_iter().find_map(|(number, puppet)| (number == self.number).then_some(puppet))
     }
 }
 
-fn work(cache: &Path, requests: &Receiver<Request>, answers: &Sender<Answer>) {
-    // Drawing takes a while: on a core of its own it does not slow the frames.
+fn work(requests: &Receiver<Request>, answers: &Sender<Answer>) {
+    // Loading takes a while: on a core of its own it does not slow the frames.
     let thread = xbox360::thread::current_object().raw() as usize as *mut Kthread;
     let mut previous = 0u32;
     // SAFETY: this thread's own object, and a live local.
@@ -268,12 +260,12 @@ fn work(cache: &Path, requests: &Receiver<Request>, answers: &Sender<Answer>) {
             request = newer;
         }
         let started = Instant::now();
-        let (image, how) = match system.picture(request.slot, request.height, cache) {
-            Ok((image, how)) => (Some(image), how.to_string()),
+        let (puppet, how) = match system.puppet(request.slot, request.height) {
+            Ok(puppet) => (Some(Box::new(puppet)), "loaded".to_string()),
             Err(error) => (None, format!("none: {error}")),
         };
         BootLog::append().line(&format!("avatar: {how}, after {} ms", started.elapsed().as_millis()));
-        if answers.send((request.number, image)).is_err() {
+        if answers.send((request.number, puppet)).is_err() {
             break;
         }
     }
@@ -287,11 +279,13 @@ struct System {
     metadata: Option<Physical>,
     assets: Option<Physical>,
     gpu: Option<Physical>,
+    /// The structure and the data of each clip loaded at once.
+    clips: [(Option<Physical>, Option<Physical>); 3],
 }
 
 impl System {
-    /// The avatar of the profile in `slot`, and where the picture came from.
-    fn picture(&mut self, slot: UserIndex, height: u32, cache: &Path) -> Result<(Image, &'static str), String> {
+    /// The avatar of the profile in `slot`, with its idle animation.
+    fn puppet(&mut self, slot: UserIndex, height: u32) -> Result<Puppet, String> {
         self.started.get_or_insert_with(start).clone()?;
         let metadata = Physical::reuse(&mut self.metadata, METADATA_BYTES)?;
         let mut overlapped = pending();
@@ -300,16 +294,8 @@ impl System {
         let status = unsafe { xam::XamAvatarGetMetadataLocalUser(slot as u32, metadata.pointer(), &mut *overlapped) };
         finish(status, overlapped).map_err(|e| format!("its description: {e}"))?;
         BootLog::append().line(&format!("avatar: description read (the call answered {status:#x})"));
-        let key = &metadata.bytes()[..METADATA_BYTES as usize];
-        if key.iter().all(|&byte| byte == 0) {
+        if metadata.bytes()[..METADATA_BYTES as usize].iter().all(|&byte| byte == 0) {
             return Err("the profile has no avatar".into());
-        }
-        let kept = fs::metadata(cache)
-            .ok()
-            .filter(|file| file.len() <= CACHE_LIMIT)
-            .and_then(|_| avatar::from_cache(&fs::read(cache).ok()?, key, height));
-        if let Some(image) = kept {
-            return Ok((image, "read from the file"));
         }
 
         let (mut cpu_size, mut gpu_size) = (0u32, 0u32);
@@ -332,14 +318,37 @@ impl System {
             (self.assets, self.gpu) = (None, None);
             return Err(format!("its models: {error}"));
         }
-        BootLog::append().line("avatar: drawing");
         let loaded = Export { assets: assets.bytes(), assets_base: assets.address, gpu: gpu.bytes(), gpu_base: gpu.address };
-        let image = avatar::render(&loaded, height).ok_or("it could not be drawn")?;
-        if let Err(error) = fs::write(cache, avatar::to_cache(key, &image)) {
-            BootLog::append().line(&format!("avatar: not kept: {error}"));
+
+        let female = Puppet::is_female(&loaded).ok_or("its models could not be read")?;
+        let mut clips = Vec::new();
+        for (buffers, id) in self.clips.iter_mut().zip(idle::clips(female)) {
+            match load_clip(buffers, id) {
+                Ok(clip) => clips.push(clip),
+                Err(error) => BootLog::append().line(&format!("avatar: clip {}: {error}", id.name())),
+            }
         }
-        Ok((image, "drawn"))
+        // Without clips it can still stand there.
+        Puppet::new(&loaded, &clips, height).ok_or_else(|| "its models could not be read".into())
     }
+}
+
+/// One of the console's animations.
+fn load_clip(buffers: &mut (Option<Physical>, Option<Physical>), id: ClipId) -> Result<Clip, String> {
+    let clip = Physical::reuse(&mut buffers.0, CLIP_BYTES)?;
+    let data = Physical::reuse(&mut buffers.1, CLIP_DATA_BYTES)?;
+    // SAFETY: the three words are inside the structure's buffer.
+    unsafe {
+        clip.pointer().add(22888).cast::<f32>().write(15.0);
+        clip.pointer().add(22920).cast::<u32>().write(CLIP_DATA_BYTES);
+        clip.pointer().add(22924).cast::<u32>().write(data.address);
+    }
+    let mut overlapped = pending();
+    // SAFETY: the buffers are larger than the system writes and are never
+    // freed.
+    let status = unsafe { xam::XamAvatarLoadAnimation(&id.guid(), 0, clip.pointer(), &mut *overlapped) };
+    finish(status, overlapped)?;
+    Clip::parse(&clip.bytes()[..idle::STRUCTURE_BYTES], data.bytes()).ok_or_else(|| "it could not be read".into())
 }
 
 fn start() -> Result<(), String> {

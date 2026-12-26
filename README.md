@@ -73,6 +73,17 @@ another folder on every drive, add a line such as `scan=MyGames` to
 game's folder, or a picture named after the title ID or the game in a `Covers`
 folder beside the dashboard. Aurora's `.asset` covers are not read.
 
+Games with no cover have one downloaded into that `Covers` folder, named after
+the title ID. [XboxUnity](https://xboxunity.net) is asked first, as it has whole
+wraps (back, spine and front). When it has none or does not answer, the front
+from Microsoft's store is used, and XboxUnity is tried again at a later start.
+This sends the title IDs of your games to those two services; turn it off under
+Settings, Library, **Download covers**. **Scan drives again** looks once more
+for covers that were not found. Homebrew and emulators keep a blank case.
+
+Games are shown as **3D** cases or **Flat** fronts, under Settings, Appearance,
+**Game boxes**.
+
 ## The NXE theme
 
 Three sections, stacked as on the console: **My Xbox** at the bottom, with
@@ -98,11 +109,13 @@ The pictures belong to their authors and are not part of this project.
 
 ## Your avatar
 
-The avatar of the signed-in profile is loaded through the console's avatar
-system, then posed and drawn once on the CPU, on a core of its own. It does
-not move. The picture is kept in `avatar.cache` beside the dashboard, so later
-starts only read it until you change your avatar. `boot.log` says which
-happened and how long it took.
+The avatar of the signed-in profile and its idle animation are loaded through
+the console's avatar system, on a core of its own. The graphics chip then draws
+it live: the dashboard only works out where the joints are, and the chip moves
+and lights the vertices and fills the figure into a picture of twice the size
+it is shown at. It stands, and now and then does one of the console's idle
+moves. It holds still while it is off the screen, and once the dashboard is
+left alone ("Rest when idle"). Its face does not move. `boot.log` says how long loading took.
 
 Of the features drawn over the face, only eyebrows, eyes and mouth are
 handled: facial hair, face paint and the like are left out. It has been tried
@@ -165,7 +178,8 @@ console's temperature has not been measured.
 - Menu sounds and FTP.
 - Renaming in the file manager.
 - Summer time: the clock uses the console's time zone only.
-- Avatar animation, and the face layers listed above.
+- Blinking and other movement of the avatar's face, and the face layers listed
+  above.
 
 ## Development
 

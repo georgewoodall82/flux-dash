@@ -1,5 +1,5 @@
-//! The profile's avatar, drawn once into a picture from what the console's
-//! avatar system loads.
+//! The profile's avatar, from what the console's avatar system loads, drawn
+//! live by the graphics chip.
 //!
 //! That is two buffers and the addresses they are at. The first ("assets")
 //! holds the skeleton and, for each of the avatar's models, its textures,
@@ -7,22 +7,29 @@
 //! texels. The preview reads them from files: `assets.bin`, `gpu.bin` and,
 //! for the addresses, `info.txt`.
 //!
-//! The models come in a bind pose with the arms out, so they are posed here
-//! and then rasterized on the CPU. That takes a moment once and nothing
-//! afterwards.
+//! The models come in a bind pose with the arms out, so the processor moves
+//! their vertices into each pose and works out how the light falls on them.
+//! The graphics chip fills the triangles, into a picture of twice the size it
+//! is shown at, which smooths the edges. A model's textures are laid on one
+//! after another, each made at loading into a picture that simply goes over
+//! what is below it.
 
 use std::collections::HashMap;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::Path;
 
-use xbox360_draw::draw::Rgba8;
+use xbox360_draw::draw::{BlendMode, Depth, DrawList, DrawState, Rgba8, SkinDraw, TextureId};
 use xbox360_draw::image::Image;
+use xbox360_draw::skin::{self, Lighting, SkinId, SkinVertex};
+use xbox360_draw::texture::TextureStore;
 
+use crate::art::Picture;
+use crate::idle::{self, Clip, Move, Player, Pose};
 use crate::xenos::tiled_index;
 
-/// Samples along each side of a pixel.
-const SAMPLES: usize = 3;
+/// Texels of the drawn picture along each side of a shown pixel.
+const SUPERSAMPLE: u32 = 2;
 /// UV layers a vertex can carry.
 const LAYERS: usize = 6;
 /// The component mask of the bare body, which lies under the clothes.
@@ -33,10 +40,15 @@ const UNDER_CLOTHES: f32 = 0.004;
 const YAW: f32 = -14.0;
 /// Distance of the camera, in metres. Far, so the perspective stays mild.
 const DISTANCE: f32 = 4.0;
+/// The shortest time between two poses: 30 a second, however fast the
+/// dashboard is drawing, with some slack for frames that come early.
+const POSE_SECONDS: f32 = 0.030;
+/// Poses of the animation looked at to fit the picture round it.
+const FRAMED_EVERY: usize = 3;
 
-/// Which joints of the avatar skeleton are turned out of the bind pose, about
-/// which world axis, and by how many degrees. Every avatar has the same
-/// skeleton. Positive x is the figure's left.
+/// The pose used without the console's clips: which joints are turned out of
+/// the bind pose, about which world axis, and by how many degrees. Every avatar
+/// has the same skeleton. Positive x is the figure's left.
 const POSE: [(usize, Axis, f32); 6] = [
     (20, Axis::Z, -74.0),
     (22, Axis::Z, 74.0),
@@ -55,8 +67,6 @@ enum Axis {
 
 type Vec3 = [f32; 3];
 type Matrix = [[f32; 3]; 3];
-
-const IDENTITY: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 fn add(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -242,25 +252,9 @@ impl Texels {
         }
         Some(Self { width, height, pixels })
     }
-
-    /// Bilinear sample, clamped to the edges. Channels from 0 to 1.
-    fn sample(&self, uv: [f32; 2]) -> [f32; 4] {
-        let x = (uv[0] * self.width as f32 - 0.5).clamp(0.0, (self.width - 1) as f32);
-        let y = (uv[1] * self.height as f32 - 0.5).clamp(0.0, (self.height - 1) as f32);
-        let (x0, y0) = (x as usize, y as usize);
-        let (x1, y1) = ((x0 + 1).min(self.width - 1), (y0 + 1).min(self.height - 1));
-        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-        let at = |x: usize, y: usize| self.pixels[y * self.width + x];
-        let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
-        std::array::from_fn(|i| {
-            let top = f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * fx;
-            let bottom = f32::from(c[i]) + (f32::from(d[i]) - f32::from(c[i])) * fx;
-            (top + (bottom - top) * fy) / 255.0
-        })
-    }
 }
 
-/// How one model is coloured.
+/// What one model is coloured with.
 struct Material {
     textures: Vec<Option<Texels>>,
     /// Colours by their number in the file.
@@ -269,54 +263,12 @@ struct Material {
     layers: Vec<(u32, usize, usize)>,
 }
 
-impl Material {
-    fn colour(&self, uv: &[[f32; 2]; LAYERS]) -> Vec3 {
-        let sample = |texture: usize, layer: usize| {
-            self.textures.get(texture)?.as_ref().map(|t| t.sample(uv[layer]))
-        };
-        // The head is skin with the face drawn over it; its textures say
-        // which colour goes where, one channel each.
-        let head = self.layers.iter().any(|&(kind, ..)| kind >= 5);
-        let mut colour = if head { self.colours[0x0D] } else { [0.5; 3] };
-        for &(kind, texture, layer) in &self.layers {
-            let Some(t) = sample(texture, layer) else {
-                continue;
-            };
-            let rgb = [t[0], t[1], t[2]];
-            match kind {
-                // The texture as it is.
-                1 => colour = rgb,
-                // Parts in the colours the owner chose.
-                2 => {
-                    for (i, &amount) in rgb.iter().enumerate() {
-                        colour = mix(colour, self.colours[0x16 + i], amount * t[3]);
-                    }
-                }
-                // A print.
-                3 => colour = mix(colour, rgb, t[3]),
-                // Eyebrows.
-                7 => colour = mix(colour, scale(self.colours[0x11], t[0]), t[3]),
-                // Eyes: iris, lid and white.
-                9 => {
-                    let iris = scale(self.colours[0x10], t[0]);
-                    let lid = scale(self.colours[0x12], t[1]);
-                    colour = mix(colour, add(add(iris, lid), [t[2]; 3]), t[3]);
-                }
-                // Mouth: lips, teeth and the line between.
-                12 => {
-                    let lips = scale(self.colours[0x0F], t[0] + t[2] * 0.9);
-                    colour = mix(colour, add(lips, [t[1]; 3]), t[3]);
-                }
-                _ => {}
-            }
-        }
-        colour
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Vertex {
-    position: Vec3,
+    /// Where it is in the bind pose.
+    bind: Vec3,
+    /// Up to four joints pull on it, with these weights.
+    pull: [(u8, u8); 4],
     uv: [[f32; 2]; LAYERS],
     /// Darkening painted into the model.
     occlusion: f32,
@@ -327,8 +279,20 @@ struct Model {
     material: Material,
     vertices: Vec<Vertex>,
     triangles: Vec<[usize; 3]>,
+    /// For each vertex, which of the model's places it is at.
+    places: Vec<usize>,
+    place_count: usize,
 }
 
+/// A joint as the avatar describes it.
+struct Bone {
+    parent: usize,
+    /// Where it is in the bind pose.
+    bind: Vec3,
+    scale: Vec3,
+}
+
+/// A joint moved into a pose.
 struct Joint {
     turn: Matrix,
     /// Where it is in the bind pose and in the pose.
@@ -337,31 +301,56 @@ struct Joint {
     scale: Vec3,
 }
 
-fn skeleton(data: &Export) -> Option<Vec<Joint>> {
+fn skeleton(data: &Export) -> Option<Vec<Bone>> {
     let count = data.word(0x20)? as usize;
     let records = data.pointer(0x24)?;
     if count > 256 {
         return None;
     }
-    let mut joints: Vec<Joint> = Vec::with_capacity(count);
-    for i in 0..count {
-        let at = records + i * 0x60;
-        let parent = data.word(at)? as usize;
-        let bind = data.vec3(at + 16)?;
-        let mut own = IDENTITY;
-        for &(joint, axis, degrees) in &POSE {
-            if joint == i {
-                own = multiply(&rotation(axis, degrees), &own);
+    (0..count)
+        .map(|i| {
+            let at = records + i * 0x60;
+            Some(Bone { parent: data.word(at)? as usize, bind: data.vec3(at + 16)?, scale: data.vec3(at + 80)? })
+        })
+        .collect()
+}
+
+fn matrix([x, y, z, w]: [f32; 4]) -> Matrix {
+    [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ]
+}
+
+/// The skeleton in `pose`, or in the standing pose of `POSE` without one.
+fn posed(bones: &[Bone], pose: Option<&Pose>) -> Vec<Joint> {
+    let mut joints: Vec<Joint> = Vec::with_capacity(bones.len());
+    for (i, bone) in bones.iter().enumerate() {
+        let step = pose.and_then(|pose| pose.get(i)).copied();
+        let step = step.unwrap_or(Move { turn: [0.0, 0.0, 0.0, 1.0], shift: [0.0; 3], scale: [1.0; 3] });
+        let mut own = matrix(step.turn);
+        if pose.is_none() {
+            for &(joint, axis, degrees) in &POSE {
+                if joint == i {
+                    own = multiply(&rotation(axis, degrees), &own);
+                }
             }
         }
         // Parents come before their children.
-        let (turned, posed) = match joints.get(parent) {
-            Some(p) => (multiply(&own, &p.turn), add(p.posed, turn(&p.turn, sub(bind, p.bind)))),
-            None => (own, bind),
+        let (turned, at) = match joints.get(bone.parent) {
+            Some(p) => {
+                // A clip's turns are within the parent; those of `POSE` are
+                // about the world's axes.
+                let turned = if pose.is_some() { multiply(&p.turn, &own) } else { multiply(&own, &p.turn) };
+                (turned, add(p.posed, turn(&p.turn, add(sub(bone.bind, p.bind), step.shift))))
+            }
+            None => (own, add(bone.bind, step.shift)),
         };
-        joints.push(Joint { turn: turned, bind, posed, scale: data.vec3(at + 80)? });
+        let scale = std::array::from_fn(|k| bone.scale[k] * step.scale[k]);
+        joints.push(Joint { turn: turned, bind: bone.bind, posed: at, scale });
     }
-    Some(joints)
+    joints
 }
 
 fn material(data: &Export, record: usize) -> Option<Material> {
@@ -400,8 +389,8 @@ fn material(data: &Export, record: usize) -> Option<Material> {
     Some(Material { textures, colours, layers })
 }
 
-/// The model at `record`, moved into the pose.
-fn model(data: &Export, record: usize, mask: u32, joints: &[Joint]) -> Option<Model> {
+/// The model at `record`, in the bind pose.
+fn model(data: &Export, record: usize, mask: u32) -> Option<Model> {
     let material = material(data, record)?;
     let draws = data.word(record + 20)? as usize;
     let params = data.pointer(record + 44)?;
@@ -423,25 +412,13 @@ fn model(data: &Export, record: usize, mask: u32, joints: &[Joint]) -> Option<Mo
             if !bind.iter().all(|c| c.is_finite()) {
                 return None;
             }
-            // Up to four joints pull on a vertex.
-            let (mut position, mut total) = ([0.0; 3], 0.0);
-            for k in 0..4 {
-                let weight = f32::from(v[16 + k]);
-                let Some(joint) = joints.get(usize::from(v[20 + k])).filter(|_| weight > 0.0) else {
-                    continue;
-                };
-                let local = sub(bind, joint.bind);
-                let local = [local[0] * joint.scale[0], local[1] * joint.scale[1], local[2] * joint.scale[2]];
-                position = add(position, scale(add(joint.posed, turn(&joint.turn, local)), weight));
-                total += weight;
-            }
-            let position = if total > 0.0 { scale(position, 1.0 / total) } else { bind };
+            let pull = std::array::from_fn(|k| (v[20 + k], v[16 + k]));
             let mut uv = [[0.0; 2]; LAYERS];
             for (k, uv) in uv.iter_mut().enumerate().take(layers) {
                 let pair = |o: usize| bytes(v, o).map(|b| half(u16::from_be_bytes(b)));
                 *uv = [pair(28 + 4 * k)?, pair(30 + 4 * k)?];
             }
-            vertices.push(Vertex { position, uv, occlusion: f32::from(v[25]) / 255.0 });
+            vertices.push(Vertex { bind, pull, uv, occlusion: f32::from(v[25]) / 255.0 });
         }
         for i in 0..faces {
             let mut triangle = [0; 3];
@@ -455,172 +432,503 @@ fn model(data: &Export, record: usize, mask: u32, joints: &[Joint]) -> Option<Mo
             triangles.push(triangle);
         }
     }
-    Some(Model { mask, material, vertices, triangles })
+    let mut seen: HashMap<[i32; 3], usize> = HashMap::new();
+    let places = vertices
+        .iter()
+        .map(|v| {
+            let next = seen.len();
+            *seen.entry(v.bind.map(|c| (c * 20_000.0).round() as i32)).or_insert(next)
+        })
+        .collect();
+    let place_count = seen.len();
+    Some(Model { mask, material, vertices, triangles, places, place_count })
+}
+
+/// Where the model's vertices are with the skeleton like this.
+fn skin(model: &Model, joints: &[Joint]) -> Vec<Vec3> {
+    model
+        .vertices
+        .iter()
+        .map(|v| {
+            let (mut position, mut total) = ([0.0; 3], 0.0);
+            for &(joint, weight) in &v.pull {
+                let weight = f32::from(weight);
+                let Some(joint) = joints.get(usize::from(joint)).filter(|_| weight > 0.0) else {
+                    continue;
+                };
+                let local = sub(v.bind, joint.bind);
+                let local = [local[0] * joint.scale[0], local[1] * joint.scale[1], local[2] * joint.scale[2]];
+                position = add(position, scale(add(joint.posed, turn(&joint.turn, local)), weight));
+                total += weight;
+            }
+            if total > 0.0 { scale(position, 1.0 / total) } else { v.bind }
+        })
+        .collect()
 }
 
 /// Smooth normals, shared by all vertices at the same place so that seams do
 /// not show.
-fn normals(model: &Model) -> Vec<Vec3> {
-    let key = |p: Vec3| p.map(|c| (c * 20_000.0).round() as i32);
-    let mut sums: HashMap<[i32; 3], Vec3> = HashMap::new();
+fn normals(model: &Model, positions: &[Vec3]) -> Vec<Vec3> {
+    let mut sums = vec![[0.0; 3]; model.place_count];
     for t in &model.triangles {
-        let [a, b, c] = t.map(|i| model.vertices[i].position);
+        let [a, b, c] = t.map(|i| positions[i]);
         let face = cross(sub(b, a), sub(c, a));
-        for p in [a, b, c] {
-            let sum = sums.entry(key(p)).or_insert([0.0; 3]);
+        for i in t {
+            let sum = &mut sums[model.places[*i]];
             // Halves that are mirror images wind the other way.
             *sum = if dot(*sum, face) < 0.0 { sub(*sum, face) } else { add(*sum, face) };
         }
     }
-    model.vertices.iter().map(|v| normalize(sums.get(&key(v.position)).copied().unwrap_or([0.0; 3]))).collect()
+    model.places.iter().map(|&place| normalize(sums[place])).collect()
 }
 
-/// A vertex on screen: x, y, and one over its distance.
+/// The colour a layer of kind `kind` puts over what is below, and how much of
+/// it, for a texel of its texture. `None` for kinds that show nothing.
+fn coat_texel(kind: u32, t: [f32; 4], colours: &[Vec3; 32]) -> Option<(Vec3, f32)> {
+    let rgb = [t[0], t[1], t[2]];
+    Some(match kind {
+        // The texture as it is.
+        1 => (rgb, 1.0),
+        // Parts in the colours the owner chose, one channel each.
+        2 => {
+            let (mut sum, mut covered) = ([0.0; 3], 0.0);
+            for (i, &amount) in rgb.iter().enumerate() {
+                let amount = amount * t[3];
+                sum = mix(sum, colours[0x16 + i], amount);
+                covered += amount * (1.0 - covered);
+            }
+            let colour = if covered > 0.0 { scale(sum, 1.0 / covered) } else { sum };
+            (colour, covered)
+        }
+        // A print.
+        3 => (rgb, t[3]),
+        // Eyebrows.
+        7 => (scale(colours[0x11], t[0]), t[3]),
+        // Eyes: iris, lid and white.
+        9 => (add(add(scale(colours[0x10], t[0]), scale(colours[0x12], t[1])), [t[2]; 3]), t[3]),
+        // Mouth: lips, teeth and the line between.
+        12 => (add(scale(colours[0x0F], t[0] + t[2] * 0.9), [t[1]; 3]), t[3]),
+        _ => return None,
+    })
+}
+
+fn byte(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// The picture a layer lays on, premultiplied.
+fn coat_image(kind: u32, texels: &Texels, colours: &[Vec3; 32]) -> Option<Image> {
+    let pixels = texels
+        .pixels
+        .iter()
+        .map(|p| {
+            let (colour, alpha) = coat_texel(kind, p.map(|c| f32::from(c) / 255.0), colours)?;
+            let [r, g, b] = colour.map(|c| byte(c.clamp(0.0, 1.0) * alpha));
+            Some(Rgba8::new(r, g, b, byte(alpha)))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Image::new(NonZeroU32::new(texels.width as u32)?, NonZeroU32::new(texels.height as u32)?, pixels).ok()
+}
+
+/// One layer of a model's surface.
+struct Coat {
+    model: usize,
+    /// Its picture and which of the vertices' UVs place it; the bare surface
+    /// has a colour instead.
+    image: Option<(usize, usize)>,
+    colour: Vec3,
+    /// The first layer of its model, which keeps its depth.
+    surface: bool,
+    /// Those of the model's triangles it shows on.
+    triangles: Vec<[u32; 3]>,
+}
+
+/// Whether `image` shows anything on the triangle with these UVs.
+fn shows(image: &Image, uv: [[f32; 2]; 3]) -> bool {
+    let (width, height) = (image.width().get() as usize, image.height().get() as usize);
+    let range = |k: usize, size: usize| {
+        let low = uv.iter().map(|u| u[k]).fold(f32::MAX, f32::min);
+        let high = uv.iter().map(|u| u[k]).fold(f32::MIN, f32::max);
+        let texel = |v: f32| (v.max(0.0) as usize).min(size - 1);
+        texel(low * size as f32 - 1.0)..=texel(high * size as f32 + 1.0)
+    };
+    range(1, height).any(|y| range(0, width).any(|x| image.pixels()[y * width + x].alpha() > 0))
+}
+
+/// An avatar ready to be posed, and the pictures it wears.
+struct Figure {
+    bones: Vec<Bone>,
+    models: Vec<Model>,
+    /// The surfaces of all models first, then what goes over them.
+    coats: Vec<Coat>,
+    female: bool,
+}
+
+impl Figure {
+    fn new(data: &Export) -> Option<(Self, Vec<Image>)> {
+        let bones = skeleton(data)?;
+        let count = data.word(0x08)? as usize;
+        let components = data.pointer(0x0C)?;
+        let records = data.pointer(0x10)?;
+        let (mut models, mut images) = (Vec::new(), Vec::new());
+        let (mut surfaces, mut layers) = (Vec::new(), Vec::new());
+        let mut female = false;
+        for i in 0..count.min(16) {
+            let record = components + i * 0x20;
+            let mask = data.word(record)?;
+            // The last part of the body's id says which body it is.
+            if mask == BODY {
+                female = data.word(record + 8)? & 0xFFFF == 2;
+            }
+            let model = model(data, records + i * 0x34, mask)?;
+            let all = || model.triangles.iter().map(|t| t.map(|i| i as u32)).collect::<Vec<_>>();
+            let material = &model.material;
+            // The head is skin with the face drawn over it.
+            let head = material.layers.iter().any(|&(kind, ..)| kind >= 5);
+            let first = material.layers.first().map(|&(kind, ..)| kind);
+            if first != Some(1) {
+                let colour = if head { material.colours[0x0D] } else { [0.5; 3] };
+                surfaces.push(Coat { model: i, image: None, colour, surface: true, triangles: all() });
+            }
+            for (n, &(kind, texture, layer)) in material.layers.iter().enumerate() {
+                let texels = material.textures.get(texture).and_then(Option::as_ref);
+                let Some(image) = texels.and_then(|t| coat_image(kind, t, &material.colours)) else {
+                    continue;
+                };
+                // A texture shown as it is needs nothing under it.
+                let surface = n == 0 && kind == 1;
+                let triangles: Vec<_> = model
+                    .triangles
+                    .iter()
+                    .filter(|t| surface || shows(&image, t.map(|i| model.vertices[i].uv[layer])))
+                    .map(|t| t.map(|i| i as u32))
+                    .collect();
+                if triangles.is_empty() {
+                    continue;
+                }
+                let coat = Coat { model: i, image: Some((images.len(), layer)), colour: [1.0; 3], surface, triangles };
+                images.push(image);
+                if surface { surfaces.push(coat) } else { layers.push(coat) }
+            }
+            models.push(model);
+        }
+        surfaces.append(&mut layers);
+        Some((Self { bones, models, coats: surfaces, female }, images))
+    }
+
+    /// The vertices of every model in `pose`, turned to the camera.
+    fn pose(&self, pose: Option<&Pose>) -> Vec<Vec<Vec3>> {
+        let joints = posed(&self.bones, pose);
+        let yaw = rotation(Axis::Y, YAW);
+        self.models.iter().map(|m| skin(m, &joints).into_iter().map(|p| turn(&yaw, p)).collect()).collect()
+    }
+
+    /// A framing `height` tall that holds the figure in all of `poses`.
+    fn framing<'a>(&self, poses: impl IntoIterator<Item = Option<&'a Pose>>, height: u32) -> Option<Framing> {
+        let mut middle = None;
+        let (mut side, mut top, mut bottom) = (0.0f32, f32::MAX, f32::MIN);
+        for pose in poses {
+            let positions = self.pose(pose);
+            let all = || positions.iter().flatten().copied();
+            let middle = *middle.get_or_insert_with(|| all().map(|p| p[1]).fold(0.0f32, f32::max) * 0.55);
+            for p in all() {
+                let (x, y, _) = project(middle, p);
+                side = side.max(x.abs());
+                (top, bottom) = (top.min(y), bottom.max(y));
+            }
+        }
+        if !(bottom > top && side > 0.0 && (16..=1024).contains(&height)) {
+            return None;
+        }
+        // A pixel to spare on each side. The figure's own upright is the
+        // middle of the picture.
+        let zoom = (height - 2) as f32 / (bottom - top);
+        let width = ((2.0 * side * zoom).ceil() as u32 + 2).next_multiple_of(2).min(height);
+        Some(Framing { middle: middle?, top, zoom, width, height })
+    }
+}
+
+/// The view from the camera: across, down and one over the distance.
+fn project(middle: f32, p: Vec3) -> (f32, f32, f32) {
+    let near = 1.0 / (DISTANCE - p[2]).max(0.1);
+    (p[0] * near, (middle - p[1]) * near, near)
+}
+
+/// How a figure is fitted into its picture. The same for every frame of an
+/// animation, so that it stands still while it moves.
+struct Framing {
+    /// The height the camera looks from.
+    middle: f32,
+    /// The highest the figure reaches, as the camera sees it.
+    top: f32,
+    /// Shown pixels to a unit of the camera's view.
+    zoom: f32,
+    width: u32,
+    height: u32,
+}
+
+/// Where the joint takes a vertex from the bind pose, once the figure has
+/// been turned to the camera: a turn and scale, and a shift.
+fn placement(joint: Option<&Joint>, yaw: &Matrix) -> (Matrix, Vec3) {
+    let Some(joint) = joint else {
+        return (*yaw, [0.0; 3]);
+    };
+    let turned = multiply(yaw, &joint.turn);
+    let matrix: Matrix = std::array::from_fn(|i| std::array::from_fn(|k| turned[i][k] * joint.scale[k]));
+    (matrix, sub(turn(yaw, joint.posed), turn(&matrix, joint.bind)))
+}
+
+/// The joints of `pose` as the skin takes them: across, down and away from the
+/// camera, in the pixels of the picture it is drawn into. The last one leaves
+/// a vertex where it is, for those that nothing pulls on.
+fn skin_pose(bones: &[Bone], framing: &Framing, pose: Option<&Pose>) -> skin::Pose {
+    let yaw = rotation(Axis::Y, YAW);
+    let joints = posed(bones, pose);
+    let zoom = framing.zoom * SUPERSAMPLE as f32;
+    let rows = joints
+        .iter()
+        .map(Some)
+        .chain([None])
+        .map(|joint| {
+            let ([x, y, z], [across, up, forward]) = placement(joint, &yaw);
+            [
+                [x[0] * zoom, x[1] * zoom, x[2] * zoom, across * zoom],
+                [-y[0] * zoom, -y[1] * zoom, -y[2] * zoom, (framing.middle - up) * zoom],
+                [-z[0], -z[1], -z[2], DISTANCE - forward],
+            ]
+        })
+        .collect();
+    skin::Pose {
+        joints: rows,
+        center: [(framing.width * SUPERSAMPLE) as f32 / 2.0, SUPERSAMPLE as f32 - framing.top * zoom],
+        near_depth: 2.0,
+        normal_scale: [1.0, -1.0, -zoom],
+        // A lamp up and to the left, light from all round, and the bright
+        // edge the console gives its avatars.
+        lighting: Lighting { direction: normalize([-0.45, 0.55, 0.70]), ambient: 0.56, diffuse: 0.52, rim: 0.22 },
+    }
+}
+
+/// The joints that pull on a vertex and how hard, out of 255 between them.
+/// `still` is the joint for a vertex that none does.
+fn influences(pull: &[(u8, u8); 4], joints: usize, still: u8) -> ([u8; 4], [u8; 4]) {
+    let held: [u32; 4] = pull.map(|(joint, weight)| if usize::from(joint) < joints { u32::from(weight) } else { 0 });
+    let total: u32 = held.iter().sum();
+    if total == 0 {
+        return ([still; 4], [255, 0, 0, 0]);
+    }
+    let mut weights = held.map(|weight| (weight * 255 / total) as u8);
+    // What rounding down lost goes to the strongest.
+    let lost = 255 - weights.iter().map(|&w| u32::from(w)).sum::<u32>();
+    if let Some(strongest) = weights.iter_mut().max() {
+        *strongest += lost as u8;
+    }
+    (pull.map(|(joint, _)| joint), weights)
+}
+
+/// The vertices of `model` as the skin keeps them, to be given a colour and a
+/// UV layer by each of its coats. The body is drawn in under the clothes.
+fn skin_vertices(model: &Model, bones: &[Bone], rest: Option<&Pose>) -> Vec<SkinVertex> {
+    let bind: Vec<Vec3> = model.vertices.iter().map(|v| v.bind).collect();
+    let mut facing = normals(model, &bind);
+    let mut positions = bind;
+    if model.mask == BODY {
+        // Which way is out shows in the standing pose, where the figure's own
+        // upright is its middle.
+        let yaw = rotation(Axis::Y, YAW);
+        let joints = posed(bones, rest);
+        let standing: Vec<Vec3> = skin(model, &joints).into_iter().map(|p| turn(&yaw, p)).collect();
+        for ((((normal, position), there), outward), vertex) in
+            facing.iter_mut().zip(&mut positions).zip(&standing).zip(normals(model, &standing)).zip(&model.vertices)
+        {
+            let out = if dot(outward, [there[0], 0.0, there[2]]) < 0.0 { scale(outward, -1.0) } else { outward };
+            let pulled = vertex.pull.iter().fold([0.0; 3], |sum, &(joint, weight)| match joints.get(usize::from(joint)) {
+                Some(joint) => add(sum, scale(turn(&placement(Some(joint), &yaw).0, *normal), f32::from(weight))),
+                None => sum,
+            });
+            if dot(pulled, out) < 0.0 {
+                *normal = scale(*normal, -1.0);
+            }
+            *position = sub(*position, scale(*normal, UNDER_CLOTHES));
+        }
+    }
+    // Indices past the skeleton count for nothing.
+    let still = bones.len() as u8;
+    model
+        .vertices
+        .iter()
+        .zip(positions)
+        .zip(facing)
+        .map(|((vertex, position), normal)| {
+            let (joints, weights) = influences(&vertex.pull, bones.len(), still);
+            SkinVertex { position, normal, uv: [0.0; 2], color: Rgba8::TRANSPARENT, joints, weights }
+        })
+        .collect()
+}
+
+/// A run of the skin's vertices drawn in one way.
 #[derive(Clone, Copy)]
-struct Point {
-    x: f32,
-    y: f32,
-    near: f32,
-    normal: Vec3,
+struct Part {
+    /// Which of the pictures it wears.
+    image: Option<usize>,
+    depth: Depth,
+    blend: BlendMode,
+    first: u32,
+    count: u32,
 }
 
-struct Canvas {
-    width: usize,
-    height: usize,
-    depth: Vec<f32>,
-    colour: Vec<[u8; 4]>,
+/// The figure's coats as one skin, three vertices to a triangle, and the parts
+/// of it. The rim is added on top of each surface.
+fn dress(figure: &Figure, rest: Option<&Pose>) -> (Vec<SkinVertex>, Vec<Part>) {
+    let models: Vec<Vec<SkinVertex>> = figure.models.iter().map(|m| skin_vertices(m, &figure.bones, rest)).collect();
+    let (mut vertices, mut parts) = (Vec::new(), Vec::new());
+    let coats = figure.coats.iter().map(|coat| (coat, false));
+    let rims = figure.coats.iter().filter(|coat| coat.surface).map(|coat| (coat, true));
+    for (coat, rim) in coats.chain(rims) {
+        let first = vertices.len() as u32;
+        let layer = coat.image.map_or(0, |(_, layer)| layer);
+        for &index in coat.triangles.iter().flatten() {
+            let index = index as usize;
+            let painted = &figure.models[coat.model].vertices[index];
+            let color = if rim {
+                Rgba8::TRANSPARENT
+            } else {
+                let [r, g, b] = coat.colour.map(|c| byte(c * (0.72 + 0.28 * painted.occlusion)));
+                Rgba8::new(r, g, b, 255)
+            };
+            vertices.push(SkinVertex { uv: painted.uv[layer], color, ..models[coat.model][index] });
+        }
+        parts.push(Part {
+            image: coat.image.filter(|_| !rim).map(|(image, _)| image),
+            // The surfaces keep their depth; the rest is laid over them.
+            depth: if coat.surface && !rim { Depth::Write } else { Depth::Test },
+            blend: if rim { BlendMode::Additive } else { BlendMode::default() },
+            first,
+            count: vertices.len() as u32 - first,
+        });
+    }
+    (vertices, parts)
 }
 
-impl Canvas {
-    fn triangle(&mut self, points: [Point; 3], vertices: [&Vertex; 3], material: &Material) {
-        let [a, b, c] = points;
-        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-        if area.abs() < 1e-6 {
+/// An avatar with its animation, loaded and ready to be shown. Loading takes a
+/// while, so it is done away from the drawing.
+pub struct Puppet {
+    bones: Vec<Bone>,
+    vertices: Vec<SkinVertex>,
+    parts: Vec<Part>,
+    images: Vec<Image>,
+    pieces: Vec<Vec<Pose>>,
+    framing: Framing,
+}
+
+impl Puppet {
+    /// The avatar in `data`, to be shown `height` pixels tall, moving as
+    /// `clips` have it, or standing still without any.
+    pub fn new(data: &Export, clips: &[Clip], height: u32) -> Option<Self> {
+        let (figure, images) = Figure::new(data)?;
+        // One more joint than the skeleton's is for vertices left alone.
+        if figure.bones.len() >= skin::MAX_JOINTS {
+            return None;
+        }
+        let pieces = idle::pieces(clips);
+        let framing = if pieces.is_empty() {
+            figure.framing([None], height)?
+        } else {
+            figure.framing(pieces.iter().flatten().step_by(FRAMED_EVERY).map(Some), height)?
+        };
+        let (vertices, parts) = dress(&figure, pieces.first().and_then(|piece| piece.first()));
+        Some(Self { bones: figure.bones, vertices, parts, images, pieces, framing })
+    }
+
+    /// Whether the body is the female one, which has its own clips. `None`
+    /// when `data` cannot be read.
+    pub fn is_female(data: &Export) -> Option<bool> {
+        Figure::new(data).map(|(figure, _)| figure.female)
+    }
+}
+
+/// An avatar on show: its skin and pictures on the graphics chip and where it
+/// is in its animation.
+pub struct Actor {
+    bones: Vec<Bone>,
+    parts: Vec<Part>,
+    pieces: Vec<Vec<Pose>>,
+    framing: Framing,
+    textures: Vec<TextureId>,
+    skin: SkinId,
+    /// What the figure is drawn into.
+    target: TextureId,
+    player: Player,
+    pose: skin::Pose,
+    /// Time passed since the last pose.
+    waited: f32,
+    /// The pose has not been drawn into the picture yet.
+    undrawn: bool,
+}
+
+impl Actor {
+    pub fn new(puppet: Puppet, store: &mut dyn TextureStore) -> Option<Self> {
+        let Puppet { bones, vertices, parts, images, pieces, framing } = puppet;
+        let size = |length: u32| NonZeroU32::new(length * SUPERSAMPLE);
+        let target = store.create_scene_target(size(framing.width)?, size(framing.height)?).ok()?;
+        let count = images.len();
+        let textures: Vec<TextureId> = images.into_iter().map_while(|image| store.create_texture(image).ok()).collect();
+        let skin = (textures.len() == count).then(|| store.create_skin(&vertices).ok()).flatten();
+        let Some(skin) = skin else {
+            for texture in textures.into_iter().chain([target]) {
+                let _ = store.destroy_texture(texture);
+            }
+            return None;
+        };
+        let pose = skin_pose(&bones, &framing, pieces.first().and_then(|piece| piece.first()));
+        let player = Player::default();
+        Some(Self { bones, parts, pieces, framing, textures, skin, target, player, pose, waited: 0.0, undrawn: true })
+    }
+
+    /// The picture it is drawn into, at the size it is shown.
+    pub fn picture(&self) -> Picture {
+        Picture::new(self.target, self.framing.width as f32, self.framing.height as f32)
+    }
+
+    /// Moves on by `dt` seconds. True when the pose changed.
+    pub fn advance(&mut self, dt: f32) -> bool {
+        self.waited += dt;
+        if self.waited < POSE_SECONDS {
+            return false;
+        }
+        let waited = std::mem::take(&mut self.waited);
+        let Some(pose) = self.player.advance(&self.pieces, waited) else { return false };
+        self.pose = skin_pose(&self.bones, &self.framing, Some(&pose));
+        self.undrawn = true;
+        true
+    }
+
+    /// Draws the figure into its picture, if the pose has changed since it
+    /// was last drawn: the picture keeps what is in it. The list must hold no
+    /// frame commands yet.
+    pub fn draw(&mut self, list: &mut DrawList) {
+        if !self.undrawn || list.begin_target(self.target).is_err() {
             return;
         }
-        let low = |p: f32, q: f32, r: f32| p.min(q).min(r).floor().max(0.0) as usize;
-        let high = |p: f32, q: f32, r: f32, limit: usize| (p.max(q).max(r).ceil().max(0.0) as usize).min(limit);
-        for y in low(a.y, b.y, c.y)..high(a.y, b.y, c.y, self.height) {
-            for x in low(a.x, b.x, c.x)..high(a.x, b.x, c.x, self.width) {
-                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                let edge = |p: Point, q: Point| ((q.x - p.x) * (py - p.y) - (q.y - p.y) * (px - p.x)) / area;
-                let w = [edge(b, c), edge(c, a), edge(a, b)];
-                if w.iter().any(|&w| w < -1e-5) {
-                    continue;
-                }
-                let near = w[0] * a.near + w[1] * b.near + w[2] * c.near;
-                let at = y * self.width + x;
-                if near <= self.depth[at] {
-                    continue;
-                }
-                // Weights that are right in perspective.
-                let w = [w[0] * a.near / near, w[1] * b.near / near, w[2] * c.near / near];
-                let blend = |p: f32, q: f32, r: f32| w[0] * p + w[1] * q + w[2] * r;
-                let uv: [[f32; 2]; LAYERS] = std::array::from_fn(|k| {
-                    std::array::from_fn(|i| blend(vertices[0].uv[k][i], vertices[1].uv[k][i], vertices[2].uv[k][i]))
-                });
-                let mut normal =
-                    normalize(std::array::from_fn(|i| blend(a.normal[i], b.normal[i], c.normal[i])));
-                if normal[2] < 0.0 {
-                    normal = scale(normal, -1.0);
-                }
-                let occlusion = blend(vertices[0].occlusion, vertices[1].occlusion, vertices[2].occlusion);
-                // A lamp up and to the left, light from all round, and a
-                // bright edge as the console gives its avatars.
-                let lamp = dot(normal, normalize([-0.45, 0.55, 0.70])).max(0.0);
-                let light = (0.56 + 0.52 * lamp) * (0.72 + 0.28 * occlusion);
-                let rim = (1.0 - normal[2]).powi(3) * 0.22;
-                let colour = material.colour(&uv).map(|c| ((c * light + rim).clamp(0.0, 1.0) * 255.0) as u8);
-                self.depth[at] = near;
-                self.colour[at] = [colour[0], colour[1], colour[2], 255];
+        self.undrawn = false;
+        if let Ok(pose) = list.add_pose(self.pose.clone()) {
+            for part in &self.parts {
+                let texture = part.image.map(|image| self.textures[image]);
+                let state = DrawState { texture, blend: part.blend, ..DrawState::default() };
+                let draw = SkinDraw { skin: self.skin, first: part.first, count: part.count, pose };
+                // The pose is in the list and the parts are whole triangles.
+                let _ = list.push_skin(state, part.depth, draw);
             }
         }
+        list.end_target();
     }
 
-    /// Averages the samples into an image of premultiplied pixels.
-    fn resolve(&self) -> Option<Image> {
-        let (width, height) = (self.width / SAMPLES, self.height / SAMPLES);
-        let mut pixels = Vec::with_capacity(width * height);
-        for y in 0..height {
-            for x in 0..width {
-                let mut sum = [0u32; 4];
-                for sy in 0..SAMPLES {
-                    for sx in 0..SAMPLES {
-                        let sample = self.colour[(y * SAMPLES + sy) * self.width + x * SAMPLES + sx];
-                        for (total, channel) in sum.iter_mut().zip(sample) {
-                            *total += u32::from(channel);
-                        }
-                    }
-                }
-                let [r, g, b, a] = sum.map(|total| (total / (SAMPLES * SAMPLES) as u32) as u8);
-                pixels.push(Rgba8::new(r, g, b, a));
-            }
-        }
-        Image::new(NonZeroU32::new(width as u32)?, NonZeroU32::new(height as u32)?, pixels).ok()
-    }
-}
-
-/// The avatar standing, `height` pixels tall, on a clear background.
-pub fn render(data: &Export, height: u32) -> Option<Image> {
-    let joints = skeleton(data)?;
-    let count = data.word(0x08)? as usize;
-    let components = data.pointer(0x0C)?;
-    let records = data.pointer(0x10)?;
-    let yaw = rotation(Axis::Y, YAW);
-    let mut models = Vec::new();
-    for i in 0..count.min(16) {
-        let mask = data.word(components + i * 0x20)?;
-        let mut model = model(data, records + i * 0x34, mask, &joints)?;
-        for v in &mut model.vertices {
-            v.position = turn(&yaw, v.position);
-        }
-        models.push(model);
-    }
-
-    let all = || models.iter().flat_map(|m| m.vertices.iter().map(|v| v.position));
-    let middle = all().map(|p| p[1]).fold(0.0f32, f32::max) * 0.55;
-    // The view from the camera, before it is scaled to the picture.
-    let project = |p: Vec3| {
-        let near = 1.0 / (DISTANCE - p[2]).max(0.1);
-        (p[0] * near, (middle - p[1]) * near, near)
-    };
-    let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-    for p in all() {
-        let (x, y, _) = project(p);
-        bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
-    }
-    let [left, top, right, bottom] = bounds;
-    if !(right > left && bottom > top) || !(16..=1024).contains(&height) {
-        return None;
-    }
-    let margin = SAMPLES as f32;
-    let high = height as usize * SAMPLES;
-    let zoom = (high as f32 - 2.0 * margin) / (bottom - top);
-    let wide = (((right - left) * zoom + 2.0 * margin).ceil() as usize).next_multiple_of(SAMPLES);
-    if wide > 2 * high {
-        return None;
-    }
-    let mut canvas = Canvas { width: wide, height: high, depth: vec![0.0; wide * high], colour: vec![[0; 4]; wide * high] };
-    for model in &models {
-        let normals = normals(model);
-        let points: Vec<Point> = model
-            .vertices
-            .iter()
-            .zip(&normals)
-            .map(|(v, &normal)| {
-                // Normals may face either way; turn them outwards from the
-                // figure's own axis before drawing the body in.
-                let out = if dot(normal, [v.position[0], 0.0, v.position[2]]) < 0.0 { scale(normal, -1.0) } else { normal };
-                let position = if model.mask == BODY { sub(v.position, scale(out, UNDER_CLOTHES)) } else { v.position };
-                let (x, y, near) = project(position);
-                Point { x: (x - left) * zoom + margin, y: (y - top) * zoom + margin, near, normal }
-            })
-            .collect();
-        for &t in &model.triangles {
-            canvas.triangle(t.map(|i| points[i]), t.map(|i| &model.vertices[i]), &model.material);
+    pub fn release(self, store: &mut dyn TextureStore) {
+        let _ = store.destroy_skin(self.skin);
+        for texture in self.textures.into_iter().chain([self.target]) {
+            let _ = store.destroy_texture(texture);
         }
     }
-    canvas.resolve()
 }
 
 /// `name=0xADDRESS size` in `info.txt`.
@@ -629,9 +937,8 @@ fn address(info: &str, name: &str) -> Option<u32> {
     u32::from_str_radix(value.split_whitespace().next()?, 16).ok()
 }
 
-/// Draws the avatar exported to `folder`. `None` when there is no export, or
-/// one that cannot be read.
-pub fn load(folder: &Path, height: u32) -> Option<Image> {
+/// Calls `use_it` with the avatar exported to `folder`.
+pub fn with_export<T>(folder: &Path, use_it: impl FnOnce(&Export) -> T) -> Option<T> {
     let read = |name: &str| {
         let path = folder.join(name);
         (fs::metadata(&path).ok()?.len() <= 16 << 20).then(|| fs::read(path).ok())?
@@ -644,41 +951,7 @@ pub fn load(folder: &Path, height: u32) -> Option<Image> {
         gpu: &gpu,
         gpu_base: address(&info, "gpu")?,
     };
-    render(&export, height)
-}
-
-/// Changes when an older cached picture no longer shows what `render` draws.
-const CACHE_MAGIC: &[u8; 8] = b"FLUXAV01";
-
-/// A drawn avatar as a file, so the next start need not draw it again. `key`
-/// says which avatar it is.
-pub fn to_cache(key: &[u8], image: &Image) -> Vec<u8> {
-    let sizes = [key.len() as u32, image.width().get(), image.height().get()];
-    let mut file = CACHE_MAGIC.to_vec();
-    file.extend(sizes.iter().flat_map(|n| n.to_be_bytes()));
-    file.extend_from_slice(key);
-    file.extend(image.pixels().iter().flat_map(|p| p.0.to_be_bytes()));
-    file
-}
-
-/// The picture in `file`, if it is of the avatar `key` and `height` tall.
-pub fn from_cache(file: &[u8], key: &[u8], height: u32) -> Option<Image> {
-    let rest = file.strip_prefix(CACHE_MAGIC)?;
-    let size = |at| bytes(rest, at).map(u32::from_be_bytes);
-    let (length, width) = (size(0)? as usize, size(4)?);
-    if size(8)? != height || width > 2 * height {
-        return None;
-    }
-    let rest = rest.get(12..)?;
-    if rest.get(..length)? != key {
-        return None;
-    }
-    let pixels = &rest[length..];
-    if pixels.len() != width as usize * height as usize * 4 {
-        return None;
-    }
-    let pixels = pixels.chunks_exact(4).map(|p| Rgba8(u32::from_be_bytes([p[0], p[1], p[2], p[3]]))).collect();
-    Image::new(NonZeroU32::new(width)?, NonZeroU32::new(height)?, pixels).ok()
+    Some(use_it(&export))
 }
 
 #[cfg(test)]
@@ -702,23 +975,11 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_picture_comes_back_only_for_its_own_avatar() {
-        let pixels = vec![Rgba8(1), Rgba8(2), Rgba8(3), Rgba8(4), Rgba8(5), Rgba8(6)];
-        let image = Image::new(NonZeroU32::new(2).unwrap(), NonZeroU32::new(3).unwrap(), pixels).unwrap();
-        let file = to_cache(b"mine", &image);
-        assert_eq!(from_cache(&file, b"mine", 3).unwrap().pixels(), image.pixels());
-        assert!(from_cache(&file, b"other", 3).is_none());
-        assert!(from_cache(&file, b"mine", 4).is_none());
-        assert!(from_cache(&file[..file.len() - 1], b"mine", 3).is_none());
-        assert!(from_cache(&file[..10], b"mine", 3).is_none());
-    }
-
-    #[test]
-    fn a_broken_export_gives_no_picture() {
+    fn a_broken_export_gives_no_avatar() {
         for length in [0usize, 0x20, 0x40, 0x2000] {
             let junk = vec![0xAB; length];
             let export = Export { assets: &junk, assets_base: 0, gpu: &junk, gpu_base: 0 };
-            assert!(render(&export, 300).is_none());
+            assert!(Puppet::new(&export, &[], 300).is_none());
         }
     }
 }

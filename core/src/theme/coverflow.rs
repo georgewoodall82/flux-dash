@@ -6,7 +6,7 @@ use crate::app::{Action, Filter, HEIGHT, MenuKind, Model, WIDTH};
 use crate::art::Art;
 use crate::assets::{Face, Icon};
 use crate::canvas::{Canvas, Card, Color, Rect};
-use crate::config::ThemeKind;
+use crate::config::{BoxStyle, ThemeKind};
 use crate::input::Button;
 use crate::theme::{self, Key, Palette};
 
@@ -21,7 +21,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { filter: 0, cursors: [0; Filter::ALL.len()], pos: Smooth::new(0.0, 11.0), fade: Smooth::new(1.0, 9.0) }
+        Self { filter: 0, cursors: [0; Filter::ALL.len()], pos: Smooth::new(0.0, 9.0), fade: Smooth::new(1.0, 9.0) }
     }
 }
 
@@ -77,16 +77,24 @@ pub fn step(model: &mut Model, dt: f32) -> bool {
 }
 
 const FLOOR: f32 = 496.0;
-const COVER_W: f32 = 270.0;
 const COVER_H: f32 = 374.0;
-const COVER_CY: f32 = 300.0;
+const COVER_W: f32 = COVER_H / theme::CASE_HEIGHT;
+const COVER_CY: f32 = 288.0;
 const SIDE_SCALE: f32 = 0.76;
-const SIDE_YAW: f32 = 0.92;
-/// Distance from the middle to the first side cover, and between those after.
-const SIDE_GAP: f32 = 252.0;
-const SIDE_STEP: f32 = 108.0;
+/// The turn of the middle box, so that its spine shows, and of those at the
+/// sides, which stand almost edge on.
+const MIDDLE_YAW: f32 = 0.30;
+const BOX_YAW: f32 = 0.92;
+/// The size of a side box, its place beside the middle and between boxes, and
+/// how many are shown a side.
+const BOX_SCALE: f32 = 0.70;
+const BOX_GAP: f32 = 236.0;
+const BOX_STEP: f32 = 76.0;
+const BOX_REACH: f32 = 8.0;
+/// Space between flat covers.
+const FLAT_GAP: f32 = 22.0;
 /// Covers shown on each side.
-const REACH: f32 = 5.5;
+const REACH: f32 = 4.5;
 
 fn background(canvas: &mut Canvas, palette: Palette) {
     let Palette { light, base, dark } = palette;
@@ -113,44 +121,78 @@ fn background(canvas: &mut Canvas, palette: Palette) {
     canvas.glow(WIDTH / 2.0, FLOOR, 1280.0, 46.0, light.alpha(0.38));
 }
 
-/// The rectangle and turn of the cover `d` places from the middle.
-fn place(d: f32) -> (Rect, f32) {
+/// Eases `t` from 0 to 1, slowly at both ends.
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The rectangle and turn of the cover `d` places from the middle. Between
+/// the middle and the first place a box goes back before it turns away, and
+/// coming the other way turns to face before it comes forward.
+fn place(d: f32, style: BoxStyle) -> (Rect, f32) {
     let near = d.abs().min(1.0);
     let far = (d.abs() - 1.0).max(0.0);
     let side = if d < 0.0 { -1.0 } else { 1.0 };
-    let cx = WIDTH / 2.0 + side * (near * SIDE_GAP + far * SIDE_STEP);
-    let scale = 1.0 - (1.0 - SIDE_SCALE) * near;
+    let (cx, scale, yaw) = match style {
+        BoxStyle::Solid => {
+            let scale = 1.0 - (1.0 - BOX_SCALE) * ease(near / 0.6);
+            let turn = ease((near - 0.35) / 0.65);
+            let yaw = MIDDLE_YAW * (1.0 - turn) - side * BOX_YAW * turn;
+            (WIDTH / 2.0 + side * (near * BOX_GAP + far * BOX_STEP), scale, yaw)
+        }
+        // Side by side, none hiding another.
+        BoxStyle::Flat => {
+            let first = COVER_W * (1.0 + SIDE_SCALE) / 2.0 + FLAT_GAP;
+            let step = COVER_W * SIDE_SCALE + FLAT_GAP;
+            (WIDTH / 2.0 + side * (near * first + far * step), 1.0 - (1.0 - SIDE_SCALE) * near, 0.0)
+        }
+    };
     // The covers stand on the floor.
     let height = COVER_H * scale;
     let bottom = COVER_CY + COVER_H / 2.0 - (1.0 - scale) * 14.0;
-    (Rect::new(cx - COVER_W * scale / 2.0, bottom - height, COVER_W * scale, height), -side * near * SIDE_YAW)
+    (Rect::new(cx - COVER_W * scale / 2.0, bottom - height, COVER_W * scale, height), yaw)
 }
 
-fn covers(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize], palette: Palette) {
+fn covers(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize]) {
+    let style = model.config.boxes;
     let pos = model.flow.pos.value;
-    let mut shown: Vec<usize> = (0..games.len()).filter(|&i| (i as f32 - pos).abs() <= REACH).collect();
+    let reach = match style {
+        BoxStyle::Solid => BOX_REACH,
+        BoxStyle::Flat => REACH,
+    };
+    let mut shown: Vec<usize> = (0..games.len()).filter(|&i| (i as f32 - pos).abs() <= reach).collect();
     shown.sort_by(|&a, &b| (b as f32 - pos).abs().total_cmp(&(a as f32 - pos).abs()));
     for i in shown {
         let d = i as f32 - pos;
-        let (rect, yaw) = place(d);
+        let (rect, yaw) = place(d, style);
         let index = games[i];
         let game = &model.games[index];
-        let edge = ((REACH - d.abs()) / 1.2).clamp(0.0, 1.0);
-        canvas.opacity = model.flow.fade.value * edge;
-        canvas.card = Some(Card { cx: rect.cx(), cy: rect.cy(), yaw });
-        theme::reflection(canvas, art, index, game, rect, 0.34);
-        canvas.shadow(rect.offset(0.0, 8.0), 6.0, 26.0, 0.55);
-        theme::cover(canvas, art, index, game, rect);
+        let edge = ((reach - d.abs()) / 1.2).clamp(0.0, 1.0);
+        let fade = model.flow.fade.value * edge;
         // Side covers step back into the dark.
-        let dim = (d.abs().min(1.0) * 0.28 + (d.abs() - 1.0).max(0.0) * 0.09).min(0.66);
-        if dim > 0.0 {
-            canvas.rect(rect, Color::BLACK.alpha(dim));
-        }
-        canvas.gradient_v(Rect { h: rect.h * 0.28, ..rect }, Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.0));
-        let focus = (1.0 - d.abs()).max(0.0);
-        if focus > 0.0 {
-            canvas.round_frame(rect.inset(-4.0), 6.0, 3.0, palette.light.mix(Color::WHITE, 0.5).alpha(focus));
-        }
+        let dim = (d.abs().min(1.0) * 0.18 + (d.abs() - 1.0).max(0.0) * 0.05).min(0.50);
+        // The whole case, fading out down the floor.
+        let (axis, depth) = (rect.bottom() + 0.5, rect.h + 8.0);
+        canvas.opacity = fade;
+        let front = match style {
+            BoxStyle::Solid => {
+                canvas.mirrored(axis, depth, 0.36, |canvas| {
+                    theme::case(canvas, art, index, game, rect, yaw, dim);
+                });
+                // A shadow where it stands, narrower as it turns.
+                canvas.glow(rect.cx(), rect.bottom() + 2.0, rect.w * (0.55 + 0.80 * yaw.cos()), 30.0, Color::BLACK.alpha(0.55));
+                theme::case(canvas, art, index, game, rect, yaw, dim)
+            }
+            BoxStyle::Flat => {
+                canvas.mirrored(axis, depth, 0.36, |canvas| theme::cover(canvas, art, index, game, rect));
+                canvas.shadow(rect.offset(0.0, 8.0), 6.0, 26.0, 0.55);
+                theme::cover(canvas, art, index, game, rect);
+                canvas.rect(rect, Color::BLACK.alpha(dim));
+                Card::flat(rect.cx(), rect.cy(), 0.0)
+            }
+        };
+        canvas.card = Some(front);
         if model.config.is_favourite(&game.key()) {
             canvas.icon(Icon::Star, rect.right() - 22.0, rect.y + 22.0, 32.0, Color::rgb(0xffd23c));
         }
@@ -180,12 +222,17 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
 
     let cursor = model.flow.cursors[filter];
     if let Some(&selected) = games.get(cursor) {
-        covers(canvas, art, model, &games, palette);
+        covers(canvas, art, model, &games);
         let game = &model.games[selected];
         canvas.text(60.0, 36.0, Face::Body, dim_white, &format!("{} of {}", cursor + 1, games.len()));
         let name = canvas.fit(Face::Title, &game.name, 1100.0);
-        // Keeps the reflections from muddying the words.
-        canvas.glow(WIDTH / 2.0, 602.0, 1000.0, 190.0, Color::BLACK.alpha(0.85));
+        // The floor darkens evenly towards the front, taking the reflections
+        // with it, so that they do not muddy the words.
+        let night = Color::rgb(0x05060a);
+        let (from, to) = (FLOOR - 10.0, 566.0);
+        canvas.gradient_v(Rect::new(0.0, from, WIDTH, to - from), night.alpha(0.0), night.alpha(0.62));
+        canvas.gradient_v(Rect::new(0.0, to, WIDTH, HEIGHT - to), night.alpha(0.62), night.alpha(0.90));
+        canvas.text_center(WIDTH / 2.0, 558.0, Face::Title, Color::BLACK.alpha(0.55), &name);
         canvas.text_center(WIDTH / 2.0, 556.0, Face::Title, Color::WHITE, &name);
         let mut detail = format!("{}  ·  {}", game.category.name(), game.volume);
         if let Some(id) = game.title_id.filter(|&id| id != 0) {
