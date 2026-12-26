@@ -193,10 +193,11 @@ fn spine(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, side: Re
     // As many pixels of the picture as the spine is wide on screen.
     let turned = canvas.card.map_or(1.0, |card| card.yaw.sin().abs());
     let across = side.w / (WRAP_SPINE[1] - WRAP_SPINE[0]) * turned;
-    match art.get(index, game).filter(|&picture| is_wrap(picture)) {
+    let (width, height) = (across * canvas.scale(), paper.h * canvas.scale());
+    match art.get(index, game, width, height).filter(|&picture| is_wrap(picture)) {
         Some(picture) => {
             let uv = [WRAP_SPINE[0], 0.0, WRAP_SPINE[1], 1.0];
-            canvas.image_part(paper, picture.sized(across * canvas.scale(), paper.h * canvas.scale()), uv, Color::WHITE, Color::WHITE);
+            canvas.image_part(paper, picture.sized(width, height), uv, Color::WHITE, Color::WHITE);
         }
         // White, with a disc for the maker's mark at the head: a coloured band
         // would run into the top of the case.
@@ -296,11 +297,11 @@ pub fn tile(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect:
 }
 
 fn draw_cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, named: bool) {
-    let picture = art.get(index, game);
     // The pixels of screen the rectangle takes, so that no more of a picture
     // is squeezed into them than looks smooth.
     let turned = canvas.card.map_or(1.0, |card| card.yaw.cos().abs());
     let (width, height) = (rect.w * turned * canvas.scale(), rect.h * canvas.scale());
+    let picture = art.get(index, game, width / (1.0 - WRAP_SPINE[1]), height);
     if let Some(picture) = picture {
         // A portrait picture is a cover; a full wrap has the front on the
         // right.

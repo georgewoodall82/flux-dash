@@ -82,6 +82,11 @@ This sends the title IDs of your games to those two services; turn it off under
 Settings, Library, **Download covers**. **Scan drives again** looks once more
 for covers that were not found. Homebrew and emulators keep a blank case.
 
+Each cover is scaled and compressed once, the first time Flux sees it, and saved
+in a `Cache` folder beside the dashboard. Later starts read those, so a large
+library fills in about as fast as the drive can be read. The folder is safe to
+delete; it is made again.
+
 Games are shown as **3D** cases or **Flat** fronts, under Settings, Appearance,
 **Game boxes**.
 

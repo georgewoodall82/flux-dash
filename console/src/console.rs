@@ -20,6 +20,16 @@ use crate::profile;
 /// The first hardware thread of the third core, which the dashboard does not
 /// draw on.
 const WORKER_MASK: u32 = 1 << 4;
+/// The second hardware thread of the second core.
+const SECOND_LOADER_MASK: u32 = 1 << 3;
+
+/// Moves the running thread to the hardware threads in `mask`.
+fn move_to(mask: u32) {
+    let thread = xbox360::thread::current_object().raw() as usize as *mut Kthread;
+    let mut previous = 0u32;
+    // SAFETY: this thread's own object, and a live local.
+    let _ = unsafe { xboxkrnl::KeSetAffinityThread(thread, mask, &mut previous) };
+}
 
 /// The drives looked at, by kernel object name.
 const DRIVES: [(&str, &str); 5] = [
@@ -270,12 +280,13 @@ impl Platform for Console {
     fn worker(&self) -> fn() {
         // A new thread shares the processor of the one that made it, which
         // here is the one drawing.
-        || {
-            let thread = xbox360::thread::current_object().raw() as usize as *mut Kthread;
-            let mut previous = 0u32;
-            // SAFETY: this thread's own object, and a live local.
-            let _ = unsafe { xboxkrnl::KeSetAffinityThread(thread, WORKER_MASK, &mut previous) };
-        }
+        || move_to(WORKER_MASK)
+    }
+
+    fn loaders(&self) -> [fn(); 2] {
+        // One beside the downloads and one beside the avatar, which both
+        // spend most of their time waiting.
+        [|| move_to(WORKER_MASK), || move_to(SECOND_LOADER_MASK)]
     }
 
     fn note(&mut self, line: &str) {

@@ -97,6 +97,11 @@ pub trait Platform {
         || {}
     }
 
+    /// The same for each of the threads that load pictures.
+    fn loaders(&self) -> [fn(); crate::art::LOADERS] {
+        [self.worker(); crate::art::LOADERS]
+    }
+
     /// Records something worth knowing later.
     fn note(&mut self, _line: &str) {}
 

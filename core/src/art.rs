@@ -1,20 +1,32 @@
-//! Cover pictures: decoded when first shown, scaled down and kept in a small
-//! set of textures.
+//! Cover pictures: decoded once, scaled down, compressed and saved, and read
+//! back from then on. Drawn small, a picture loads only its smaller copies.
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Instant, UNIX_EPOCH};
 use std::num::NonZeroU32;
 
 use xbox360_draw::draw::{Rgba8, TextureId};
+use xbox360_draw::dxt::Dxt1;
 use xbox360_draw::image::{AlphaMode, Image};
 use xbox360_draw::texture::TextureStore;
 
 use crate::library::Game;
 
-/// Covers kept at once; more than either theme shows.
-const CAPACITY: usize = 28;
+/// Covers kept at once: more than any list shows. Compressed, one takes a
+/// quarter of a megabyte whole and a fraction of that in small copies.
+const CAPACITY: usize = 192;
+/// Covers asked for before any is on screen.
+const PREFETCHED: usize = CAPACITY - 32;
+/// Threads loading at once.
+pub const LOADERS: usize = 2;
+/// Pictures each has waiting, so that none waits for the next frame.
+const QUEUED: usize = 3;
+/// Pictures uploaded in one frame at most.
+const TAKEN_A_FRAME: usize = 8;
 /// The largest a kept cover is: a whole wrap this size has a front as tall as
 /// the largest one drawn.
 const MAX_WIDTH: u32 = 720;
@@ -54,15 +66,35 @@ impl Picture {
     }
 }
 
+/// A picture as it is handed to the renderer.
+enum Pixels {
+    Plain(Image),
+    Packed(Dxt1),
+}
+
+impl Pixels {
+    fn upload(self, store: &mut dyn TextureStore) -> Option<TextureId> {
+        match self {
+            Self::Plain(image) => store.create_texture(image),
+            Self::Packed(picture) => store.create_dxt1_texture(picture),
+        }
+        .ok()
+    }
+}
+
 /// A picture and its smaller copies, as they are made off the drawing loop.
 struct Levels {
-    image: Image,
-    smaller: Vec<Image>,
+    /// The size of the whole picture, loaded or not.
+    width: u32,
+    height: u32,
+    full: Option<Pixels>,
+    /// At half and a quarter of the size.
+    smaller: Vec<Pixels>,
 }
 
 enum Entry {
-    Wanted,
-    Ready { picture: Picture, used: u64 },
+    Wanted { full: bool },
+    Ready { picture: Picture, used: u64, full: bool, asked: bool },
     /// No picture, or one that cannot be decoded.
     Missing,
 }
@@ -70,44 +102,46 @@ enum Entry {
 #[derive(Default)]
 pub struct Art {
     entries: HashMap<String, Entry>,
-    /// Keys to load, oldest first.
+    /// Keys to load, the next one last.
     queue: Vec<(String, usize)>,
-    loader: Option<Loader>,
-    /// What the loader's thread runs first.
-    worker: Option<fn()>,
+    /// Covers still to be saved ready for loading, when there is nothing else
+    /// to do: each with its game's key, the next one last.
+    prepare: Vec<(String, PathBuf)>,
+    loaders: Vec<Loader>,
+    /// What the loaders' threads run first.
+    workers: [Option<fn()>; LOADERS],
+    /// Where covers are saved ready for loading.
+    cache: Option<PathBuf>,
     /// Pictures taken in so far.
     loaded: usize,
-    /// A picture the loader has not sent back yet.
-    busy: bool,
+    /// Covers saved so far, since when, and whether that has been reported.
+    prepared: usize,
+    preparing: Option<Instant>,
     frame: u64,
 }
 
-/// Box filter down to fit `MAX_WIDTH` by `MAX_HEIGHT`.
+/// Box filter down to fit `MAX_WIDTH` by `MAX_HEIGHT`, the sides rounded to
+/// multiples of `SIDE` where the picture is large enough to be compressed.
 fn shrink(image: Image) -> Image {
     let (width, height) = (image.width().get(), image.height().get());
-    let scale = (MAX_WIDTH as f32 / width as f32).min(MAX_HEIGHT as f32 / height as f32);
-    if scale >= 1.0 { image } else { scaled(&image, scale) }
+    let scale = (MAX_WIDTH as f32 / width as f32).min(MAX_HEIGHT as f32 / height as f32).min(1.0);
+    let (mut w, mut h) = ((width as f32 * scale).round() as u32, (height as f32 * scale).round() as u32);
+    if h >= SMALLEST_LEVELLED {
+        let round = |side: u32| ((side + SIDE / 2) / SIDE).max(1) * SIDE;
+        (w, h) = (round(w), round(h));
+    }
+    if (w, h) == (width, height) { image } else { resized(&image, w.max(1), h.max(1)) }
 }
 
 /// Smaller pictures than this are never drawn small enough to need a copy.
 const SMALLEST_LEVELLED: u32 = 200;
+/// What the sides of a compressed picture are multiples of, so that those of
+/// its quarter are still whole blocks.
+const SIDE: u32 = 16;
 
-/// The picture with copies at half and a quarter of its size.
-fn levels(image: Image) -> Levels {
-    let mut smaller = Vec::new();
-    if image.height().get() >= SMALLEST_LEVELLED {
-        let half = scaled(&image, 0.5);
-        let quarter = scaled(&half, 0.5);
-        smaller = vec![half, quarter];
-    }
-    Levels { image, smaller }
-}
-
-/// Box filter to `scale`, less than 1, of the size.
-fn scaled(image: &Image, scale: f32) -> Image {
+/// Box filter to `w` by `h`.
+fn resized(image: &Image, w: u32, h: u32) -> Image {
     let (width, height) = (image.width().get(), image.height().get());
-    let w = ((width as f32 * scale).round() as u32).max(1);
-    let h = ((height as f32 * scale).round() as u32).max(1);
     let source = image.pixels();
     // The source pixels that pixel `at` of `out` along a side of `from` covers.
     let span = |at: u32, out: u32, from: u32| at * from / out..((at + 1) * from).div_ceil(out).min(from);
@@ -137,99 +171,277 @@ fn scaled(image: &Image, scale: f32) -> Image {
     shrunk.expect("layout of a shrunk image")
 }
 
+/// The picture with copies at half and a quarter of its size, compressed
+/// where it can be.
+fn levels(image: Image) -> Levels {
+    let (width, height) = (image.width().get(), image.height().get());
+    let mut smaller = Vec::new();
+    if height >= SMALLEST_LEVELLED {
+        let half = resized(&image, (width / 2).max(1), (height / 2).max(1));
+        let quarter = resized(&half, (width / 4).max(1), (height / 4).max(1));
+        if let (Some(full), Some(half), Some(quarter)) = (Dxt1::compress(&image), Dxt1::compress(&half), Dxt1::compress(&quarter)) {
+            return Levels { width, height, full: Some(Pixels::Packed(full)), smaller: vec![Pixels::Packed(half), Pixels::Packed(quarter)] };
+        }
+        smaller = vec![Pixels::Plain(half), Pixels::Plain(quarter)];
+    }
+    Levels { width, height, full: Some(Pixels::Plain(image)), smaller }
+}
+
+// A saved cover is a header, then the blocks of the half, the quarter and the
+// whole, so that the smaller copies are read without the rest.
+const MAGIC: &[u8; 4] = b"FXT1";
+const HEADER: usize = 20;
+
+/// Bytes of the blocks of a picture, 8 for every 16 pixels.
+fn block_bytes(width: u32, height: u32) -> usize {
+    (width / 4) as usize * (height / 4) as usize * 8
+}
+
+/// What a saved cover was made from: the length and time of the file.
+fn stamp(source: &Path) -> Option<(u32, u64)> {
+    let file = fs::metadata(source).ok()?;
+    let time = file.modified().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs());
+    Some((u32::try_from(file.len()).ok().filter(|&length| u64::from(length) <= MAX_FILE)?, time))
+}
+
+/// The name a cover is saved under: short enough for the console's drives.
+fn saved_path(cache: &Path, source: &Path) -> PathBuf {
+    let hash = source.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
+    cache.join(format!("{hash:016x}.fxt"))
+}
+
+fn save(path: &Path, (length, time): (u32, u64), levels: &Levels) {
+    let (Some(Pixels::Packed(full)), [Pixels::Packed(half), Pixels::Packed(quarter)]) = (&levels.full, &levels.smaller[..]) else {
+        return;
+    };
+    let mut bytes = Vec::with_capacity(HEADER + block_bytes(levels.width, levels.height) * 3 / 2);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&length.to_be_bytes());
+    bytes.extend_from_slice(&time.to_be_bytes());
+    bytes.extend_from_slice(&(levels.width as u16).to_be_bytes());
+    bytes.extend_from_slice(&(levels.height as u16).to_be_bytes());
+    for picture in [half, quarter, full] {
+        bytes.extend(picture.words().iter().flat_map(|word| word.to_be_bytes()));
+    }
+    // A cover that cannot be saved is prepared again next time.
+    if let Some(folder) = path.parent() {
+        let _ = fs::create_dir_all(folder);
+    }
+    let _ = fs::write(path, bytes);
+}
+
+/// The size of the cover saved at `path`, and the file to read on, if it was
+/// made from a file with this stamp and is all there.
+fn open_saved(path: &Path, (length, time): (u32, u64)) -> Option<(fs::File, u32, u32)> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = [0; HEADER];
+    file.read_exact(&mut header).ok()?;
+    let side = |at: usize| u32::from(u16::from_be_bytes([header[at], header[at + 1]]));
+    let (width, height) = (side(16), side(18));
+    let whole = HEADER + block_bytes(width, height) + block_bytes(width / 2, height / 2) + block_bytes(width / 4, height / 4);
+    let made_from = header[..4] == *MAGIC && header[4..8] == length.to_be_bytes() && header[8..16] == time.to_be_bytes();
+    (made_from && width <= MAX_WIDTH + SIDE && height <= MAX_HEIGHT + SIDE && file.metadata().ok()?.len() == whole as u64).then_some((file, width, height))
+}
+
+fn read_saved(path: &Path, stamp: (u32, u64), want_full: bool) -> Option<Levels> {
+    let (mut file, width, height) = open_saved(path, stamp)?;
+    let mut read = |width: u32, height: u32| {
+        let mut bytes = vec![0; block_bytes(width, height)];
+        file.read_exact(&mut bytes).ok()?;
+        let words = bytes.chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
+        Dxt1::new(NonZeroU32::new(width)?, NonZeroU32::new(height)?, words).map(Pixels::Packed)
+    };
+    let half = read(width / 2, height / 2)?;
+    let quarter = read(width / 4, height / 4)?;
+    let full = if want_full { Some(read(width, height)?) } else { None };
+    Some(Levels { width, height, full, smaller: vec![half, quarter] })
+}
+
 /// Where a picture comes from.
 enum Source {
     File(PathBuf),
     Bytes(Vec<u8>),
 }
 
-fn load(source: Source) -> Option<Levels> {
-    let bytes = match source {
-        Source::File(path) => {
-            if fs::metadata(&path).ok()?.len() > MAX_FILE {
-                return None;
-            }
-            fs::read(path).ok()?
-        }
-        Source::Bytes(bytes) => bytes,
-    };
-    xbox360_image::decode(&bytes).ok().map(shrink).map(levels)
+enum Job {
+    /// A picture to be shown, with its whole size or only the smaller copies.
+    Load { key: String, source: Option<Source>, full: bool },
+    /// A cover to have saved by the time it is shown.
+    Prepare(PathBuf),
 }
 
-/// Reads and decodes pictures away from the drawing loop, one at a time.
+enum Done {
+    Loaded(String, Option<Levels>),
+    /// Whether it had to be prepared.
+    Prepared(bool),
+}
+
+fn decode(bytes: &[u8]) -> Option<Levels> {
+    xbox360_image::decode(bytes).ok().map(shrink).map(levels)
+}
+
+fn load(source: Source, cache: Option<&Path>, want_full: bool) -> Option<Levels> {
+    let mut levels = match source {
+        Source::File(path) => {
+            let stamp = stamp(&path)?;
+            let saved = cache.map(|cache| saved_path(cache, &path));
+            if let Some(levels) = saved.as_deref().and_then(|saved| read_saved(saved, stamp, want_full)) {
+                return Some(levels);
+            }
+            let levels = decode(&fs::read(path).ok()?)?;
+            if let Some(saved) = saved {
+                save(&saved, stamp, &levels);
+            }
+            levels
+        }
+        Source::Bytes(bytes) => decode(&bytes)?,
+    };
+    // Without copies to show instead, the whole is what there is.
+    if !want_full && !levels.smaller.is_empty() {
+        levels.full = None;
+    }
+    Some(levels)
+}
+
+/// Saves the cover at `path` ready for loading. True if it was not already.
+fn prepare(path: &Path, cache: &Path) -> bool {
+    let Some(stamp) = stamp(path) else {
+        return false;
+    };
+    let saved = saved_path(cache, path);
+    if open_saved(&saved, stamp).is_some() {
+        return false;
+    }
+    let Some(levels) = fs::read(path).ok().and_then(|bytes| decode(&bytes)) else {
+        return false;
+    };
+    save(&saved, stamp, &levels);
+    true
+}
+
+/// Reads and decodes pictures away from the drawing loop.
 struct Loader {
-    jobs: Sender<(String, Source)>,
-    pictures: Receiver<(String, Option<Levels>)>,
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+    /// Jobs sent and not answered.
+    pictures: usize,
+    preparing: bool,
 }
 
 impl Loader {
-    fn start(worker: Option<fn()>) -> Option<Self> {
-        let (jobs, wanted) = mpsc::channel::<(String, Source)>();
-        let (done, pictures) = mpsc::channel();
+    fn start(worker: Option<fn()>, cache: Option<PathBuf>) -> Option<Self> {
+        let (jobs, wanted) = mpsc::channel::<Job>();
+        let (answer, done) = mpsc::channel();
         std::thread::Builder::new()
             .stack_size(256 << 10)
             .spawn(move || {
                 if let Some(worker) = worker {
                     worker();
                 }
-                for (key, source) in wanted {
-                    if done.send((key, load(source))).is_err() {
+                for job in wanted {
+                    if answer.send(run(job, cache.as_deref())).is_err() {
                         break;
                     }
                 }
             })
             .ok()?;
-        Some(Self { jobs, pictures })
+        Some(Self { jobs, done, pictures: 0, preparing: false })
+    }
+}
+
+fn run(job: Job, cache: Option<&Path>) -> Done {
+    match job {
+        Job::Load { key, source, full } => Done::Loaded(key, source.and_then(|source| load(source, cache, full))),
+        Job::Prepare(path) => Done::Prepared(cache.is_some_and(|cache| prepare(&path, cache))),
     }
 }
 
 impl Art {
-    pub fn new(worker: fn()) -> Self {
-        Self { worker: Some(worker), ..Self::default() }
+    pub fn new(workers: [fn(); LOADERS], cache: PathBuf) -> Self {
+        Self { workers: workers.map(Some), cache: Some(cache), ..Self::default() }
     }
 
-    /// Asks ahead for the pictures of the first games, so that they are there
-    /// when a list of them is opened. Those on screen still come first.
+    /// Asks ahead for the small copies of the first games' pictures, so that
+    /// they are there when a list of them is opened, and has every cover saved
+    /// ready for later. Those on screen still come first.
     pub fn prefetch(&mut self, games: &[Game]) {
         let pictured = games.iter().enumerate().filter(|(_, game)| game.cover.is_some() || game.thumbnail.is_some());
         let mut jobs = Vec::new();
-        for (index, game) in pictured.take(CAPACITY - 4) {
+        for (index, game) in pictured.take(PREFETCHED) {
             let key = game.key();
             if !self.entries.contains_key(&key) {
-                self.entries.insert(key.clone(), Entry::Wanted);
+                self.entries.insert(key.clone(), Entry::Wanted { full: false });
                 jobs.push((key, index));
             }
         }
         // The queue is taken from its end.
         self.queue.extend(jobs.into_iter().rev());
+        if self.cache.is_some() {
+            self.prepare = games.iter().skip(PREFETCHED).filter_map(|game| Some((game.key(), game.cover.clone()?))).rev().collect();
+        }
+    }
+
+    /// Has the new cover of a game saved ready for loading, rather than leave
+    /// that to when it is first shown.
+    pub fn prepare_cover(&mut self, key: String, path: PathBuf) {
+        if self.cache.is_some() {
+            self.prepare.push((key, path));
+        }
     }
 
     pub fn loaded(&self) -> usize {
         self.loaded
     }
 
-    /// The picture of `game` if it is loaded. Asks for it otherwise.
-    pub fn get(&mut self, index: usize, game: &Game) -> Option<Picture> {
+    /// How many covers were saved and how long that took, once, when there
+    /// are no more to do.
+    pub fn take_prepared(&mut self) -> Option<(usize, u128)> {
+        if !self.prepare.is_empty() || self.loaders.iter().any(|loader| loader.preparing) {
+            return None;
+        }
+        let since = self.preparing.take()?;
+        let count = std::mem::take(&mut self.prepared);
+        (count > 0).then(|| (count, since.elapsed().as_millis()))
+    }
+
+    /// Wanted on screen: to the end of the queue, to be next.
+    fn hurry(&mut self, key: &str) {
+        if let Some(at) = self.queue.iter().position(|(queued, _)| queued == key) {
+            let job = self.queue.remove(at);
+            self.queue.push(job);
+        }
+    }
+
+    /// The picture of `game` if it is loaded, and asks for it otherwise.
+    /// `width` and `height` are the pixels of screen the whole picture covers.
+    pub fn get(&mut self, index: usize, game: &Game, width: f32, height: f32) -> Option<Picture> {
         if game.cover.is_none() && game.thumbnail.is_none() {
             return None;
         }
+        // Past this the half-size copy would look soft.
+        let large = width > MAX_WIDTH as f32 / 1.5 || height > MAX_HEIGHT as f32 / 1.5;
         let key = game.key();
         match self.entries.get_mut(&key) {
-            Some(Entry::Ready { picture, used }) => {
+            Some(Entry::Ready { picture, used, full, asked }) => {
                 *used = self.frame;
-                Some(*picture)
-            }
-            Some(Entry::Wanted) => {
-                // Wanted on screen: to the end of the queue, to be next.
-                if let Some(at) = self.queue.iter().position(|(queued, _)| *queued == key) {
-                    let job = self.queue.remove(at);
-                    self.queue.push(job);
+                let picture = *picture;
+                if large && !*full {
+                    if std::mem::replace(asked, true) {
+                        self.hurry(&key);
+                    } else {
+                        self.queue.push((key, index));
+                    }
                 }
+                Some(picture)
+            }
+            Some(Entry::Wanted { full }) => {
+                *full |= large;
+                self.hurry(&key);
                 None
             }
             Some(Entry::Missing) => None,
             None => {
-                self.entries.insert(key.clone(), Entry::Wanted);
+                self.entries.insert(key.clone(), Entry::Wanted { full: large });
                 self.queue.push((key, index));
                 None
             }
@@ -240,54 +452,117 @@ impl Art {
         self.frame += 1;
     }
 
-    /// Takes in a picture that has been loaded and asks for the next, the
-    /// latest wanted. True when something changed on screen.
-    pub fn load_one(&mut self, games: &[Game], store: &mut dyn TextureStore) -> bool {
-        let mut changed = false;
-        if let Some((key, image)) = self.loader.as_ref().and_then(|loader| loader.pictures.try_recv().ok()) {
-            self.busy = false;
-            changed = self.take(key, image, store);
-        }
-        if !self.busy
-            && let Some((key, index)) = self.queue.pop()
-        {
-            let source = games.get(index).filter(|game| game.key() == key).and_then(|game| match &game.cover {
-                Some(path) => Some(Source::File(path.clone())),
-                None => game.thumbnail.clone().map(Source::Bytes),
-            });
-            if self.loader.is_none() {
-                self.loader = Loader::start(self.worker);
+    /// Takes in the pictures that have been loaded and asks for more, the
+    /// latest wanted first. True when something changed on screen.
+    pub fn load_some(&mut self, games: &[Game], store: &mut dyn TextureStore) -> bool {
+        if self.loaders.is_empty() {
+            if self.queue.is_empty() && self.prepare.is_empty() {
+                return false;
             }
-            match (source, &self.loader) {
-                (Some(source), Some(loader)) => self.busy = loader.jobs.send((key, source)).is_ok(),
-                (source, _) => {
-                    // Without a thread it is loaded here and now.
-                    changed |= self.take(key, source.and_then(load), store);
+            let (workers, cache) = (self.workers, self.cache.clone());
+            self.loaders = workers.into_iter().filter_map(|worker| Loader::start(worker, cache.clone())).collect();
+        }
+        let mut changed = false;
+        let mut answers = Vec::new();
+        for loader in &mut self.loaders {
+            while answers.len() < TAKEN_A_FRAME
+                && let Ok(done) = loader.done.try_recv()
+            {
+                match done {
+                    Done::Loaded(..) => loader.pictures -= 1,
+                    Done::Prepared(_) => loader.preparing = false,
+                }
+                answers.push(done);
+            }
+        }
+        for done in answers {
+            match done {
+                Done::Loaded(key, levels) => changed |= self.take(key, levels, store),
+                Done::Prepared(made) => self.prepared += usize::from(made),
+            }
+        }
+        for at in 0..self.loaders.len() {
+            while self.loaders[at].pictures < QUEUED
+                && let Some((key, index)) = self.queue.pop()
+            {
+                let job = self.job(key, index, games);
+                if self.loaders[at].jobs.send(job).is_ok() {
+                    self.loaders[at].pictures += 1;
                 }
             }
+            if self.loaders[at].pictures == 0
+                && !self.loaders[at].preparing
+                && let Some(path) = self.next_to_prepare()
+            {
+                let loader = &mut self.loaders[at];
+                self.preparing.get_or_insert_with(Instant::now);
+                loader.preparing = loader.jobs.send(Job::Prepare(path)).is_ok();
+            }
+        }
+        // Without a thread it is loaded here and now.
+        if self.loaders.is_empty()
+            && let Some((key, index)) = self.queue.pop()
+            && let Job::Load { key, source, full } = self.job(key, index, games)
+        {
+            let levels = source.and_then(|source| load(source, self.cache.as_deref(), full));
+            changed |= self.take(key, levels, store);
         }
         changed
     }
 
-    fn take(&mut self, key: String, image: Option<Levels>, store: &mut dyn TextureStore) -> bool {
-        // Forgotten while it was being loaded.
-        if !matches!(self.entries.get(&key), Some(Entry::Wanted)) {
-            return false;
+    /// The next cover to save, passing over those being loaded or here
+    /// already, which loading saves.
+    fn next_to_prepare(&mut self) -> Option<PathBuf> {
+        while let Some((key, path)) = self.prepare.pop() {
+            if !self.entries.contains_key(&key) {
+                return Some(path);
+            }
         }
-        let Some(Levels { image, smaller }) = image else {
+        None
+    }
+
+    fn job(&self, key: String, index: usize, games: &[Game]) -> Job {
+        let source = games.get(index).filter(|game| game.key() == key).and_then(|game| match &game.cover {
+            Some(path) => Some(Source::File(path.clone())),
+            None => game.thumbnail.clone().map(Source::Bytes),
+        });
+        // A picture already here is being asked for whole.
+        let full = !matches!(self.entries.get(&key), Some(Entry::Wanted { full: false }));
+        Job::Load { key, source, full }
+    }
+
+    fn take(&mut self, key: String, levels: Option<Levels>, store: &mut dyn TextureStore) -> bool {
+        match self.entries.get(&key) {
+            Some(Entry::Wanted { .. }) => {}
+            // The whole of a picture whose copies are here.
+            Some(&Entry::Ready { mut picture, used, full: false, asked: true }) => {
+                let Some(texture) = levels.and_then(|levels| levels.full).and_then(|full| full.upload(store)) else {
+                    return false;
+                };
+                picture.smaller[0] = Some(std::mem::replace(&mut picture.texture, texture));
+                self.entries.insert(key, Entry::Ready { picture, used, full: true, asked: false });
+                return true;
+            }
+            // Forgotten while it was being loaded.
+            _ => return false,
+        }
+        let Some(Levels { width, height, full, smaller }) = levels else {
             self.entries.insert(key, Entry::Missing);
             return false;
         };
         self.evict(store);
         self.loaded += 1;
-        let (width, height) = (image.width().get() as f32, image.height().get() as f32);
-        let entry = match store.create_texture(image) {
-            Ok(texture) => {
-                let mut smaller = smaller.into_iter().map(|image| store.create_texture(image).ok());
-                let smaller = [smaller.next().flatten(), smaller.next().flatten()];
-                Entry::Ready { picture: Picture { texture, width, height, smaller }, used: self.frame }
-            }
-            Err(_) => Entry::Missing,
+        let whole = full.is_some();
+        let mut smaller = smaller.into_iter().map(|pixels| pixels.upload(store));
+        let (half, quarter) = (smaller.next().flatten(), smaller.next().flatten());
+        // The largest there is stands for the picture.
+        let picture = match full {
+            Some(full) => full.upload(store).map(|texture| (texture, [half, quarter])),
+            None => half.map(|texture| (texture, [None, quarter])),
+        };
+        let entry = match picture {
+            Some((texture, smaller)) => Entry::Ready { picture: Picture { texture, width: width as f32, height: height as f32, smaller }, used: self.frame, full: whole, asked: false },
+            None => Entry::Missing,
         };
         self.entries.insert(key, entry);
         true
@@ -301,6 +576,8 @@ impl Art {
         self.queue.retain(|(queued, _)| queued != key);
     }
 
+    /// Makes room for one more, by forgetting the picture longest unseen. One
+    /// on screen is never forgotten, or it would be loaded over and over.
     fn evict(&mut self, store: &mut dyn TextureStore) {
         let ready = self.entries.values().filter(|e| matches!(e, Entry::Ready { .. })).count();
         if ready < CAPACITY {
@@ -310,18 +587,19 @@ impl Art {
             .entries
             .iter()
             .filter_map(|(key, entry)| match entry {
-                Entry::Ready { used, picture } => Some((*used, key.clone(), *picture)),
+                Entry::Ready { used, picture, .. } if *used < self.frame => Some((*used, key, *picture)),
                 _ => None,
             })
-            .min_by_key(|(used, ..)| *used);
-        if let Some((_, key, picture)) = oldest {
+            .min_by_key(|(used, ..)| *used)
+            .map(|(_, key, picture)| (key.clone(), picture));
+        if let Some((key, picture)) = oldest {
             picture.destroy(store);
             self.entries.remove(&key);
         }
     }
 
     pub fn is_loading(&self) -> bool {
-        self.busy || !self.queue.is_empty()
+        !self.queue.is_empty() || self.loaders.iter().any(|loader| loader.pictures > 0)
     }
 
     /// Forgets every picture, after a new scan.
@@ -333,5 +611,32 @@ impl Art {
         }
         self.entries.clear();
         self.queue.clear();
+        self.prepare.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_cover_is_read_back_whole_or_small_until_its_file_changes() {
+        let folder = std::env::temp_dir().join(format!("flux-art-{}", std::process::id()));
+        let pixels = vec![Rgba8::new(200, 100, 50, 255); 900 * 600];
+        let image = Image::new(NonZeroU32::new(900).unwrap(), NonZeroU32::new(600).unwrap(), pixels).unwrap();
+        let made = levels(shrink(image));
+        assert_eq!((made.width, made.height), (720, 480));
+        let saved = saved_path(&folder, Path::new("Covers/A game.jpg"));
+        save(&saved, (1000, 5), &made);
+        let size = |pixels: &Pixels| match pixels {
+            Pixels::Packed(picture) => (picture.width().get(), picture.height().get()),
+            Pixels::Plain(_) => (0, 0),
+        };
+        let small = read_saved(&saved, (1000, 5), false).unwrap();
+        assert!(small.full.is_none());
+        assert_eq!(small.smaller.iter().map(size).collect::<Vec<_>>(), [(360, 240), (180, 120)]);
+        assert_eq!(read_saved(&saved, (1000, 5), true).unwrap().full.as_ref().map(size), Some((720, 480)));
+        assert!(read_saved(&saved, (1001, 5), true).is_none());
+        let _ = fs::remove_dir_all(folder);
     }
 }

@@ -370,7 +370,7 @@ impl<P: Platform> App<P> {
             clock,
             scanning: None,
         };
-        let art = Art::new(platform.worker());
+        let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
         let mut app = Self { smoothed: false, platform, model, assets: Assets::new(store), art, downloads: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
         app.rescan();
         app.read_profile(store);
@@ -521,6 +521,7 @@ impl<P: Platform> App<P> {
                     if replaceable {
                         game.cover = Some(path.clone());
                         self.art.forget(&game.key(), store);
+                        self.art.prepare_cover(game.key(), path.clone());
                     }
                 }
                 true
@@ -863,7 +864,7 @@ impl<P: Platform> App<P> {
             }
         } else if self.load_card_art(store) {
             redraw = Redraw::Yes;
-        } else if self.scan_step(store) || self.art.load_one(&self.model.games, store) {
+        } else if self.scan_step(store) || self.art.load_some(&self.model.games, store) {
             redraw = Redraw::Yes;
         }
 
@@ -925,6 +926,9 @@ impl<P: Platform> App<P> {
     /// Notes, the first few times, how long pictures took to load and the
     /// longest gap between frames while they did.
     fn time_loading(&mut self) {
+        if let Some((count, took)) = self.art.take_prepared() {
+            self.platform.note(&format!("{count} covers prepared in {took} ms"));
+        }
         let now = Instant::now();
         if self.art.is_loading() {
             let loading = self.loading.get_or_insert(Loading { since: now, last: now, longest: Duration::ZERO, before: self.art.loaded() });
