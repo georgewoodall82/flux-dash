@@ -1,6 +1,6 @@
 //! Pictures for the cards of the NXE theme, read from the `icons` folder
-//! beside the dashboard. None ship with it: `tools/extract_fsd_icons.py` makes
-//! them from a FreeStyle Dash 3 skin. A card without one draws its own icon.
+//! beside the dashboard. They are FreeStyle Dash 3's. A card without one draws
+//! its own icon.
 
 use std::collections::HashMap;
 use std::fs;

@@ -42,13 +42,14 @@ same folder.
 The console only shows a title's picture once the title has set up the display
 scaler, and the numbers that takes are computed by Microsoft's graphics
 library. `console/src/scaler_data.rs` holds them for 1920x1080 and 1280x720
-outputs, made by running that routine out of your own console's `dash.xex`:
+outputs, made by running that routine out of a console's `dash.xex`. It is
+here so that the dashboard builds as it stands. To make it again:
 
     python3 -I tools/gen_scaler.py dash.pe dash.s
 
-`dash.pe` is the unpacked image and `dash.s` its disassembly. Do not publish
-`dash.xex`, either of those, or `scaler_data.rs`. On any other output mode the
-dashboard uses whatever screen the last program left, which may show nothing.
+`dash.pe` is the unpacked image and `dash.s` its disassembly. On any other
+output mode the dashboard uses whatever screen the last program left, which may
+show nothing.
 
 ## Where games go
 
@@ -98,22 +99,24 @@ signed in, or for a profile without one, a blank figure stands there.
 
 ## Card pictures
 
-The cards draw plain icons of their own. To use FreeStyle Dash 3's, and the
-console's own blank avatar figure, make them from the skin of a copy you have and put the `icons` folder beside `flux.xex`:
-
-```bash
-python3 tools/extract_fsd_icons.py <FreeStyle>/Skins/Default.xzp icons
-```
-
-The pictures belong to their authors and are not part of this project.
+The cards use FreeStyle Dash 3's icons and the console's own blank avatar
+figure. Copy the `icons` folder beside `flux.xex`; without it the cards draw
+plain icons of their own.
 
 ## Sounds
 
 The dashboard makes the NXE's sounds as you move about. Copy the `sounds`
 folder beside `flux.xex`; "Sound effects" under Appearance turns them off.
-The sounds are not this project's own: the menu highlight (`btn_focus`) and
-`coverflow` come from FreeStyle Dash 3, the rest from the NXE dashboard, and
-they belong to their authors.
+
+## Files that are not this project's
+
+These are here for development only. Take them out, and out of the history,
+before publishing the repository:
+
+- `console/src/scaler_data.rs`: numbers computed by Microsoft's code.
+- `icons`: from a FreeStyle Dash 3 skin.
+- `sounds`: from the NXE dashboard, and `btn_focus` and `coverflow` from
+  FreeStyle Dash 3.
 
 ## Your avatar
 
