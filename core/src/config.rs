@@ -1,6 +1,7 @@
 //! Settings, favourites and recently played games, kept in `flux.ini` next
 //! to the dashboard.
 
+use crate::ftp;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -154,7 +155,17 @@ pub struct Config {
     pub hidden: Vec<String>,
     /// Games given another name: what names the game, and the name.
     pub names: Vec<(String, String)>,
+    /// Where title updates are downloaded to: a drive's name, or
+    /// [`BESIDE_FLUX`]. Empty until one is picked.
+    pub update_drive: String,
+    /// Whether the FTP server runs, the password it asks for, and its port.
+    pub ftp: bool,
+    pub ftp_password: String,
+    pub ftp_port: u16,
 }
+
+/// Title updates kept in the dashboard's own folder.
+pub const BESIDE_FLUX: &str = "Beside Flux";
 
 impl Default for Config {
     fn default() -> Self {
@@ -176,6 +187,10 @@ impl Default for Config {
             recent: Vec::new(),
             hidden: Vec::new(),
             names: Vec::new(),
+            update_drive: String::new(),
+            ftp: false,
+            ftp_password: ftp::PASSWORD.to_string(),
+            ftp_port: ftp::PORT,
         }
     }
 }
@@ -214,6 +229,10 @@ impl Config {
                 "scan" if !value.is_empty() => config.scan.push(value.to_string()),
                 "favourite" if !value.is_empty() => config.favourites.push(value.to_string()),
                 "recent" if !value.is_empty() && config.recent.len() < RECENT_LIMIT => config.recent.push(value.to_string()),
+                "update_drive" => config.update_drive = value.to_string(),
+                "ftp" => config.ftp = value == "1",
+                "ftp_password" if !value.is_empty() => config.ftp_password = value.to_string(),
+                "ftp_port" => config.ftp_port = value.parse().unwrap_or(ftp::PORT),
                 "hidden" if !value.is_empty() => config.hidden.push(value.to_string()),
                 // No file name holds a `|`.
                 "rename" => {
@@ -255,6 +274,14 @@ impl Config {
         }
         for path in &self.recent {
             line("recent", path);
+        }
+        line("ftp", if self.ftp { "1" } else { "0" });
+        line("ftp_password", &self.ftp_password);
+        if self.ftp_port != ftp::PORT {
+            line("ftp_port", &self.ftp_port.to_string());
+        }
+        if !self.update_drive.is_empty() {
+            line("update_drive", &self.update_drive);
         }
         for path in &self.hidden {
             line("hidden", path);

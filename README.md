@@ -87,6 +87,16 @@ This sends the title IDs of your games to those two services; turn it off under
 Settings, Library, **Download game art**. **Scan drives again** looks once more
 for covers that were not found. Homebrew and emulators keep a blank case.
 
+**FTP server:** off until turned on under Settings, FTP server, which also shows
+the address to connect to. The username is `xboxftp` and the password is
+`xboxftp` until changed there. The drives appear as `Hdd1`, `Usb0` and so on.
+Files are stored byte for byte. An upload takes its file's place only once all
+of it has arrived, so a cut or cancelled one leaves the old file alone; for the
+same reason uploads cannot be resumed (downloads can). Set the client to plain
+FTP, not FTPS or SFTP. Games cannot be started while a file is being moved.
+Cancelling an upload by closing the data connection alone looks to any FTP
+server like the end of the file, unless the client says how long it is first.
+
 **Disc drive:** the game in the drive is shown by name in every theme and can
 be started from there: in place of the tray card under NXE, on the Play button
 under Blades, in the games and a corner label under Coverflow, and in the Start
@@ -103,10 +113,14 @@ own folder or package after asking, and refuses one it cannot tell apart from
 other things.
 
 **Title updates:** the page lists the updates already on the console and those
-XboxUnity has for your edition of the game. Downloaded ones wait in
-`TitleUpdates` beside the dashboard; choosing one moves it to where the console
+XboxUnity has for your edition of the game, with a progress bar while one
+downloads. "Download to" at the top of the list picks the drive they wait on:
+the hard drive unless you choose otherwise, so that taking one into use does
+not mean copying it from another drive. They wait in a `TitleUpdates` folder on
+that drive, or beside the dashboard; choosing one moves it to where the console
 looks (`Cache` or `Content\…\000B0000` on the hard drive) and moves any other
-back.
+back. X on one that is
+on the console deletes it, after asking.
 
 Each cover and picture is scaled and compressed once, as soon as Flux has it, and saved
 in a `Cache` folder beside the dashboard. Later starts read those, so a large

@@ -247,18 +247,40 @@ fn main() {
         // `FLUX_PREVIEW_UPDATE` downloads the last offered and takes it into use.
         if std::env::var_os("FLUX_PREVIEW_UPDATE").is_some() {
             let offers = preview.app.model.updates.as_ref().map_or(0, |updates| updates.to_get().0.len());
+            // The choice starts on "No update", with the offers under it.
             for _ in 0..offers {
                 preview.press(&[pad::DOWN]);
             }
-            preview.press(&[pad::A]);
-            while preview.app.model.updates.as_ref().is_some_and(|updates| updates.getting.is_some()) {
+            preview.frame(pad::A);
+            preview.frame(0);
+            let mut pictured = false;
+            while preview.app.model.download.is_some() {
+                preview.app.draw(&mut preview.list, WIDTH, HEIGHT);
                 preview.frame(0);
+                // Part way: in the list, and with the list closed.
+                if !pictured && preview.app.model.download.as_ref().is_some_and(|d| d.fraction() > 0.25) {
+                    pictured = true;
+                    preview.snap("update-progress");
+                    preview.frame(pad::B);
+                    preview.app.draw(&mut preview.list, WIDTH, HEIGHT);
+                    preview.snap("update-progress-closed");
+                    preview.frame(0);
+                    preview.frame(pad::A);
+                    preview.frame(0);
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             preview.shot("update-downloaded");
             // Opened again, it is listed under "No update".
             preview.press(&[pad::B, pad::A, pad::DOWN, pad::A]);
+            // Then another drive for what comes next.
+            while preview.app.model.busy.is_some() {
+                preview.frame(0);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             preview.shot("update-used");
+            preview.press(&[pad::UP, pad::UP, pad::RIGHT]);
+            preview.shot("update-drive");
         }
         preview.press(&[pad::B, pad::RIGHT, pad::RIGHT, pad::A]);
         preview.shot("page-delete");

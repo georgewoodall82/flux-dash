@@ -181,7 +181,7 @@ impl FileManager {
     /// The menu for `path`.
     pub fn actions(&self, path: &Path) -> Vec<MenuItem> {
         let mut items = Vec::new();
-        let mut add = |icon, label: &str, action| items.push(MenuItem { label: label.into(), value: String::new(), icon, action });
+        let mut add = |icon, label: &str, action| items.push(MenuItem { label: label.into(), value: String::new(), icon, action, progress: None });
         // Nothing is done to a whole drive.
         if self.dir.is_none() {
             add(Icon::Folder, "Open", Action::File(Op::Open(path.to_path_buf())));

@@ -83,7 +83,7 @@ fn parse(received: &[u8], ended: bool) -> io::Result<Option<(u16, String, Vec<u8
     }
 }
 
-fn request(url: &str, limit: usize, total: Duration) -> io::Result<(u16, String, Vec<u8>)> {
+fn request(url: &str, limit: usize, total: Duration, arrived: &mut dyn FnMut(usize)) -> io::Result<(u16, String, Vec<u8>)> {
     let (host, port, path) = split(url).ok_or_else(|| bad("not a plain http address"))?;
     let started = Instant::now();
     let address = (host, port).to_socket_addrs()?.find(|a| a.is_ipv4()).ok_or_else(|| bad("no address"))?;
@@ -94,12 +94,17 @@ fn request(url: &str, limit: usize, total: Duration) -> io::Result<(u16, String,
     stream.write_all(message.as_bytes())?;
 
     let mut received = Vec::new();
+    let mut body_at = None;
     let mut chunk = vec![0; 16 << 10];
     loop {
         let read = stream.read(&mut chunk)?;
         received.extend_from_slice(&chunk[..read]);
         if received.len() > limit + HEADERS {
             return Err(bad("too large"));
+        }
+        body_at = body_at.or_else(|| received.windows(4).position(|w| w == b"\r\n\r\n").map(|at| at + 4));
+        if let Some(at) = body_at {
+            arrived(received.len() - at);
         }
         if let Some(answer) = parse(&received, read == 0)? {
             return Ok(answer);
@@ -118,9 +123,14 @@ pub fn get(url: &str, limit: usize) -> io::Result<Response> {
 
 /// The same, for something that may take as long as `total`.
 pub fn get_within(url: &str, limit: usize, total: Duration) -> io::Result<Response> {
+    get_reporting(url, limit, total, &mut |_| {})
+}
+
+/// The same, telling `arrived` how much of the body has come as it comes.
+pub fn get_reporting(url: &str, limit: usize, total: Duration, arrived: &mut dyn FnMut(usize)) -> io::Result<Response> {
     let mut url = url.to_string();
     for _ in 0..=REDIRECTS {
-        let (status, head, body) = request(&url, limit, total)?;
+        let (status, head, body) = request(&url, limit, total, arrived)?;
         match header(&head, "Location") {
             Some(next) if matches!(status, 301 | 302 | 303 | 307 | 308) => url = next.to_string(),
             _ => return Ok(Response { status, body }),

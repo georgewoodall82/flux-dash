@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -13,13 +14,14 @@ use crate::art::{Art, Picture};
 use crate::assets::{Assets, Icon};
 use crate::canvas::Canvas;
 use crate::card_art::CardArt;
-use crate::config::{GameList, BoxStyle, Config, ThemeKind};
+use crate::config::{BESIDE_FLUX, GameList, BoxStyle, Config, ThemeKind};
 use crate::covers::{self, Downloader, Folders, Want};
 use crate::details;
 use crate::files::{self, FileManager};
 use crate::input::{Button, Input, PadState};
 use crate::disc::{self, Disc};
 use crate::formats;
+use crate::ftp;
 use crate::keyboard::{Keyboard, Typed};
 use crate::library::{self, Category, DISC_VOLUME, Game, Scanner};
 use crate::page::{self, Page};
@@ -83,6 +85,7 @@ pub enum MenuKind {
     Power,
     Updates,
     Hidden,
+    Ftp,
     File(PathBuf),
     Confirm { question: String, action: Box<Action> },
 }
@@ -123,6 +126,11 @@ pub enum Action {
     Updates(usize),
     /// Takes the update in this file into use, or none.
     UseUpdate(Option<String>),
+    DeleteUpdate(String),
+    ToggleFtp,
+    FtpPassword,
+    /// The drive updates are downloaded to, this many on.
+    StepUpdateDrive(isize),
     /// Downloads the update at this position among those offered.
     GetUpdate(usize),
     Hide(usize),
@@ -138,14 +146,20 @@ pub struct MenuItem {
     pub value: String,
     pub icon: Icon,
     pub action: Action,
+    /// How far along what the line stands for is, from 0 to 1.
+    pub progress: Option<f32>,
 }
+
+/// Where the updates on the console start in their list: under the drive and
+/// "No update".
+const HELD_LINE: usize = 2;
 
 fn offered_name(offer: &Offer, fits: bool) -> String {
     if fits { offer.name.clone() } else { format!("{} · {:08X}", offer.name, offer.media_id) }
 }
 
 fn item(icon: Icon, label: &str, value: impl Into<String>, action: Action) -> MenuItem {
-    MenuItem { label: label.into(), value: value.into(), icon, action }
+    MenuItem { label: label.into(), value: value.into(), icon, action, progress: None }
 }
 
 pub enum Overlay {
@@ -160,8 +174,15 @@ pub enum Overlay {
 /// A game being given a name.
 pub struct Naming {
     pub keys: Keyboard,
-    /// What names the game in the settings.
-    pub game: String,
+    pub of: Typing,
+}
+
+/// What the keyboard is typing.
+#[derive(Clone)]
+pub enum Typing {
+    /// A new name for the game these settings name.
+    Name(String),
+    FtpPassword,
 }
 
 /// What is known of one title's updates, while they are being looked at.
@@ -171,8 +192,21 @@ pub struct TitleUpdates {
     pub media_id: Option<u32>,
     pub held: Vec<Held>,
     pub offered: Option<Result<Vec<Offer>, String>>,
-    /// The one being downloaded.
-    pub getting: Option<String>,
+}
+
+/// The update being downloaded.
+pub struct Download {
+    pub title_id: u32,
+    pub name: String,
+    /// Bytes arrived, and how many there will be if that is known.
+    pub got: u64,
+    pub size: u64,
+}
+
+impl Download {
+    pub fn fraction(&self) -> f32 {
+        if self.size == 0 { 0.0 } else { (self.got as f32 / self.size as f32).min(1.0) }
+    }
 }
 
 impl TitleUpdates {
@@ -237,6 +271,9 @@ pub struct Model {
     /// How far the fetching of game art has got, while it runs.
     pub downloading: Option<covers::Progress>,
     pub updates: Option<TitleUpdates>,
+    /// Where the FTP server can be reached, while it runs.
+    pub ftp_at: Option<String>,
+    pub download: Option<Download>,
     /// Something that has to finish before anything else is done.
     pub busy: Option<String>,
 }
@@ -322,6 +359,7 @@ impl Model {
                     Action::NextRest,
                 ),
                 item(Icon::Clock, "Clock", if self.config.clock_24h { "24 hour" } else { "12 hour" }, Action::ToggleClock),
+                item(Icon::Network, "FTP server", if self.config.ftp { "On" } else { "Off" }, Action::Menu(MenuKind::Ftp)),
             ],
             MenuKind::Appearance => vec![
                 item(Icon::Monitor, "Theme", self.config.theme.name(), Action::SwitchTheme),
@@ -367,6 +405,20 @@ impl Model {
                 })
                 .collect(),
             MenuKind::Updates => self.update_items(),
+            MenuKind::Ftp => {
+                let on = if self.config.ftp { "On" } else { "Off" };
+                let at = match &self.ftp_at {
+                    Some(at) => at.as_str(),
+                    None if self.config.ftp => "Not running",
+                    None => "Off",
+                };
+                vec![
+                    item(Icon::Network, "FTP server", on, Action::ToggleFtp),
+                    item(Icon::Person, "Username", ftp::USER, Action::Nothing),
+                    item(Icon::File, "Password", &*self.config.ftp_password, Action::FtpPassword),
+                    item(Icon::Monitor, "Address", at, Action::Nothing),
+                ]
+            }
             MenuKind::File(path) => self
                 .overlays
                 .iter()
@@ -389,13 +441,20 @@ impl Model {
         };
         let size = |bytes: u64| if bytes < 1 << 20 { format!("{} KB", bytes.div_ceil(1 << 10)) } else { format!("{:.1} MB", bytes as f32 / (1 << 20) as f32) };
         let none = !updates.held.iter().any(|held| held.in_use);
-        let mut items = vec![item(Icon::Play, "No update", if none { "In use" } else { "" }, Action::UseUpdate(None))];
+        let mut items = vec![
+            item(Icon::Hdd, "Download to", self.update_drive(), Action::StepUpdateDrive(1)),
+            item(Icon::Play, "No update", if none { "In use" } else { "" }, Action::UseUpdate(None)),
+        ];
         items.extend(updates.held.iter().map(|held| {
             let state = if held.in_use { "In use" } else { "Downloaded" };
             item(Icon::Disc, &held.name, state, Action::UseUpdate(Some(held.file.clone())))
         }));
-        if let Some(name) = &updates.getting {
-            items.push(item(Icon::Clock, &format!("Downloading {name}…"), "", Action::Nothing));
+        if let Some(download) = self.download.as_ref().filter(|d| d.title_id == updates.places.title_id) {
+            let fraction = download.fraction();
+            let value = format!("{}% · {} of {}", (fraction * 100.0) as u32, size(download.got), size(download.size));
+            let mut line = item(Icon::Clock, &format!("Downloading {}", download.name), value, Action::Nothing);
+            line.progress = Some(fraction);
+            items.push(line);
             return items;
         }
         let (offers, fits) = updates.to_get();
@@ -414,6 +473,20 @@ impl Model {
         };
         items.extend(said.map(|said| item(Icon::Info, said, "", Action::Nothing)));
         items
+    }
+
+    /// Where updates can be downloaded to.
+    pub fn update_drives(&self) -> Vec<&str> {
+        // The folder of games beside the dashboard is no drive of its own.
+        let drives = self.volumes.iter().map(|v| v.name.as_str()).filter(|&name| name != "Dashboard folder");
+        drives.chain([BESIDE_FLUX]).collect()
+    }
+
+    /// The one they are downloaded to: what was picked if it is there, or else
+    /// the hard drive, from which an update is taken into use with no copying.
+    pub fn update_drive(&self) -> &str {
+        let drives = self.update_drives();
+        [self.config.update_drive.as_str(), "Hard drive"].into_iter().find_map(|name| drives.iter().copied().find(|&d| d == name)).unwrap_or(BESIDE_FLUX)
     }
 
     /// A chosen folder as the drive's name and the path on it, and whether
@@ -436,6 +509,7 @@ impl Model {
             MenuKind::Power => "Power".into(),
             MenuKind::Updates => "Title updates".into(),
             MenuKind::Hidden => "Hidden games".into(),
+            MenuKind::Ftp => "FTP server".into(),
             MenuKind::File(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Folder".into()),
             MenuKind::Confirm { question, .. } => question.clone(),
         }
@@ -485,6 +559,12 @@ pub struct App<P: Platform> {
     /// What games were called before they were renamed.
     own_names: HashMap<String, String>,
     asking: Option<Receiver<updates::Answer>>,
+    ftp: Option<ftp::Server>,
+    fetching_update: Option<Receiver<updates::Answer>>,
+    /// An update being moved into or out of use.
+    changing: Option<Receiver<updates::Answer>>,
+    changing_since: Instant,
+    deleting_update: bool,
     deleting: Option<Receiver<Result<String, String>>>,
     input: Input,
     /// Which set of card pictures is loaded: the grey one or not.
@@ -537,12 +617,17 @@ impl<P: Platform> App<P> {
             downloading: None,
             disc: None,
             updates: None,
+            ftp_at: None,
+            download: None,
             busy: None,
         };
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
-        let mut app = Self { smoothed: false, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
+        let mut app = Self { smoothed: false, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, changing: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
         app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
         app.rescan();
+        if app.model.config.ftp {
+            app.start_ftp();
+        }
         app.read_profile(store);
         app.load_card_art(store);
         app.platform.load_sounds(sound::load(&home.join("sounds")));
@@ -623,6 +708,7 @@ impl<P: Platform> App<P> {
     fn rescan(&mut self) {
         let volumes = self.platform.volumes();
         self.model.volumes = volumes.clone();
+        self.share_drives();
         let mut pending = volumes;
         if let Some(root) = self.platform.disc_root() {
             pending.retain(|v| v.root != root);
@@ -876,7 +962,28 @@ impl<P: Platform> App<P> {
     fn update_places(&self, title_id: u32) -> Option<Places> {
         let volumes = &self.model.volumes;
         let drive = volumes.iter().find(|v| v.name == "Hard drive").or_else(|| volumes.first())?;
-        Some(Places::new(&self.platform.home_dir(), &drive.root, title_id))
+        // The one picked first, then wherever else updates may be waiting.
+        let folder = |name: &str| match volumes.iter().find(|v| v.name == name) {
+            Some(volume) => volume.root.join("TitleUpdates"),
+            None => self.platform.home_dir().join("TitleUpdates"),
+        };
+        let picked = self.model.update_drive();
+        let others = self.model.update_drives().into_iter().filter(|&name| name != picked);
+        let stores: Vec<PathBuf> = std::iter::once(picked).chain(others).map(folder).collect();
+        Some(Places::new(&stores, &drive.root, title_id))
+    }
+
+    fn step_update_drive(&mut self, by: isize) {
+        let drives = self.model.update_drives();
+        let at = drives.iter().position(|&d| d == self.model.update_drive()).unwrap_or(0);
+        let next = drives[(at as isize + by).rem_euclid(drives.len() as isize) as usize].to_string();
+        self.model.config.update_drive = next;
+        let title_id = self.model.updates.as_ref().map(|u| u.places.title_id);
+        let places = title_id.and_then(|id| self.update_places(id));
+        if let (Some(shown), Some(places)) = (&mut self.model.updates, places) {
+            shown.places = places;
+        }
+        self.save();
     }
 
     fn show_updates(&mut self, index: usize) {
@@ -884,52 +991,125 @@ impl<P: Platform> App<P> {
         let Some(title_id) = page::published(game) else { return };
         let Some(places) = self.update_places(title_id) else { return };
         let media_id = library::read_start(&game.path, formats::HEADER_BYTES).as_deref().and_then(formats::media_id);
-        // One being downloaded for this title is carried on with.
-        let going = self.model.updates.take().filter(|u| u.places.title_id == title_id && u.getting.is_some());
-        let updates = going.unwrap_or_else(|| {
-            let held = updates::held(&places);
-            let online = self.platform.online();
-            self.asking = online.then(|| updates::ask(title_id, self.platform.worker())).flatten();
-            let offered = self.asking.is_none().then(|| Err("no network".to_string()));
-            TitleUpdates { places, media_id, held, offered, getting: None }
-        });
-        self.model.updates = Some(updates);
-        self.model.overlays.push(Overlay::Menu { kind: MenuKind::Updates, selected: 0 });
+        let held = updates::held(&places);
+        // A list already had for this title is kept: XboxUnity turns away
+        // those who ask again too soon.
+        let known = self.model.updates.take().filter(|u| u.places.title_id == title_id).and_then(|u| u.offered).filter(Result::is_ok);
+        self.asking = (known.is_none() && self.platform.online()).then(|| updates::ask(title_id, self.platform.worker())).flatten();
+        let offered = known.or_else(|| self.asking.is_none().then(|| Err("no network".to_string())));
+        self.model.updates = Some(TitleUpdates { places, media_id, held, offered });
+        self.model.overlays.push(Overlay::Menu { kind: MenuKind::Updates, selected: 1 });
     }
 
     fn use_update(&mut self, file: Option<String>) {
-        let Some(shown) = &mut self.model.updates else { return };
-        if shown.getting.is_some() {
+        let Some(shown) = &self.model.updates else { return };
+        // One download lands before anything is moved about.
+        if self.model.download.as_ref().is_some_and(|d| d.title_id == shown.places.title_id) {
             return;
         }
-        let result = updates::choose(&shown.places, file.as_deref());
-        shown.held = updates::held(&shown.places);
-        self.platform.note(&format!("title update {:08X}: {}", shown.places.title_id, file.as_deref().unwrap_or("none")));
-        match result {
-            Ok(()) => self.model.show(if file.is_some() { "Update in use from the next start of the game" } else { "No update in use" }),
-            Err(error) => self.model.show(format!("Could not change the update: {error}")),
+        self.platform.note(&format!("title update {:08X}: taking {}", shown.places.title_id, file.as_deref().unwrap_or("none")));
+        self.deleting_update = false;
+        self.changing_since = Instant::now();
+        self.changing = updates::change(shown.places.clone(), file, self.platform.worker());
+        if self.changing.is_some() {
+            self.model.busy = Some("Changing the title update…".into());
+        }
+    }
+
+    /// The drives as the FTP server names them.
+    fn ftp_drives(&self) -> Vec<(String, PathBuf)> {
+        self.model.volumes.iter().filter_map(|v| Some((ftp::drive_name(&v.name)?, v.root.clone()))).collect()
+    }
+
+    fn share_drives(&self) {
+        if let Some(server) = &self.ftp {
+            server.set_drives(self.ftp_drives());
+        }
+    }
+
+    fn start_ftp(&mut self) {
+        let address = self.platform.system_info().address.map(Ipv4Addr::from);
+        let config = &self.model.config;
+        match ftp::Server::start(config.ftp_port, &config.ftp_password, self.ftp_drives(), address, self.platform.worker()) {
+            Ok(server) => {
+                let port = server.port();
+                self.platform.note(&format!("ftp: listening on port {port}"));
+                self.model.ftp_at = Some(match address {
+                    Some(address) => format!("{address} · port {port}"),
+                    None => "No network".into(),
+                });
+                self.ftp = Some(server);
+            }
+            Err(error) => {
+                self.platform.note(&format!("ftp: could not start: {error}"));
+                self.model.show(format!("The FTP server could not start: {error}"));
+            }
+        }
+    }
+
+    fn set_ftp_password(&mut self, password: &str) {
+        let password = password.trim();
+        if password.is_empty() {
+            self.model.show("The password cannot be empty");
+            return;
+        }
+        self.model.config.ftp_password = password.to_string();
+        if let Some(server) = &self.ftp {
+            server.set_password(password);
+        }
+        self.save();
+    }
+
+    /// Whether leaving now would cut a transfer short, and says so if it would.
+    fn holding_for_ftp(&mut self) -> bool {
+        let busy = self.ftp.as_ref().is_some_and(ftp::Server::transferring);
+        if busy {
+            self.model.show("A file is being sent over FTP. Try again when it has finished");
+        }
+        busy
+    }
+
+    fn delete_update(&mut self, file: String) {
+        let Some(shown) = &self.model.updates else { return };
+        self.platform.note(&format!("title update {:08X}: deleting {file}", shown.places.title_id));
+        self.changing = updates::remove(shown.places.clone(), file, self.platform.worker());
+        self.deleting_update = true;
+        self.changing_since = Instant::now();
+        if self.changing.is_some() {
+            self.model.busy = Some("Deleting the title update…".into());
         }
     }
 
     fn get_update(&mut self, at: usize) {
+        if self.model.download.is_some() {
+            self.model.show("Another update is still downloading");
+            return;
+        }
         let worker = self.platform.worker();
-        let Some(shown) = &mut self.model.updates else { return };
+        let Some(shown) = &self.model.updates else { return };
         let fits = shown.to_get().1;
         let Some(Ok(offered)) = &shown.offered else { return };
         let Some(mut offer) = offered.get(at).cloned() else { return };
         offer.name = offered_name(&offer, fits);
-        if shown.getting.is_some() {
-            return;
-        }
-        shown.getting = Some(offer.name.clone());
-        self.asking = updates::download(shown.places.clone(), offer, worker);
-        if self.asking.is_none() {
-            shown.getting = None;
+        let download = Download { title_id: shown.places.title_id, name: offer.name.clone(), got: 0, size: offer.size };
+        // Its line, under those already here, is where to look.
+        let line = HELD_LINE + shown.held.len();
+        self.fetching_update = updates::download(shown.places.clone(), offer, worker);
+        if self.fetching_update.is_some() {
+            self.model.download = Some(download);
+            self.choose_line(line);
         }
     }
 
-    /// Takes in what XboxUnity and the deleting have come back with. True when
-    /// the screen changed.
+    /// Moves the choice in the list of updates, if it is open.
+    fn choose_line(&mut self, line: usize) {
+        if let Some(Overlay::Menu { kind: MenuKind::Updates, selected }) = self.model.overlays.last_mut() {
+            *selected = line;
+        }
+    }
+
+    /// Takes in what XboxUnity, the drives and the deleting have come back
+    /// with. True when the screen changed.
     fn take_answers(&mut self) -> bool {
         let mut changed = false;
         if let Some(done) = self.deleting.as_ref().and_then(|done| done.try_recv().ok()) {
@@ -941,31 +1121,73 @@ impl<P: Platform> App<P> {
             self.rescan();
             changed = true;
         }
-        let Some(answer) = self.asking.as_ref().and_then(|answer| answer.try_recv().ok()) else {
-            return changed;
-        };
-        self.asking = None;
-        let Some(shown) = &mut self.model.updates else { return true };
-        match answer {
-            updates::Answer::Offered(offered) => {
-                if let Err(why) = &offered {
-                    self.platform.note(&format!("title updates: {why}"));
-                }
+        if let Some(updates::Answer::Offered(offered)) = self.asking.as_ref().and_then(|answer| answer.try_recv().ok()) {
+            self.asking = None;
+            if let Err(why) = &offered {
+                self.platform.note(&format!("title updates: {why}"));
+            }
+            if let Some(shown) = &mut self.model.updates {
                 shown.offered = Some(offered);
             }
-            updates::Answer::Downloaded(got) => {
-                shown.getting = None;
-                shown.held = updates::held(&shown.places);
-                match got {
-                    Ok(name) => self.model.show(format!("Downloaded {name}. Choose it to use it")),
-                    Err(why) => {
-                        self.platform.note(&format!("title update not downloaded: {why}"));
-                        self.model.show("The update could not be downloaded");
+            changed = true;
+        }
+        if let Some(updates::Answer::Changed(held, result)) = self.changing.as_ref().and_then(|answer| answer.try_recv().ok()) {
+            self.changing = None;
+            self.model.busy = None;
+            let using = held.iter().any(|held| held.in_use);
+            if let Some(shown) = &mut self.model.updates {
+                shown.held = held;
+            }
+            match result {
+                Ok(()) => {
+                    self.platform.note(&format!("title update changed in {} ms", self.changing_since.elapsed().as_millis()));
+                    if self.deleting_update {
+                        // The line it was on is another's now.
+                        self.choose_line(HELD_LINE - 1);
+                        self.model.show("Title update deleted");
+                    } else {
+                        self.model.show(if using { "Update in use from the next start of the game" } else { "No update in use" });
                     }
                 }
+                Err(error) => {
+                    self.platform.note(&format!("title update not changed: {error}"));
+                    self.model.show(format!("Could not change the update: {error}"));
+                }
+            }
+            changed = true;
+        }
+        while let Some(answer) = self.fetching_update.as_ref().and_then(|answer| answer.try_recv().ok()) {
+            changed = true;
+            match answer {
+                updates::Answer::Arrived(bytes) => {
+                    if let Some(download) = &mut self.model.download {
+                        download.got = bytes;
+                    }
+                }
+                updates::Answer::Downloaded(got) => {
+                    self.fetching_update = None;
+                    let Some(download) = self.model.download.take() else { continue };
+                    // The list may be another title's by now.
+                    let shown = self.model.updates.as_mut().filter(|u| u.places.title_id == download.title_id);
+                    if let Some(line) = shown.map(|shown| {
+                        shown.held = updates::held(&shown.places);
+                        let at = got.as_ref().ok().and_then(|file| shown.held.iter().position(|held| held.file == *file));
+                        at.map_or(HELD_LINE - 1, |at| HELD_LINE + at)
+                    }) {
+                        self.choose_line(line);
+                    }
+                    match got {
+                        Ok(_) => self.model.show(format!("Downloaded {}. Choose it to use it", download.name)),
+                        Err(why) => {
+                            self.platform.note(&format!("title update not downloaded: {why}"));
+                            self.model.show("The update could not be downloaded");
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        true
+        changed
     }
 
     fn save(&mut self) {
@@ -976,6 +1198,9 @@ impl<P: Platform> App<P> {
 
     /// Starts `path`, remembering it in the recent games as `key`.
     fn launch(&mut self, key: String, path: PathBuf, kind: LaunchKind) {
+        if self.holding_for_ftp() {
+            return;
+        }
         let previous = self.model.config.recent.clone();
         self.model.config.played(&key);
         self.save();
@@ -1044,7 +1269,7 @@ impl<P: Platform> App<P> {
             Action::Eject => self.set_tray(true),
             Action::Rename(index) => {
                 if let Some(game) = model.games.get(index) {
-                    let naming = Naming { keys: Keyboard::new(&game.name), game: game.key() };
+                    let naming = Naming { keys: Keyboard::new(&game.name), of: Typing::Name(game.key()) };
                     model.overlays.push(Overlay::Keyboard(naming));
                 }
             }
@@ -1067,6 +1292,23 @@ impl<P: Platform> App<P> {
             Action::Delete(index) => self.delete(index),
             Action::Updates(index) => self.show_updates(index),
             Action::UseUpdate(file) => self.use_update(file),
+            Action::StepUpdateDrive(by) => self.step_update_drive(by),
+            Action::DeleteUpdate(file) => self.delete_update(file),
+            Action::ToggleFtp => {
+                model.config.ftp = !model.config.ftp;
+                if model.config.ftp {
+                    self.start_ftp();
+                } else {
+                    self.ftp = None;
+                    model.ftp_at = None;
+                    self.platform.note("ftp: stopped");
+                }
+                changed = true;
+            }
+            Action::FtpPassword => {
+                let naming = Naming { keys: Keyboard::exact(&model.config.ftp_password), of: Typing::FtpPassword };
+                model.overlays.push(Overlay::Keyboard(naming));
+            }
             Action::GetUpdate(at) => self.get_update(at),
             Action::Nothing => {}
             Action::Files(dir) => {
@@ -1077,6 +1319,7 @@ impl<P: Platform> App<P> {
                 model.info = self.platform.system_info();
                 model.volumes = self.platform.volumes();
                 model.overlays.push(Overlay::SystemInfo);
+                self.share_drives();
             }
             Action::SwitchTheme => {
                 model.config.theme = model.config.theme.next();
@@ -1170,7 +1413,8 @@ impl<P: Platform> App<P> {
             }
             Action::Exit(how) => {
                 model.overlays.clear();
-                if let Err(error) = self.platform.exit(how) {
+                if self.holding_for_ftp() {
+                } else if let Err(error) = self.platform.exit(how) {
                     self.model.show(error);
                 }
             }
@@ -1242,10 +1486,13 @@ impl<P: Platform> App<P> {
         if let Some(Overlay::Keyboard(naming)) = self.model.overlays.last_mut() {
             let typed = naming.keys.press(button);
             if typed != Typed::More {
-                let (game, name) = (naming.game.clone(), naming.keys.text.clone());
+                let (of, text) = (naming.of.clone(), naming.keys.text.clone());
                 self.model.overlays.pop();
                 if typed == Typed::Done {
-                    self.rename(&game, &name);
+                    match of {
+                        Typing::Name(game) => self.rename(&game, &text),
+                        Typing::FtpPassword => self.set_ftp_password(&text),
+                    }
                 }
             }
             return true;
@@ -1273,6 +1520,11 @@ impl<P: Platform> App<P> {
                     Button::Down => at = (at + 1) % count,
                     Button::A => action = items.get(at).map(|i| i.action.clone()),
                     // Values are also changed with left and right.
+                    // Among the updates, only the drive is a value.
+                    Button::Left | Button::Right if kind == MenuKind::Updates => {
+                        let by = if button == Button::Left { -1 } else { 1 };
+                        action = matches!(items.get(at), Some(MenuItem { action: Action::StepUpdateDrive(_), .. })).then_some(Action::StepUpdateDrive(by));
+                    }
                     Button::Left | Button::Right => {
                         action = items.get(at).filter(|i| !i.value.is_empty()).map(|i| i.action.clone());
                         action = action.filter(|a| !matches!(a, Action::Menu(_)));
@@ -1281,6 +1533,14 @@ impl<P: Platform> App<P> {
                         }
                     }
                     Button::B | Button::Start => action = Some(Action::Back),
+                    // Not while one is on its way: the list is being added to.
+                    Button::X if model.download.is_none() => {
+                        if let Some(MenuItem { action: Action::UseUpdate(Some(file)), .. }) = items.get(at) {
+                            let question = "Delete this title update?".to_string();
+                            let then = Box::new(Action::DeleteUpdate(file.clone()));
+                            action = Some(Action::Menu(MenuKind::Confirm { question, action: then }));
+                        }
+                    }
                     _ => {}
                 }
                 if let Some(Overlay::Menu { selected, .. }) = model.overlays.last_mut() {
@@ -1356,6 +1616,9 @@ impl<P: Platform> App<P> {
 
         if self.update_avatar(store) {
             redraw = Redraw::Yes;
+        }
+        for line in self.ftp.iter().flat_map(ftp::Server::notes) {
+            self.platform.note(&line);
         }
         if self.take_answers() {
             redraw = Redraw::Yes;

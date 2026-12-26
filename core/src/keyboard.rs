@@ -14,6 +14,8 @@ pub struct Keyboard {
     pub row: usize,
     pub column: usize,
     pub shift: bool,
+    /// Whether words are given capitals, as names are.
+    capitals: bool,
 }
 
 /// What a press came to.
@@ -26,7 +28,12 @@ pub enum Typed {
 
 impl Keyboard {
     pub fn new(text: &str) -> Self {
-        Self { text: text.to_string(), row: 1, column: 0, shift: false }
+        Self { text: text.to_string(), row: 1, column: 0, shift: false, capitals: true }
+    }
+
+    /// For what has to be typed letter for letter, such as a password.
+    pub fn exact(text: &str) -> Self {
+        Self { capitals: false, ..Self::new(text) }
     }
 
     fn width(row: usize) -> usize {
@@ -37,7 +44,7 @@ impl Keyboard {
     pub fn key(&self, row: usize, column: usize) -> Option<char> {
         let key = ROWS.get(row)?.chars().nth(column)?;
         // A name starts with a capital, and so does each word of it.
-        let capital = self.shift != (self.text.is_empty() || self.text.ends_with(' '));
+        let capital = self.shift != (self.capitals && (self.text.is_empty() || self.text.ends_with(' ')));
         Some(if capital { key.to_ascii_uppercase() } else { key })
     }
 
@@ -108,5 +115,8 @@ mod tests {
         keys.column = 3;
         assert_eq!(keys.press(Button::A), Typed::Done);
         assert_eq!(keys.press(Button::B), Typed::Cancelled);
+        let mut password = Keyboard::exact("");
+        password.press(Button::A);
+        assert_eq!(password.text, "q");
     }
 }

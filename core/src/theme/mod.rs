@@ -8,7 +8,7 @@ pub mod shelf;
 pub mod blades;
 
 use crate::keyboard;
-use crate::app::{Naming, HEIGHT, Model, Overlay, WIDTH};
+use crate::app::{Action, MenuKind, Naming, Typing, HEIGHT, Model, Overlay, WIDTH};
 use crate::art::{Art, Picture};
 use crate::assets::{Face, Icon};
 use crate::canvas::{BoxFace, Canvas, Card, Color, Rect};
@@ -578,6 +578,38 @@ fn row(canvas: &mut Canvas, rect: Rect, selected: bool, palette: Palette) -> (Co
     }
 }
 
+/// A bar filled `fraction` of the way.
+fn bar(canvas: &mut Canvas, track: Rect, fraction: f32, empty: Color, filled: Color) {
+    canvas.round_rect(track, track.h / 2.0, empty);
+    if fraction > 0.0 {
+        let width = (track.w * fraction.min(1.0)).max(track.h);
+        canvas.round_rect(Rect::new(track.x, track.y, width, track.h), track.h / 2.0, filled);
+    }
+}
+
+/// The update being downloaded, where its line in the list cannot be seen.
+fn update_download(canvas: &mut Canvas, model: &Model) {
+    let Some(download) = &model.download else { return };
+    let listed = model.updates.as_ref().is_some_and(|u| u.places.title_id == download.title_id);
+    if listed && matches!(model.overlays.last(), Some(Overlay::Menu { kind: MenuKind::Updates, .. })) {
+        return;
+    }
+    // Under the card for game art, when that is up.
+    let paged = model.overlays.iter().any(|o| matches!(o, Overlay::Page(_)));
+    let middle = if model.downloading.is_some() && !paged { 118.0 } else { 36.0 };
+    let rect = Rect::centered(WIDTH / 2.0, middle, 440.0, 52.0);
+    let palette = palette(model.config.theme, model.config.accent);
+    canvas.shadow(rect.offset(0.0, 6.0), 12.0, 18.0, 0.45);
+    canvas.round_rect(rect, 12.0, Color::rgb(0x262b31).alpha(0.96));
+    let percent = format!("{}%", (download.fraction() * 100.0) as u32);
+    let room = rect.w - 52.0 - canvas.measure(Face::Small, &percent);
+    let name = canvas.fit(Face::Small, &format!("Downloading {}", download.name), room);
+    canvas.text(rect.x + 18.0, rect.y + 9.0, Face::Small, Color::WHITE, &name);
+    canvas.text_right(rect.right() - 18.0, rect.y + 9.0, Face::Small, Color::WHITE, &percent);
+    let track = Rect::new(rect.x + 18.0, rect.bottom() - 14.0, rect.w - 36.0, 6.0);
+    bar(canvas, track, download.fraction(), Color::WHITE.alpha(0.18), palette.light);
+}
+
 /// The most rows of a menu on the screen at once.
 const MENU_ROWS: usize = 11;
 
@@ -586,7 +618,10 @@ fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::Me
     // A long menu scrolls to keep what is chosen in sight.
     let rows = items.len().min(MENU_ROWS);
     let first = selected.saturating_sub(rows / 2).min(items.len() - rows);
-    let height = 92.0 + rows as f32 * 48.0;
+    // An update that is here can be deleted too: a line under the list says so.
+    let here = |item: &crate::app::MenuItem| matches!(item.action, Action::UseUpdate(Some(_)));
+    let deletes = model.download.is_none() && items.iter().any(here);
+    let height = 92.0 + rows as f32 * 48.0 + if deletes { 36.0 } else { 0.0 };
     let widest = items.iter().map(|item| canvas.measure(Face::Body, &item.label) + canvas.measure(Face::Small, &item.value)).fold(0.0, f32::max);
     let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, (widest + 124.0).clamp(520.0, 720.0), height);
     window(canvas, rect, title, palette);
@@ -595,6 +630,9 @@ fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::Me
         let step = track.h / items.len() as f32;
         canvas.round_rect(track, 2.0, INK.alpha(0.12));
         canvas.round_rect(Rect::new(track.x, track.y + first as f32 * step, track.w, rows as f32 * step), 2.0, palette.base);
+    }
+    if deletes && items.get(selected).is_some_and(here) {
+        legend(canvas, rect.x + 24.0, rect.bottom() - 30.0, INK, &[(Key::A, "Use"), (Key::X, "Delete")]);
     }
     for (i, item) in items.iter().enumerate().skip(first).take(rows) {
         let line = Rect::new(rect.x + 12.0, rect.y + 76.0 + (i - first) as f32 * 48.0, rect.w - 24.0, 44.0);
@@ -605,6 +643,10 @@ fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::Me
         canvas.text(line.x + 56.0, line.y + 7.0, Face::Body, ink, &label);
         if !item.value.is_empty() {
             canvas.text_right(line.right() - 18.0, line.y + 10.0, Face::Small, ink_dim, &item.value);
+        }
+        if let Some(fraction) = item.progress {
+            let track = Rect::new(line.x + 56.0, line.bottom() - 6.0, line.w - 74.0, 5.0);
+            bar(canvas, track, fraction, ink.alpha(0.22), ink);
         }
     }
 }
@@ -736,7 +778,11 @@ pub fn draw_downloads(canvas: &mut Canvas, model: &Model) {
 fn keyboard_window(canvas: &mut Canvas, model: &Model, naming: &Naming) {
     let palette = palette(model.config.theme, model.config.accent);
     let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, 760.0, 500.0);
-    window(canvas, rect, "Rename", palette);
+    let title = match naming.of {
+        Typing::Name(_) => "Rename",
+        Typing::FtpPassword => "FTP password",
+    };
+    window(canvas, rect, title, palette);
     let field = Rect::new(rect.x + 30.0, rect.y + 82.0, rect.w - 60.0, 48.0);
     canvas.round_rect(field, 8.0, Color::WHITE);
     // The end of a long name is what is being typed.
@@ -796,6 +842,7 @@ pub fn draw_overlays(canvas: &mut Canvas, model: &Model) {
             Overlay::Page(_) => {}
         }
     }
+    update_download(canvas, model);
     if let Some(doing) = &model.busy {
         dim(canvas);
         let palette = palette(model.config.theme, model.config.accent);

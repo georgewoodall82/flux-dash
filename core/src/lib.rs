@@ -17,6 +17,7 @@ pub mod updates;
 pub mod disc;
 pub mod files;
 pub mod formats;
+pub mod ftp;
 pub mod http;
 pub mod idle;
 pub mod input;
