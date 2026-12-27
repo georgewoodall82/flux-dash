@@ -38,6 +38,7 @@ In `core/src/`:
 | `art.rs`, `case_art.rs`, `card_art.rs` | Cover loading and caching, case and card pictures |
 | `library.rs`, `formats.rs`, `disc.rs` | Finding and naming games, the disc drive |
 | `covers.rs`, `details.rs`, `http.rs` | Downloading art and game details |
+| `picker.rs` | Choosing a game's cover from XboxUnity's |
 | `updates.rs` | Title updates |
 | `ftp.rs` | The FTP server |
 | `files.rs` | File manager and copying |
@@ -88,8 +89,8 @@ dashboard can move and delete files in the library, so give it a throwaway copy.
 | `FLUX_PREVIEW_INI` | Text to start `flux.ini` with, such as `theme=blades` |
 | `FLUX_PREVIEW_ONLINE` | Allow downloads |
 | `FLUX_PREVIEW_DISC` | Folder to stand in for the disc drive |
-| `FLUX_PREVIEW_ONLY` | One scenario: `page`, `disc`, `download`, `blades` or `prism` |
-| `FLUX_PREVIEW_KEYS` | For `page`: buttons that reach a game, such as `right,right` |
+| `FLUX_PREVIEW_ONLY` | One scenario: `page`, `disc`, `download`, `blades`, `prism` or `covers` |
+| `FLUX_PREVIEW_KEYS` | For `page` and `covers`: buttons that reach a game, such as `right,right` |
 | `FLUX_PREVIEW_UPDATE` | For `page`: also download a title update and use it |
 
 The preview has no anti-aliasing and draws at 1080p. The console draws 1280x720
@@ -120,6 +121,9 @@ the CPU driver.
   `ftp_port` above 1023. It has no real drives, so nothing is shared.
 - A socket with nothing to read can report "os error 0" instead of
   "would block". Do not depend on that error's kind.
+- Outgoing connections work, to the PC's network address. Setting a socket
+  timeout fails, so `http.rs` gives up there; to try a download, ignore those
+  two errors in a throwaway build.
 
 ## The console
 

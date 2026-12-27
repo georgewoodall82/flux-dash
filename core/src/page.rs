@@ -50,6 +50,9 @@ pub fn choices(model: &Model, index: usize) -> Vec<Choice> {
     let favourite = model.config.is_favourite(&game.key());
     list.push(choice(Icon::Star, if favourite { "Unfavourite" } else { "Favourite" }, Action::ToggleFavourite(index)));
     list.push(choice(Icon::File, "Rename", Action::Rename(index)));
+    if published(game).is_some() {
+        list.push(choice(Icon::Grid, "Cover", Action::ChooseCover(index)));
+    }
     // Updates are for this console's games.
     if published(game).is_some() && game.category != Category::Originals {
         list.push(choice(Icon::Refresh, "Updates", Action::Updates(index)));

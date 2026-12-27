@@ -141,16 +141,57 @@ pub fn removable(game: &Game, volumes: &[Volume], chosen: &[String], home: &Path
     (inside(folder) && !kept).then(|| vec![folder.to_path_buf()])
 }
 
+/// Where covers picked by hand are kept, under `Covers`.
+pub const CHOSEN: &str = "Chosen";
+
+/// The name a game's picked cover is saved under: its title id and which copy
+/// of the title this is, as two games may share an id.
+pub fn chosen_stem(game: &Game) -> String {
+    let hash = game.key().bytes().fold(0x811c_9dc5_u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+    format!("{:08X}-{hash:08x}", game.title_id.unwrap_or(0))
+}
+
+/// The cover `game` would be given by a scan now.
+pub fn cover_of(home: &Path, game: &Game) -> Option<PathBuf> {
+    let scanner = Scanner::new(home);
+    let own = || {
+        let folder = game.path.parent().filter(|_| game.kind != LaunchKind::Package && game.volume != DISC_VOLUME)?;
+        own_cover(&list(folder).ok()?)
+    };
+    scanner.chosen_cover(game).or_else(own).or_else(|| scanner.shared_cover(&game.name, game.title_id))
+}
+
+/// A cover in a game's own folder, which holds `entries`.
+fn own_cover(entries: &[(String, PathBuf, bool)]) -> Option<PathBuf> {
+    ["cover.jpg", "cover.png", "folder.jpg", "folder.png"].iter().find_map(|file| find(entries, file)).map(|e| e.1.clone())
+}
+
 pub struct Scanner {
     /// Pictures in the dashboard's `Covers` folder.
     covers: Vec<(String, PathBuf, bool)>,
+    /// Those picked by hand.
+    chosen: Vec<(String, PathBuf, bool)>,
     games: Vec<Game>,
 }
 
 impl Scanner {
     pub fn new(home: &Path) -> Self {
         let covers = list(&home.join("Covers")).unwrap_or_default();
-        Self { covers, games: Vec::new() }
+        let chosen = list(&home.join("Covers").join(CHOSEN)).unwrap_or_default();
+        Self { covers, chosen, games: Vec::new() }
+    }
+
+    /// The picture picked for `game`, if one was.
+    fn chosen_cover(&self, game: &Game) -> Option<PathBuf> {
+        let wanted = chosen_stem(game);
+        self.chosen.iter().find(|(file, _, is_dir)| !is_dir && is_picture(file) && stem(file).eq_ignore_ascii_case(&wanted)).map(|(_, path, _)| path.clone())
+    }
+
+    fn add(&mut self, mut game: Game) {
+        if let Some(path) = self.chosen_cover(&game) {
+            game.cover = Some(path);
+        }
+        self.games.push(game);
     }
 
     /// A picture in `Covers` named after the title id or the game.
@@ -202,12 +243,8 @@ impl Scanner {
             _ => (formats::xex_title_id(&header), None, category.unwrap_or(Category::Xbox360)),
         };
         let name = title.unwrap_or_else(|| name.to_string());
-        let cover = ["cover.jpg", "cover.png", "folder.jpg", "folder.png"]
-            .iter()
-            .find_map(|file| find(&entries, file))
-            .map(|e| e.1.clone())
-            .or_else(|| self.shared_cover(&name, title_id));
-        self.games.push(Game { name, path, kind, category, title_id, cover, thumbnail: None, volume: volume.name.clone() });
+        let cover = own_cover(&entries).or_else(|| self.shared_cover(&name, title_id));
+        self.add(Game { name, path, kind, category, title_id, cover, thumbnail: None, volume: volume.name.clone() });
     }
 
     fn package(&mut self, volume: &Volume, path: &Path, category: Option<Category>) {
@@ -227,7 +264,7 @@ impl Scanner {
         let name = if header.title.is_empty() { file } else { header.title };
         let title_id = Some(header.title_id);
         let cover = self.shared_cover(&name, title_id);
-        self.games.push(Game {
+        self.add(Game {
             name,
             path: path.to_path_buf(),
             kind: LaunchKind::Package,
@@ -319,6 +356,35 @@ mod tests {
         let path = root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_picked_cover_is_for_one_copy_of_a_title() {
+        let root = std::env::temp_dir().join(format!("flux-picked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write(&root, "Games/First/default.xex", &xex(7));
+        write(&root, "Games/First/cover.jpg", b"own");
+        write(&root, "Games/Second/default.xex", &xex(7));
+        write(&root, "Covers/00000007.jpg", b"shared");
+        let volume = Volume { name: "Test".into(), root: root.clone(), total: 0, free: 0 };
+        let scan = || {
+            let mut scanner = Scanner::new(&root);
+            scanner.volume(&volume, &[]);
+            scanner.finish()
+        };
+        let games = scan();
+        let first = games[0].cover.clone();
+        assert_eq!(first, Some(root.join("Games/First/cover.jpg")));
+        // Picked over the one in its own folder, and the other copy keeps its.
+        let picked = root.join("Covers").join(CHOSEN).join(format!("{}.jpg", chosen_stem(&games[0])));
+        write(&root, picked.strip_prefix(&root).unwrap().to_str().unwrap(), b"picked");
+        let after = scan();
+        assert_eq!(after[0].cover, Some(picked.clone()));
+        assert_eq!(after[1].cover, Some(root.join("Covers/00000007.jpg")));
+        assert_eq!(cover_of(&root, &after[0]), Some(picked.clone()));
+        fs::remove_file(&picked).unwrap();
+        assert_eq!(cover_of(&root, &after[0]), first);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

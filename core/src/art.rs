@@ -36,6 +36,8 @@ const MAX_HEIGHT: u32 = 480;
 const FILE_KEY: &str = "file:";
 /// The same, for a picture to be drawn as large as the screen.
 const WIDE_KEY: &str = "wide:";
+/// Marks a picture that is only in memory.
+const HELD_KEY: &str = "held:";
 /// The largest a picture is kept, unless it is to fill the screen.
 const LIMIT: [u32; 2] = [MAX_WIDTH, MAX_HEIGHT];
 const WIDE_LIMIT: [u32; 2] = [1024, 576];
@@ -162,6 +164,8 @@ pub struct Art {
     workers: [Option<fn()>; LOADERS],
     /// Where covers are saved ready for loading.
     cache: Option<PathBuf>,
+    /// The files of pictures that are only in memory.
+    held: HashMap<String, Vec<u8>>,
     /// Pictures taken in so far.
     loaded: usize,
     /// What games are about, and pictures from them.
@@ -509,6 +513,29 @@ impl Art {
         self.wide(path).is_some() || matches!(self.entries.get(&format!("{WIDE_KEY}{}", path.to_string_lossy())), Some(Entry::Missing))
     }
 
+    /// Keeps a picture that has no file, to be shown with [`held`](Self::held).
+    pub fn hold(&mut self, name: &str, bytes: Vec<u8>) {
+        self.held.insert(format!("{HELD_KEY}{name}"), bytes);
+    }
+
+    pub fn held(&mut self, name: &str) -> Option<Picture> {
+        let key = format!("{HELD_KEY}{name}");
+        if !self.held.contains_key(&key) {
+            return None;
+        }
+        self.wanted(key, usize::MAX, true)
+    }
+
+    /// Lets go of all of those.
+    pub fn release_held(&mut self, store: &mut dyn TextureStore) {
+        if self.held.is_empty() {
+            return;
+        }
+        for key in std::mem::take(&mut self.held).into_keys() {
+            self.forget(&key, store);
+        }
+    }
+
     fn wanted(&mut self, key: String, index: usize, large: bool) -> Option<Picture> {
         match self.entries.get_mut(&key) {
             Some(Entry::Ready { picture, used, full, asked }) => {
@@ -615,6 +642,7 @@ impl Art {
         let limit = if wide.is_some() { WIDE_LIMIT } else { LIMIT };
         let source = match wide.or_else(|| key.strip_prefix(FILE_KEY)) {
             Some(path) => Some(Source::File(PathBuf::from(path))),
+            None if key.starts_with(HELD_KEY) => self.held.get(&key).cloned().map(Source::Bytes),
             None => games.get(index).filter(|game| game.key() == key).and_then(|game| match &game.cover {
                 Some(path) => Some(Source::File(path.clone())),
                 None => game.thumbnail.clone().map(Source::Bytes),

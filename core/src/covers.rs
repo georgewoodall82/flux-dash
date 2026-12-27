@@ -15,7 +15,7 @@ use crate::details;
 use crate::http;
 
 /// The most a cover or a list of covers may weigh.
-const LIMIT: usize = 4 << 20;
+pub(crate) const LIMIT: usize = 4 << 20;
 /// Wraps tried from one list before giving up on it.
 const TRIES: usize = 3;
 /// Games in a row that could not be reached before the run is given up.
@@ -85,7 +85,7 @@ pub enum Event {
 }
 
 /// The file ending of the picture `bytes` hold.
-fn picture_type(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn picture_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         Some("jpg")
     } else if bytes.starts_with(b"\x89PNG") {
@@ -153,28 +153,81 @@ pub(crate) fn objects(mut text: &str) -> Vec<Vec<(String, String)>> {
     list
 }
 
-/// The addresses of the wraps in XboxUnity's list, the best first: official
-/// ones, then by rating.
-fn wraps(list: &str) -> Vec<String> {
-    let mut found: Vec<(bool, f32, String)> = objects(list)
+/// One of XboxUnity's covers for a title: back, spine and front.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wrap {
+    pub url: String,
+    /// A small picture of its front.
+    pub front: String,
+    /// The cover the game was sold in, rather than one someone made.
+    pub official: bool,
+    /// Out of 5, or 0 where no one has rated it.
+    pub rating: f32,
+    /// The year it was sent in.
+    pub year: String,
+    pub size: u64,
+}
+
+/// XboxUnity's list, the best first: official ones, then by rating, and as it
+/// gave them after that, which is the oldest first. The same file sent in
+/// twice is listed once.
+fn wraps(list: &str) -> Vec<Wrap> {
+    let mut found: Vec<Wrap> = objects(list)
         .into_iter()
         .filter_map(|fields| {
             let field = |name: &str| fields.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
-            let rating = field("rating").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-            Some((field("official") == Some("true"), rating, field("url")?.to_string()))
+            Some(Wrap {
+                url: field("url")?.to_string(),
+                front: field("front").unwrap_or_default().to_string(),
+                official: field("official") == Some("true"),
+                rating: field("rating").and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                year: field("uploaddate").and_then(|date| date.get(..4)).unwrap_or_default().to_string(),
+                size: field("filesize").and_then(|v| v.parse().ok()).unwrap_or(0),
+            })
         })
         .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
-    found.into_iter().map(|entry| entry.2).collect()
+    found.sort_by(|a, b| b.official.cmp(&a.official).then(b.rating.total_cmp(&a.rating)));
+    let mut sizes = std::collections::HashSet::new();
+    found.retain(|wrap| wrap.size == 0 || sizes.insert(wrap.size));
+    found
+}
+
+/// What XboxUnity has for `title_id`.
+pub fn list(unity: &str, title_id: u32) -> Result<Vec<Wrap>, String> {
+    match http::get(&format!("{unity}/api/Covers/{title_id:08X}"), LIMIT) {
+        Ok(answer) if answer.status == 200 => Ok(wraps(&String::from_utf8_lossy(&answer.body))),
+        Ok(answer) => Err(format!("XboxUnity gave status {}", answer.status)),
+        Err(error) => Err(format!("XboxUnity: {error}")),
+    }
+}
+
+/// Puts `bytes`, a picture, in `dir` as `stem`, in place of any there. It is
+/// put in place whole: a game may be started while this runs.
+pub(crate) fn put(dir: &Path, stem: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let kind = picture_type(bytes).ok_or_else(|| std::io::Error::other("not a picture"))?;
+    fs::create_dir_all(dir)?;
+    let part = dir.join(format!("{stem}.part"));
+    fs::write(&part, bytes)?;
+    remove(dir, stem);
+    let path = dir.join(format!("{stem}.{kind}"));
+    fs::rename(&part, &path)?;
+    Ok(path)
+}
+
+/// Takes away the pictures called `stem` in `dir`.
+pub(crate) fn remove(dir: &Path, stem: &str) {
+    for kind in ["jpg", "png"] {
+        let _ = fs::remove_file(dir.join(format!("{stem}.{kind}")));
+    }
 }
 
 /// Looks for the cover of `title_id`.
 pub fn fetch(sources: &Sources, title_id: u32) -> Found {
     let mut unity_down = None;
-    match http::get(&format!("{}/api/Covers/{title_id:08X}", sources.unity), LIMIT) {
-        Ok(list) if list.status == 200 => {
-            for url in wraps(&String::from_utf8_lossy(&list.body)).iter().take(TRIES) {
-                match http::get(url, LIMIT) {
+    match list(&sources.unity, title_id) {
+        Ok(wraps) => {
+            for wrap in wraps.iter().take(TRIES) {
+                match http::get(&wrap.url, LIMIT) {
                     Ok(picture) if picture.status == 200 && picture_type(&picture.body).is_some() => {
                         return Found::Picture { bytes: picture.body, again: false };
                     }
@@ -183,8 +236,7 @@ pub fn fetch(sources: &Sources, title_id: u32) -> Found {
                 }
             }
         }
-        Ok(list) => unity_down = Some(format!("XboxUnity gave status {}", list.status)),
-        Err(error) => unity_down = Some(format!("XboxUnity: {error}")),
+        Err(why) => unity_down = Some(why),
     }
 
     let front = format!("{}/content/images/66acd000-77fe-1000-9115-d802{title_id:08x}/1033/boxartlg.jpg", sources.store);
@@ -231,12 +283,10 @@ pub fn forget_misses(dir: &Path) {
 fn keep(dir: &Path, title_id: u32, found: &Found) -> std::io::Result<Option<PathBuf>> {
     match found {
         Found::Picture { bytes, again } => {
-            let Some(kind) = picture_type(bytes) else { return Ok(None) };
-            let path = dir.join(format!("{title_id:08X}.{kind}"));
-            // Put in place whole: a game may be started while this runs.
-            let part = dir.join(format!("{title_id:08X}.part"));
-            fs::write(&part, bytes)?;
-            fs::rename(&part, &path)?;
+            if picture_type(bytes).is_none() {
+                return Ok(None);
+            }
+            let path = put(dir, &format!("{title_id:08X}"), bytes)?;
             if *again {
                 fs::write(marker(dir, title_id, RETRY), b"")?;
             } else {
@@ -394,7 +444,11 @@ mod tests {
         let list = r#"[{"titleid":"1","official":false,"url":"http:\/\/a\/1","rating":"5","filesize":10},
             {"official":true,"url":"http:\/\/a\/2","rating":"0"},
             {"official":false,"url":"http:\/\/a\/3","rating":"9"}]"#;
-        assert_eq!(wraps(list), ["http://a/2", "http://a/3", "http://a/1"]);
+        let urls = |list| wraps(list).into_iter().map(|wrap| wrap.url).collect::<Vec<_>>();
+        assert_eq!(urls(list), ["http://a/2", "http://a/3", "http://a/1"]);
+        // The same file twice is one cover.
+        let twice = r#"[{"url":"a","filesize":"7","uploaddate":"2011-02-22 00:00:00","rating":null},{"url":"b","filesize":"7"}]"#;
+        assert_eq!(wraps(twice), [Wrap { url: "a".into(), front: String::new(), official: false, rating: 0.0, year: "2011".into(), size: 7 }]);
         assert!(wraps("[]").is_empty());
         assert!(wraps("<html>\"oops").is_empty());
     }

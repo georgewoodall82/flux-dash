@@ -4,6 +4,7 @@
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
+use flux_core::app::Overlay;
 use flux_core::input::{PadState, pad};
 use flux_core::avatar::{self, Puppet};
 use flux_core::idle::{self, Clip};
@@ -191,6 +192,61 @@ fn main() {
         preview.shot("disc-home-last");
         return;
     }
+    // `FLUX_PREVIEW_ONLY=covers`, with `FLUX_PREVIEW_ONLINE`, picks another
+    // cover for the game `FLUX_PREVIEW_KEYS` reaches, then puts it back.
+    if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "covers") {
+        preview.settle();
+        while preview.app.model.downloading.is_some() {
+            preview.frame(0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for key in std::env::var("FLUX_PREVIEW_KEYS").unwrap_or_default().split(',') {
+            match key {
+                "right" => preview.press(&[pad::RIGHT]),
+                "left" => preview.press(&[pad::LEFT]),
+                _ => {}
+            }
+        }
+        // Until the pictures on the screen have arrived.
+        let wait = |preview: &mut Preview| {
+            for _ in 0..6000 {
+                preview.frame(0);
+                let Some(Overlay::Covers(picker)) = preview.app.model.overlays.last() else { break };
+                let shown = picker.fronts.iter().skip(picker.first()).take(12);
+                if picker.list.is_some() && shown.clone().all(Option::is_some) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            preview.settle();
+        };
+        let open = |preview: &mut Preview| {
+            preview.press(&[pad::RIGHT, pad::RIGHT, pad::RIGHT, pad::A]);
+            wait(preview);
+        };
+        preview.press(&[pad::Y]);
+        preview.shot("covers-page");
+        open(&mut preview);
+        preview.shot("covers");
+        preview.press(&[pad::RIGHT]);
+        preview.shot("covers-second");
+        preview.press(&[pad::DOWN, pad::DOWN]);
+        wait(&mut preview);
+        preview.shot("covers-further");
+        // Back to the first page, and take the third.
+        preview.press(&[pad::UP, pad::UP, pad::RIGHT, pad::A]);
+        while matches!(preview.app.model.overlays.last(), Some(Overlay::Covers(_))) {
+            preview.frame(0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        preview.shot("covers-picked");
+        preview.press(&[pad::A]);
+        wait(&mut preview);
+        preview.shot("covers-again");
+        preview.press(&[pad::X]);
+        preview.shot("covers-usual");
+        return;
+    }
     // `FLUX_PREVIEW_ONLY=page` presses the buttons in `FLUX_PREVIEW_KEYS` to
     // reach a game, then pictures its page as it opens, what its buttons lead
     // to, and as it closes.
@@ -238,7 +294,7 @@ fn main() {
         }
         preview.press(&[pad::A]);
         preview.shot("page-rename");
-        preview.press(&[pad::B, pad::RIGHT, pad::A]);
+        preview.press(&[pad::B, pad::RIGHT, pad::RIGHT, pad::A]);
         while preview.app.model.updates.as_ref().is_some_and(|updates| updates.offered.is_none()) {
             preview.frame(0);
             std::thread::sleep(std::time::Duration::from_millis(10));

@@ -70,6 +70,12 @@ another folder on every drive, add a line such as `scan=MyGames` to
 game's folder, or a picture named after the title ID or the game in a `Covers`
 folder beside the dashboard. Aurora's `.asset` covers are not read.
 
+**Choosing a cover:** **Cover** on a game's page shows the front of every cover
+XboxUnity has for it: official ones first, then by rating, then the oldest. A
+takes one, which is saved in `Covers/Chosen` for that game alone and is used
+ahead of any other; X goes back to the usual one. It helps where two releases
+share a title ID, as Red Dead Redemption and Undead Nightmare do.
+
 **Downloads:** at each start Flux fetches what any Xbox game is missing, one
 title after another, with a card at the top of the screen showing how many are
 done and left. Covers go into that `Covers` folder, named after the title ID.

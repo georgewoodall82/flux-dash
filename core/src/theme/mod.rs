@@ -16,6 +16,7 @@ use crate::canvas::{BoxFace, Canvas, Card, Color, Rect};
 use crate::config::ThemeKind;
 use crate::files::{self, FileManager};
 use crate::library::{Category, Game};
+use crate::picker::{self, Picker};
 
 struct Accent {
     name: &'static str,
@@ -937,7 +938,73 @@ fn keyboard_window(canvas: &mut Canvas, model: &Model, naming: &Naming) {
     legend(canvas, rect.x + 30.0, rect.bottom() - 30.0, skin.ink, &[(Key::A, "Type"), (Key::X, "Delete"), (Key::Y, "Space"), (Key::Start, "Done"), (Key::B, "Cancel")]);
 }
 
-pub fn draw_overlays(canvas: &mut Canvas, model: &Model) {
+/// The covers there are for a game, as pictures of their fronts.
+fn cover_window(canvas: &mut Canvas, art: &mut Art, model: &Model, picker: &Picker) {
+    let palette = colours(model);
+    let skin = skin(model);
+    let rect = Rect::new(60.0, 36.0, 1160.0, 648.0);
+    window(canvas, rect, &format!("Cover for {}", picker.name), palette, skin);
+    let wraps = picker.wraps();
+    let said = match &picker.list {
+        None => Some("Asking XboxUnity…".to_string()),
+        Some(Err(why)) => Some(format!("The list could not be had: {why}")),
+        Some(Ok(wraps)) => wraps.is_empty().then(|| "XboxUnity has no covers for this game".to_string()),
+    };
+    if let Some(said) = said {
+        let said = canvas.fit(Face::Body, &said, rect.w - 80.0);
+        canvas.text_center(rect.cx(), rect.y + 300.0, Face::Body, skin.dim, &said);
+    }
+    let (across, down) = (160.0, 218.0);
+    let left = rect.cx() - (picker::COLUMNS as f32 * (across + 22.0) - 22.0) / 2.0;
+    for (place, (at, wrap)) in wraps.iter().enumerate().skip(picker.first()).take(picker::COLUMNS * picker::ROWS).enumerate() {
+        let tile = Rect::new(left + (place % picker::COLUMNS) as f32 * (across + 22.0), rect.y + 86.0 + (place / picker::COLUMNS) as f32 * 262.0, across, down);
+        let chosen = at == picker.at;
+        if chosen {
+            canvas.shadow(tile.offset(0.0, 8.0), 10.0, 24.0, 0.45);
+            canvas.round_rect(Rect::new(tile.x - 5.0, tile.y - 5.0, tile.w + 10.0, tile.h + 10.0), 11.0, palette.base);
+        }
+        match art.held(&wrap.front) {
+            Some(picture) => {
+                let texture = picture.sized(tile.w * canvas.scale(), tile.h * canvas.scale());
+                canvas.rounded_image(tile, 7.0, texture, [0.0, 0.0, 1.0, 1.0], Color::WHITE);
+            }
+            None => {
+                canvas.round_rect(tile, 7.0, skin.ink.alpha(0.10));
+                let coming = picker.fronts.get(at) != Some(&Some(false));
+                canvas.text_center(tile.cx(), tile.cy() - 10.0, Face::Small, skin.dim, if coming { "Loading…" } else { "No picture" });
+            }
+        }
+        if picker.current == Some(wrap.size) {
+            let badge = Rect::new(tile.x + 8.0, tile.y + 8.0, canvas.measure(Face::Label, "IN USE") + 20.0, 26.0);
+            canvas.round_rect(badge, 13.0, Color::rgb(0x0b0d12).alpha(0.88));
+            canvas.text(badge.x + 10.0, badge.y + 3.0, Face::Label, Color::WHITE, "IN USE");
+        }
+        if picker.saving && chosen {
+            canvas.round_rect(tile, 7.0, Color::BLACK.alpha(0.66));
+            canvas.text_center(tile.cx(), tile.cy() - 10.0, Face::Small, Color::WHITE, "Downloading…");
+        }
+        let kind = if wrap.official { "Official" } else { "Custom" };
+        let ink = if chosen { skin.ink } else { skin.dim };
+        let under = tile.bottom() + 9.0;
+        let after = tile.x + 2.0 + canvas.text(tile.x + 2.0, under, Face::Small, ink, kind);
+        if wrap.rating > 0.0 {
+            canvas.icon(Icon::Star, after + 18.0, under + 10.0, 15.0, Color::rgb(0xe0a40c));
+            canvas.text(after + 29.0, under, Face::Small, ink, &format!("{:.0}", wrap.rating));
+        }
+        canvas.text_right(tile.right() - 2.0, under, Face::Small, skin.dim, &wrap.year);
+    }
+    let mut hints = vec![(Key::B, "Back")];
+    if picker.picked {
+        hints.insert(0, (Key::X, "Usual cover"));
+    }
+    if !wraps.is_empty() {
+        hints.insert(0, (Key::A, "Use"));
+        canvas.text_right(rect.right() - 28.0, rect.bottom() - 39.0, Face::Small, skin.dim, &format!("{} of {}", picker.at + 1, wraps.len()));
+    }
+    legend(canvas, rect.x + 28.0, rect.bottom() - 28.0, skin.ink, &hints);
+}
+
+pub fn draw_overlays(canvas: &mut Canvas, art: &mut Art, model: &Model) {
     // Only the topmost window and what it was opened from are drawn.
     for (depth, overlay) in model.overlays.iter().enumerate() {
         let top = depth + 1 == model.overlays.len();
@@ -955,6 +1022,7 @@ pub fn draw_overlays(canvas: &mut Canvas, model: &Model) {
             Overlay::SystemInfo => system_window(canvas, model),
             Overlay::Copy(job) => copy_window(canvas, model, job),
             Overlay::Keyboard(naming) => keyboard_window(canvas, model, naming),
+            Overlay::Covers(picker) => cover_window(canvas, art, model, picker),
             // Drawn with the art it needs, before the windows over it.
             Overlay::Page(_) => {}
         }

@@ -13,6 +13,7 @@ pub mod covers;
 pub mod details;
 pub mod keyboard;
 pub mod page;
+pub mod picker;
 pub mod updates;
 pub mod disc;
 pub mod files;

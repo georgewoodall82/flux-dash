@@ -16,7 +16,7 @@ use crate::assets::{Assets, Icon};
 use crate::canvas::Canvas;
 use crate::card_art::CardArt;
 use crate::config::{BESIDE_FLUX, GameList, BoxStyle, Config, ThemeKind};
-use crate::covers::{self, Downloader, Folders, Want};
+use crate::covers::{self, Downloader, Folders, Want, Wrap};
 use crate::details;
 use crate::files::{self, FileManager};
 use crate::input::{Button, Input, PadState};
@@ -26,6 +26,7 @@ use crate::ftp;
 use crate::keyboard::{Keyboard, Typed};
 use crate::library::{self, Category, DISC_VOLUME, Game, Scanner};
 use crate::page::{self, Page};
+use crate::picker::{self, Picker, Press};
 use crate::updates::{self, Held, Offer, Places};
 use crate::avatar::Actor;
 use crate::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Volume};
@@ -125,6 +126,8 @@ pub enum Action {
     Eject,
     Rename(usize),
     Updates(usize),
+    /// Shows the covers there are for a game.
+    ChooseCover(usize),
     /// Takes the update in this file into use, or none.
     UseUpdate(Option<String>),
     DeleteUpdate(String),
@@ -170,6 +173,7 @@ pub enum Overlay {
     Copy(files::CopyJob),
     Page(Page),
     Keyboard(Naming),
+    Covers(Picker),
 }
 
 /// A game being given a name.
@@ -567,6 +571,12 @@ pub struct App<P: Platform> {
     fetching_update: Option<Receiver<updates::Answer>>,
     /// An update being moved into or out of use.
     changing: Option<Receiver<updates::Answer>>,
+    /// XboxUnity's covers for the title last looked at.
+    listed: Option<(u32, Vec<Wrap>)>,
+    /// A picked cover on its way, and the game it is for.
+    choosing: Option<(String, Receiver<Result<PathBuf, String>>)>,
+    /// A game whose cover has just become another.
+    changed_cover: Option<String>,
     changing_since: Instant,
     deleting_update: bool,
     deleting: Option<Receiver<Result<String, String>>>,
@@ -628,7 +638,7 @@ impl<P: Platform> App<P> {
             busy: None,
         };
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
-        let mut app = Self { smoothed: false, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, changing: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
+        let mut app = Self { smoothed: false, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
         app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
         app.rescan();
         if app.model.config.ftp {
@@ -791,11 +801,12 @@ impl<P: Platform> App<P> {
             return;
         }
         let home = self.platform.home_dir();
-        let cover = disc.title_id.and_then(|id| ["jpg", "png"].iter().map(|kind| home.join("Covers").join(format!("{id:08X}.{kind}"))).find(|path| path.is_file()));
         let name = disc.name.or_else(|| details::title(&home.join("Details"), disc.title_id?)).unwrap_or_else(|| "Game Disc".into());
         let category = if disc.kind == LaunchKind::Xbe { Category::Originals } else { Category::Xbox360 };
         self.model.disc = Some(InDrive { at: self.model.games.len(), added: true });
-        self.model.games.push(Game { name, path: disc.path, kind: disc.kind, category, title_id: disc.title_id, cover, thumbnail: disc.thumbnail, volume: DISC_VOLUME.into() });
+        let mut game = Game { name, path: disc.path, kind: disc.kind, category, title_id: disc.title_id, cover: None, thumbnail: disc.thumbnail, volume: DISC_VOLUME.into() };
+        game.cover = library::cover_of(&home, &game);
+        self.model.games.push(game);
         self.apply_names();
         if self.downloads.is_some() {
             self.fetch_again = true;
@@ -906,6 +917,110 @@ impl<P: Platform> App<P> {
                 true
             }
         }
+    }
+
+    /// Opens the screen of covers for the game at `index`.
+    fn show_covers(&mut self, index: usize) {
+        let Some(game) = self.model.games.get(index) else { return };
+        let Some(title_id) = page::published(game) else { return };
+        let mut picker = Picker::new(game.key(), game.name.clone(), title_id);
+        picker.current = game.cover.as_ref().and_then(|path| fs::metadata(path).ok()).map(|file| file.len());
+        picker.picked = game.cover.as_deref().and_then(Path::parent).is_some_and(|folder| folder.ends_with(library::CHOSEN));
+        if self.platform.online() {
+            // A list already had for this title is not asked for again.
+            let known = self.listed.as_ref().filter(|(id, _)| *id == title_id).map(|(_, list)| list.clone());
+            picker.start(covers::Sources::default().unity, known, self.platform.worker());
+        } else {
+            picker.list = Some(Err("no network".to_string()));
+        }
+        self.model.overlays.push(Overlay::Covers(picker));
+    }
+
+    /// Downloads the cover chosen on that screen for its game.
+    fn use_cover(&mut self) {
+        let Some(Overlay::Covers(picker)) = self.model.overlays.last_mut() else { return };
+        let Some(wrap) = picker.wraps().get(picker.at) else { return };
+        let Some(game) = self.model.games.iter().find(|game| game.key() == picker.key) else { return };
+        let folder = self.platform.home_dir().join("Covers").join(library::CHOSEN);
+        let done = picker::save(wrap.url.clone(), folder, library::chosen_stem(game), self.platform.worker());
+        picker.saving = done.is_some();
+        self.choosing = done.map(|done| (picker.key.clone(), done));
+    }
+
+    /// Forgets the cover picked for the game on that screen.
+    fn usual_cover(&mut self) {
+        let Some(Overlay::Covers(picker)) = self.model.overlays.pop() else { return };
+        let home = self.platform.home_dir();
+        let Some(game) = self.model.games.iter_mut().find(|game| game.key() == picker.key) else { return };
+        covers::remove(&home.join("Covers").join(library::CHOSEN), &library::chosen_stem(game));
+        game.cover = library::cover_of(&home, game);
+        self.changed_cover = Some(picker.key);
+        self.model.show("Back to the usual cover");
+        self.fetch_missing();
+    }
+
+    /// Takes in what the screen of covers is waiting for. True when the screen
+    /// changed.
+    fn take_covers(&mut self, store: &mut dyn TextureStore) -> bool {
+        let mut changed = false;
+        let open = self.model.overlays.iter_mut().find_map(|overlay| match overlay {
+            Overlay::Covers(picker) => Some(picker),
+            _ => None,
+        });
+        match open {
+            Some(picker) => {
+                while let Some(answer) = picker.poll() {
+                    changed = true;
+                    match answer {
+                        picker::Answer::Listed(Ok(list)) => self.listed = Some((picker.title_id, list)),
+                        picker::Answer::Listed(Err(why)) => self.platform.note(&format!("covers {:08X}: {why}", picker.title_id)),
+                        picker::Answer::Front(at, Some(bytes)) => {
+                            if let Some(wrap) = picker.wraps().get(at) {
+                                self.art.hold(&wrap.front, bytes);
+                            }
+                        }
+                        picker::Answer::Front(_, None) => {}
+                    }
+                }
+            }
+            None => self.art.release_held(store),
+        }
+        if let Some((key, done)) = &self.choosing
+            && let Ok(result) = done.try_recv()
+        {
+            let key = key.clone();
+            self.choosing = None;
+            changed = true;
+            match result {
+                Ok(path) => {
+                    self.platform.note(&format!("cover picked: {}", path.display()));
+                    if let Some(game) = self.model.games.iter_mut().find(|game| game.key() == key) {
+                        game.cover = Some(path);
+                        self.changed_cover = Some(key.clone());
+                    }
+                    if matches!(self.model.overlays.last(), Some(Overlay::Covers(picker)) if picker.key == key) {
+                        self.model.overlays.pop();
+                    }
+                    self.model.show("Cover changed");
+                }
+                Err(why) => {
+                    self.platform.note(&format!("cover not picked: {why}"));
+                    if let Some(Overlay::Covers(picker)) = self.model.overlays.last_mut() {
+                        picker.saving = false;
+                    }
+                    self.model.show("The cover could not be downloaded");
+                }
+            }
+        }
+        // A game whose cover is another one now has it loaded afresh.
+        if let Some(key) = self.changed_cover.take() {
+            self.art.forget(&key, store);
+            if let Some(path) = self.model.games.iter().find(|game| game.key() == key).and_then(|game| game.cover.clone()) {
+                self.art.prepare_cover(key, path);
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// Closes the pages of the games from `at` on, and what is over them.
@@ -1307,6 +1422,7 @@ impl<P: Platform> App<P> {
             }
             Action::Delete(index) => self.delete(index),
             Action::Updates(index) => self.show_updates(index),
+            Action::ChooseCover(index) => self.show_covers(index),
             Action::UseUpdate(file) => self.use_update(file),
             Action::StepUpdateDrive(by) => self.step_update_drive(by),
             Action::DeleteUpdate(file) => self.delete_update(file),
@@ -1483,6 +1599,7 @@ impl<P: Platform> App<P> {
             Some(Overlay::Files(manager)) => (manager.cursor, manager.dir.clone()),
             Some(Overlay::Page(page)) => (page.at, None),
             Some(Overlay::Keyboard(naming)) => (naming.keys.row * 16 + naming.keys.column, None),
+            Some(Overlay::Covers(picker)) => (picker.at, None),
             _ => (0, None),
         };
         Place { overlays: model.overlays.len(), selected, folder, channel, inside, card }
@@ -1514,6 +1631,15 @@ impl<P: Platform> App<P> {
                         Typing::FtpPassword => self.set_ftp_password(&text),
                     }
                 }
+            }
+            return true;
+        }
+        if let Some(Overlay::Covers(picker)) = self.model.overlays.last_mut() {
+            match picker.press(button) {
+                Press::Nothing => return false,
+                Press::Close => drop(self.model.overlays.pop()),
+                Press::Use => self.use_cover(),
+                Press::Usual => self.usual_cover(),
             }
             return true;
         }
@@ -1578,7 +1704,7 @@ impl<P: Platform> App<P> {
             Some(Overlay::Files(manager)) => manager.press(button),
             Some(Overlay::SystemInfo) => matches!(button, Button::A | Button::B | Button::Start).then_some(Action::Back),
             // Both are seen to above.
-            Some(Overlay::Page(_) | Overlay::Keyboard(_)) => None,
+            Some(Overlay::Page(_) | Overlay::Keyboard(_) | Overlay::Covers(_)) => None,
             Some(Overlay::Copy(job)) => {
                 if button == Button::B {
                     job.cancel();
@@ -1656,6 +1782,9 @@ impl<P: Platform> App<P> {
             redraw = Redraw::Yes;
         }
         if self.take_downloads(store) {
+            redraw = Redraw::Yes;
+        }
+        if self.take_covers(store) {
             redraw = Redraw::Yes;
         }
         self.time_loading();
@@ -1765,11 +1894,11 @@ impl<P: Platform> App<P> {
             Some(page) => theme::page::draw(&mut canvas, &mut self.art, &self.model, page),
             None => theme::draw_downloads(&mut canvas, &self.model),
         }
-        theme::draw_overlays(&mut canvas, &self.model);
+        theme::draw_overlays(&mut canvas, &mut self.art, &self.model);
     }
 
     /// True while drives, pictures or files are still being worked on.
     pub fn is_busy(&self) -> bool {
-        self.model.scanning.is_some() || self.art.is_loading() || self.model.busy.is_some() || matches!(self.model.overlays.last(), Some(Overlay::Copy(_)))
+        self.model.scanning.is_some() || self.art.is_loading() || self.choosing.is_some() || self.model.busy.is_some() || matches!(self.model.overlays.last(), Some(Overlay::Copy(_)))
     }
 }
