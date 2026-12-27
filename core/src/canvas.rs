@@ -679,6 +679,58 @@ impl<'a> Canvas<'a> {
         self.flush(None);
     }
 
+    /// The part `uv` of `texture` (left, top, right, bottom) over `rect` with
+    /// its corners rounded off and its edge smooth.
+    pub fn rounded_image(&mut self, rect: Rect, radius: f32, texture: TextureId, uv: [f32; 4], tint: Color) {
+        let at = |x: f32, y: f32| [uv[0] + (uv[2] - uv[0]) * (x - rect.x) / rect.w, uv[1] + (uv[3] - uv[1]) * (y - rect.y) / rect.h];
+        let [u, v] = at(rect.cx(), rect.cy());
+        let center = self.vertex(rect.cx(), rect.cy(), u, v, tint);
+        let around: Vec<u32> = Self::outline_corners(rect, [radius; 4], 5)
+            .iter()
+            .map(|&([x, y], _)| {
+                let [u, v] = at(x, y);
+                self.vertex(x, y, u, v, tint)
+            })
+            .collect();
+        for i in 0..around.len() {
+            self.triangles.push([center, around[i], around[(i + 1) % around.len()]]);
+        }
+        if !self.smoothed {
+            self.feather(&around);
+        }
+        self.flush(Some(texture));
+    }
+
+    /// A ring from `hole` out to `radius`, smooth outside: a disc. With a
+    /// texture, the part `uv` of it (left, top, right, bottom) is printed on
+    /// the disc, turned by `angle`.
+    pub fn disc(&mut self, [cx, cy]: [f32; 2], radius: f32, hole: f32, texture: Option<TextureId>, uv: [f32; 4], angle: f32, tint: Color) {
+        const STEPS: usize = 40;
+        let (uc, vc) = ((uv[0] + uv[2]) / 2.0, (uv[1] + uv[3]) / 2.0);
+        let (du, dv) = ((uv[2] - uv[0]) / 2.0, (uv[3] - uv[1]) / 2.0);
+        let (turn_sin, turn_cos) = angle.sin_cos();
+        let mut outer = Vec::with_capacity(STEPS);
+        let mut inner = Vec::with_capacity(STEPS);
+        for i in 0..STEPS {
+            let (sin, cos) = (i as f32 / STEPS as f32 * std::f32::consts::TAU).sin_cos();
+            // Where on the print this direction is, before it was turned.
+            let (px, py) = (cos * turn_cos + sin * turn_sin, sin * turn_cos - cos * turn_sin);
+            for (ring, distance) in [(&mut outer, radius), (&mut inner, hole)] {
+                let part = distance / radius;
+                ring.push(self.vertex(cx + cos * distance, cy + sin * distance, uc + px * du * part, vc + py * dv * part, tint));
+            }
+        }
+        for i in 0..STEPS {
+            let j = (i + 1) % STEPS;
+            self.triangles.push([inner[i], outer[i], outer[j]]);
+            self.triangles.push([inner[i], outer[j], inner[j]]);
+        }
+        if !self.smoothed {
+            self.feather(&outer);
+        }
+        self.flush(texture);
+    }
+
     /// `texture` over `rect`, multiplied by `tint`.
     pub fn image(&mut self, rect: Rect, texture: TextureId, tint: Color) {
         self.image_part(rect, texture, [0.0, 0.0, 1.0, 1.0], tint, tint);

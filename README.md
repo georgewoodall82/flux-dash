@@ -1,8 +1,8 @@
 # Flux
 
 A dashboard for RGH Xbox 360s, written in Rust on a fork of
-[xenon-forge](https://github.com/georgewoodall82/xenon-forge), with three themes:
-**NXE**, **Coverflow** and **Blades**.
+[xenon-forge](https://github.com/georgewoodall82/xenon-forge), with four themes:
+**NXE**, **Coverflow**, **Blades** and **Prism**.
 
 If it stops while starting, hold the power button, then read `boot.log` beside
 `flux.xex`: the last line is the last step that finished. A screen that stays
@@ -95,8 +95,9 @@ server like the end of the file, unless the client says how long it is first.
 
 **Disc drive:** the game in the drive is shown by name in every theme and can
 be started from there: in place of the tray card under NXE, on the Play button
-under Blades, in the games and a corner label under Coverflow, and in the Start
-menu. A game that is installed as well is listed once; its entry starts the
+under Blades, at the top of the screen under Coverflow and Prism, and in the Start
+menu. That last one is a small disc with the game's art on it, which comes down
+spinning when you put a disc in. A game that is installed as well is listed once; its entry starts the
 installed copy and the Play button starts the disc. The name of a game that is
 not installed comes from the disc, or from Microsoft's store.
 
@@ -163,6 +164,28 @@ of a coloured panel. Left and right slide the strips across one another, up and
 down choose from the open one, and A opens it; a library of games opens inside
 the panel. Each blade has its own colour (blue, green, orange, purple, slate);
 choosing a colour under Appearance paints every blade with it.
+
+## Prism
+
+Flux's own theme. The chosen game's picture from the store fills the screen,
+with its maker, name, rating, genre, year and description over it and the covers
+along the foot, trimmed of the Xbox 360 banner. The whole interface takes its colour from the cover, menus and
+game pages included; choosing a colour under Appearance fixes it instead. A game
+with no picture gets its cover, large, in its own light.
+
+| Buttons | |
+| --- | --- |
+| Left / right | Move along the covers |
+| LB / RB, or up / down | Change library (empty ones are left out) |
+| LT / RT | Back or on 8 |
+| A / Y / X | Play, details, favourite |
+| B | Back to the first game, then to All |
+
+"Game list", under Appearance, switches between **Posters** and **List**. In the
+list, up and down move and left and right change library.
+
+The pictures need **Download game art** to have been on. Each is made ready for
+the screen once and kept in the `Cache` folder.
 
 ## The game list
 

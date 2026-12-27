@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use xbox360_draw::draw::{DrawList, TextureId};
 use xbox360_draw::texture::TextureStore;
 
+use crate::anim::Smooth;
 use crate::art::{Art, Picture};
 use crate::assets::{Assets, Icon};
 use crate::canvas::Canvas;
@@ -28,7 +29,7 @@ use crate::page::{self, Page};
 use crate::updates::{self, Held, Offer, Places};
 use crate::avatar::Actor;
 use crate::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Volume};
-use crate::theme::{self, coverflow, nxe, blades};
+use crate::theme::{self, coverflow, nxe, blades, prism};
 use crate::sound::{self, Place};
 
 /// The logical screen; the canvas scales it to the real one.
@@ -252,6 +253,7 @@ pub struct Model {
     pub nxe: nxe::State,
     pub flow: coverflow::State,
     pub blades: blades::State,
+    pub prism: prism::State,
     pub overlays: Vec<Overlay>,
     pub toast: Option<(String, f32)>,
     pub idle: f32,
@@ -268,6 +270,8 @@ pub struct Model {
     pub scanning: Option<(Scanner, Vec<Volume>)>,
     /// The game in the disc drive.
     pub disc: Option<InDrive>,
+    /// How far the disc just put in has settled, from 0 to 1.
+    pub disc_in: Smooth,
     /// How far the fetching of game art has got, while it runs.
     pub downloading: Option<covers::Progress>,
     pub updates: Option<TitleUpdates>,
@@ -603,6 +607,7 @@ impl<P: Platform> App<P> {
             nxe: nxe::State::default(),
             flow: coverflow::State::default(),
             blades: blades::State::default(),
+            prism: prism::State::default(),
             overlays: Vec::new(),
             toast: None,
             idle: 0.0,
@@ -616,6 +621,7 @@ impl<P: Platform> App<P> {
             scanning: None,
             downloading: None,
             disc: None,
+            disc_in: Smooth::new(1.0, 3.2),
             updates: None,
             ftp_at: None,
             download: None,
@@ -752,6 +758,8 @@ impl<P: Platform> App<P> {
             Some(disc) => {
                 self.platform.note(&format!("disc: {:08X} {}", disc.title_id.unwrap_or(0), disc.name.as_deref().unwrap_or("unnamed")));
                 self.model.tray_open = false;
+                self.model.disc_in.value = 0.0;
+                self.model.disc_in.target = 1.0;
             }
             None => self.platform.note("disc: none"),
         }
@@ -801,9 +809,17 @@ impl<P: Platform> App<P> {
     fn prepare_screenshots(&mut self) {
         for id in store_ids(&self.model.games) {
             if let Some(path) = self.art.details.get(id).picture {
-                self.art.prepare_file(path);
+                self.prepare_screenshot(path);
             }
         }
+    }
+
+    /// Has a picture made ready at the size the theme shows it.
+    fn prepare_screenshot(&mut self, path: PathBuf) {
+        if self.model.config.theme == ThemeKind::Prism {
+            self.art.prepare_wide(path.clone());
+        }
+        self.art.prepare_file(path);
     }
 
     /// Starts fetching the covers, details and pictures that games are missing.
@@ -853,7 +869,7 @@ impl<P: Platform> App<P> {
             }
             covers::Event::Described { title_id, info, name } => {
                 if let Some(path) = info.picture.clone() {
-                    self.art.prepare_file(path);
+                    self.prepare_screenshot(path);
                 }
                 self.art.details.put(title_id, info);
                 // A disc with no name of its own now has the store's.
@@ -1324,6 +1340,9 @@ impl<P: Platform> App<P> {
             Action::SwitchTheme => {
                 model.config.theme = model.config.theme.next();
                 changed = true;
+                if model.config.theme == ThemeKind::Prism {
+                    self.prepare_screenshots();
+                }
             }
             Action::NextAccent => {
                 step(&mut model.config.accent, theme::ACCENTS);
@@ -1457,6 +1476,7 @@ impl<P: Platform> App<P> {
             ThemeKind::Nxe => nxe::whereabouts(model),
             ThemeKind::Coverflow => coverflow::whereabouts(model),
             ThemeKind::Blades => blades::whereabouts(model),
+            ThemeKind::Prism => prism::whereabouts(model),
         };
         let (selected, folder) = match model.overlays.last() {
             Some(Overlay::Menu { selected, .. }) => (*selected, None),
@@ -1573,6 +1593,7 @@ impl<P: Platform> App<P> {
                         ThemeKind::Nxe => nxe::press(model, button),
                         ThemeKind::Coverflow => coverflow::press(model, button),
                         ThemeKind::Blades => blades::press(model, button),
+                        ThemeKind::Prism => prism::press(model, button),
                     }
                 }
             }
@@ -1672,7 +1693,7 @@ impl<P: Platform> App<P> {
             }
         }
 
-        let moving = nxe::step(&mut self.model, dt) | coverflow::step(&mut self.model, dt) | blades::step(&mut self.model, dt);
+        let moving = nxe::step(&mut self.model, dt) | coverflow::step(&mut self.model, dt) | blades::step(&mut self.model, dt) | prism::step(&mut self.model, &mut self.art, dt) | self.model.disc_in.step(dt);
         if moving || self.art.is_loading() {
             redraw = Redraw::Yes;
         }
@@ -1737,6 +1758,7 @@ impl<P: Platform> App<P> {
             ThemeKind::Nxe => nxe::draw(&mut canvas, &mut self.art, &self.model),
             ThemeKind::Coverflow => coverflow::draw(&mut canvas, &mut self.art, &self.model),
             ThemeKind::Blades => blades::draw(&mut canvas, &mut self.art, &self.model),
+            ThemeKind::Prism => prism::draw(&mut canvas, &mut self.art, &self.model),
         }
         canvas.focus = None;
         match page {

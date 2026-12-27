@@ -27,12 +27,12 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "core" / "assets"
 FONT_DIR = Path("/usr/share/fonts/open-sans")
 
-LIGHT, REGULAR, SEMIBOLD = 0, 1, 2
-WEIGHT_FILES = {LIGHT: "OpenSans-Light.ttf", REGULAR: "OpenSans-Regular.ttf", SEMIBOLD: "OpenSans-Semibold.ttf"}
-FACES = [(LIGHT, 30), (LIGHT, 56), (REGULAR, 17), (REGULAR, 22), (SEMIBOLD, 17), (SEMIBOLD, 26), (SEMIBOLD, 44)]
+LIGHT, REGULAR, SEMIBOLD, BOLD = 0, 1, 2, 3
+WEIGHT_FILES = {LIGHT: "OpenSans-Light.ttf", REGULAR: "OpenSans-Regular.ttf", SEMIBOLD: "OpenSans-Semibold.ttf", BOLD: "OpenSans-Bold.ttf"}
+FACES = [(LIGHT, 30), (LIGHT, 56), (REGULAR, 17), (REGULAR, 22), (SEMIBOLD, 17), (SEMIBOLD, 26), (SEMIBOLD, 44), (BOLD, 60)]
 CHARS = [chr(c) for c in range(32, 127)] + [chr(c) for c in range(160, 256)] + list("–—‘’“”•…€™")
 ATLAS_WIDTH = 1024
-ATLAS_HEIGHT = 1024
+ATLAS_HEIGHT = 1536
 
 
 def bake_fonts():

@@ -305,14 +305,7 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         canvas.text_right(WIDTH - 60.0, 72.0, Face::Small, dim_white, &text);
     }
 
-    // Under the temperatures: what is in the drive.
-    if let Some(game) = model.disc_game() {
-        let name = canvas.fit(Face::Small, &game.name, 230.0);
-        let text = format!("In drive: {name}");
-        let width = canvas.measure(Face::Small, &text);
-        canvas.icon(Icon::Disc, WIDTH - 60.0 - width - 16.0, 115.0, 20.0, dim_white);
-        canvas.text_right(WIDTH - 60.0, 104.0, Face::Small, Color::WHITE, &text);
-    }
+    theme::disc_badge(canvas, art, model, 176.0, 22.0, false, palette.light);
 
     let cursor = model.flow.cursors[filter];
     if let Some(&selected) = games.get(cursor) {

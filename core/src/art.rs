@@ -34,6 +34,13 @@ const MAX_WIDTH: u32 = 720;
 const MAX_HEIGHT: u32 = 480;
 /// Marks a key that is a file's path, not a game's.
 const FILE_KEY: &str = "file:";
+/// The same, for a picture to be drawn as large as the screen.
+const WIDE_KEY: &str = "wide:";
+/// The largest a picture is kept, unless it is to fill the screen.
+const LIMIT: [u32; 2] = [MAX_WIDTH, MAX_HEIGHT];
+const WIDE_LIMIT: [u32; 2] = [1024, 576];
+/// Pictures that large kept at once: each takes three hundred kilobytes.
+const WIDE_KEPT: usize = 12;
 /// Larger files are not read: a cover is never this big.
 const MAX_FILE: u64 = 4 << 20;
 
@@ -44,12 +51,14 @@ pub struct Picture {
     pub height: f32,
     /// The texture at half and a quarter of the size.
     smaller: [Option<TextureId>; 2],
+    /// The colour that stands out most in it.
+    pub tint: [u8; 3],
 }
 
 impl Picture {
     /// A picture drawn from the one texture at any size.
     pub fn new(texture: TextureId, width: f32, height: f32) -> Self {
-        Self { texture, width, height, smaller: [None; 2] }
+        Self { texture, width, height, smaller: [None; 2], tint: NO_TINT }
     }
 
     /// The texture to draw when the whole picture would cover `width` by
@@ -93,6 +102,44 @@ struct Levels {
     full: Option<Pixels>,
     /// At half and a quarter of the size.
     smaller: Vec<Pixels>,
+    tint: [u8; 3],
+}
+
+/// What a picture with no colour to speak of gives.
+const NO_TINT: [u8; 3] = [128, 128, 128];
+
+/// The average of `colours`, the vivid and bright ones counting for far more,
+/// so that a little red on a lot of grey gives red.
+fn tint_of(colours: impl Iterator<Item = [u8; 3]>) -> [u8; 3] {
+    let mut sum = [0u64; 3];
+    let mut weights = 0;
+    for colour in colours {
+        let [r, g, b] = colour.map(u64::from);
+        let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+        let vivid = (high - low) * high / 255;
+        let weight = 1 + vivid * vivid / 16;
+        for (total, channel) in sum.iter_mut().zip([r, g, b]) {
+            *total += channel * weight;
+        }
+        weights += weight;
+    }
+    if weights == 0 {
+        return NO_TINT;
+    }
+    sum.map(|total| (total / weights) as u8)
+}
+
+fn tint(pixels: &Pixels) -> [u8; 3] {
+    match pixels {
+        Pixels::Plain(image) => tint_of(image.pixels().iter().filter(|p| p.alpha() > 127).map(|p| [p.red(), p.green(), p.blue()])),
+        // The two colours each block is made of say enough.
+        Pixels::Packed(picture) => tint_of(picture.words().chunks_exact(4).flat_map(|block| [block[0], block[1]]).map(|c| {
+            // Five, six and five bits, spread over eight.
+            let channel = |bits: u32, of: u32| (bits * 255 / of) as u8;
+            let c = u32::from(c);
+            [channel(c >> 11, 31), channel((c >> 5) & 63, 63), channel(c & 31, 31)]
+        })),
+    }
 }
 
 enum Entry {
@@ -125,11 +172,11 @@ pub struct Art {
     frame: u64,
 }
 
-/// Box filter down to fit `MAX_WIDTH` by `MAX_HEIGHT`, the sides rounded to
-/// multiples of `SIDE` where the picture is large enough to be compressed.
-fn shrink(image: Image) -> Image {
+/// Box filter down to fit `limit`, the sides rounded to multiples of `SIDE`
+/// where the picture is large enough to be compressed.
+fn shrink(image: Image, limit: [u32; 2]) -> Image {
     let (width, height) = (image.width().get(), image.height().get());
-    let scale = (MAX_WIDTH as f32 / width as f32).min(MAX_HEIGHT as f32 / height as f32).min(1.0);
+    let scale = (limit[0] as f32 / width as f32).min(limit[1] as f32 / height as f32).min(1.0);
     let (mut w, mut h) = ((width as f32 * scale).round() as u32, (height as f32 * scale).round() as u32);
     if h >= SMALLEST_LEVELLED {
         let round = |side: u32| ((side + SIDE / 2) / SIDE).max(1) * SIDE;
@@ -185,11 +232,13 @@ fn levels(image: Image) -> Levels {
         let half = resized(&image, (width / 2).max(1), (height / 2).max(1));
         let quarter = resized(&half, (width / 4).max(1), (height / 4).max(1));
         if let (Some(full), Some(half), Some(quarter)) = (Dxt1::compress(&image), Dxt1::compress(&half), Dxt1::compress(&quarter)) {
-            return Levels { width, height, full: Some(Pixels::Packed(full)), smaller: vec![Pixels::Packed(half), Pixels::Packed(quarter)] };
+            let (full, half, quarter) = (Pixels::Packed(full), Pixels::Packed(half), Pixels::Packed(quarter));
+            return Levels { width, height, tint: tint(&quarter), full: Some(full), smaller: vec![half, quarter] };
         }
         smaller = vec![Pixels::Plain(half), Pixels::Plain(quarter)];
     }
-    Levels { width, height, full: Some(Pixels::Plain(image)), smaller }
+    let full = Pixels::Plain(image);
+    Levels { width, height, tint: tint(smaller.last().unwrap_or(&full)), full: Some(full), smaller }
 }
 
 // A saved cover is a header, then the blocks of the half, the quarter and the
@@ -210,9 +259,10 @@ fn stamp(source: &Path) -> Option<(u32, u64)> {
 }
 
 /// The name a cover is saved under: short enough for the console's drives.
-fn saved_path(cache: &Path, source: &Path) -> PathBuf {
+fn saved_path(cache: &Path, source: &Path, limit: [u32; 2]) -> PathBuf {
     let hash = source.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
-    cache.join(format!("{hash:016x}.fxt"))
+    let kind = if limit == WIDE_LIMIT { "w" } else { "" };
+    cache.join(format!("{hash:016x}{kind}.fxt"))
 }
 
 fn save(path: &Path, (length, time): (u32, u64), levels: &Levels) {
@@ -237,7 +287,7 @@ fn save(path: &Path, (length, time): (u32, u64), levels: &Levels) {
 
 /// The size of the cover saved at `path`, and the file to read on, if it was
 /// made from a file with this stamp and is all there.
-fn open_saved(path: &Path, (length, time): (u32, u64)) -> Option<(fs::File, u32, u32)> {
+fn open_saved(path: &Path, (length, time): (u32, u64), limit: [u32; 2]) -> Option<(fs::File, u32, u32)> {
     let mut file = fs::File::open(path).ok()?;
     let mut header = [0; HEADER];
     file.read_exact(&mut header).ok()?;
@@ -245,11 +295,11 @@ fn open_saved(path: &Path, (length, time): (u32, u64)) -> Option<(fs::File, u32,
     let (width, height) = (side(16), side(18));
     let whole = HEADER + block_bytes(width, height) + block_bytes(width / 2, height / 2) + block_bytes(width / 4, height / 4);
     let made_from = header[..4] == *MAGIC && header[4..8] == length.to_be_bytes() && header[8..16] == time.to_be_bytes();
-    (made_from && width <= MAX_WIDTH + SIDE && height <= MAX_HEIGHT + SIDE && file.metadata().ok()?.len() == whole as u64).then_some((file, width, height))
+    (made_from && width <= limit[0] + SIDE && height <= limit[1] + SIDE && file.metadata().ok()?.len() == whole as u64).then_some((file, width, height))
 }
 
-fn read_saved(path: &Path, stamp: (u32, u64), want_full: bool) -> Option<Levels> {
-    let (mut file, width, height) = open_saved(path, stamp)?;
+fn read_saved(path: &Path, stamp: (u32, u64), want_full: bool, limit: [u32; 2]) -> Option<Levels> {
+    let (mut file, width, height) = open_saved(path, stamp, limit)?;
     let mut read = |width: u32, height: u32| {
         let mut bytes = vec![0; block_bytes(width, height)];
         file.read_exact(&mut bytes).ok()?;
@@ -259,7 +309,7 @@ fn read_saved(path: &Path, stamp: (u32, u64), want_full: bool) -> Option<Levels>
     let half = read(width / 2, height / 2)?;
     let quarter = read(width / 4, height / 4)?;
     let full = if want_full { Some(read(width, height)?) } else { None };
-    Some(Levels { width, height, full, smaller: vec![half, quarter] })
+    Some(Levels { width, height, full, tint: tint(&quarter), smaller: vec![half, quarter] })
 }
 
 /// Where a picture comes from.
@@ -270,9 +320,9 @@ enum Source {
 
 enum Job {
     /// A picture to be shown, with its whole size or only the smaller copies.
-    Load { key: String, source: Option<Source>, full: bool },
+    Load { key: String, source: Option<Source>, full: bool, limit: [u32; 2] },
     /// A cover to have saved by the time it is shown.
-    Prepare(PathBuf),
+    Prepare(PathBuf, [u32; 2]),
 }
 
 enum Done {
@@ -281,26 +331,30 @@ enum Done {
     Prepared(bool),
 }
 
-fn decode(bytes: &[u8]) -> Option<Levels> {
-    xbox360_image::decode(bytes).ok().map(shrink).map(levels)
+fn decode(bytes: &[u8], limit: [u32; 2]) -> Option<Levels> {
+    xbox360_image::decode(bytes).ok().map(|image| levels(shrink(image, limit)))
 }
 
-fn load(source: Source, cache: Option<&Path>, want_full: bool) -> Option<Levels> {
+fn load(source: Source, cache: Option<&Path>, want_full: bool, limit: [u32; 2]) -> Option<Levels> {
     let mut levels = match source {
         Source::File(path) => {
             let stamp = stamp(&path)?;
-            let saved = cache.map(|cache| saved_path(cache, &path));
-            if let Some(levels) = saved.as_deref().and_then(|saved| read_saved(saved, stamp, want_full)) {
+            let saved = cache.map(|cache| saved_path(cache, &path, limit));
+            if let Some(levels) = saved.as_deref().and_then(|saved| read_saved(saved, stamp, want_full, limit)) {
                 return Some(levels);
             }
-            let levels = decode(&fs::read(path).ok()?)?;
+            let levels = decode(&fs::read(path).ok()?, limit)?;
             if let Some(saved) = saved {
                 save(&saved, stamp, &levels);
             }
             levels
         }
-        Source::Bytes(bytes) => decode(&bytes)?,
+        Source::Bytes(bytes) => decode(&bytes, limit)?,
     };
+    // A picture that fills the screen is never drawn small.
+    if limit == WIDE_LIMIT && levels.full.is_some() {
+        levels.smaller.clear();
+    }
     // Without copies to show instead, the whole is what there is.
     if !want_full && !levels.smaller.is_empty() {
         levels.full = None;
@@ -309,15 +363,15 @@ fn load(source: Source, cache: Option<&Path>, want_full: bool) -> Option<Levels>
 }
 
 /// Saves the cover at `path` ready for loading. True if it was not already.
-fn prepare(path: &Path, cache: &Path) -> bool {
+fn prepare(path: &Path, cache: &Path, limit: [u32; 2]) -> bool {
     let Some(stamp) = stamp(path) else {
         return false;
     };
-    let saved = saved_path(cache, path);
-    if open_saved(&saved, stamp).is_some() {
+    let saved = saved_path(cache, path, limit);
+    if open_saved(&saved, stamp, limit).is_some() {
         return false;
     }
-    let Some(levels) = fs::read(path).ok().and_then(|bytes| decode(&bytes)) else {
+    let Some(levels) = fs::read(path).ok().and_then(|bytes| decode(&bytes, limit)) else {
         return false;
     };
     save(&saved, stamp, &levels);
@@ -356,8 +410,8 @@ impl Loader {
 
 fn run(job: Job, cache: Option<&Path>) -> Done {
     match job {
-        Job::Load { key, source, full } => Done::Loaded(key, source.and_then(|source| load(source, cache, full))),
-        Job::Prepare(path) => Done::Prepared(cache.is_some_and(|cache| prepare(&path, cache))),
+        Job::Load { key, source, full, limit } => Done::Loaded(key, source.and_then(|source| load(source, cache, full, limit))),
+        Job::Prepare(path, limit) => Done::Prepared(cache.is_some_and(|cache| prepare(&path, cache, limit))),
     }
 }
 
@@ -400,6 +454,11 @@ impl Art {
         self.prepare_cover(format!("{FILE_KEY}{}", path.to_string_lossy()), path);
     }
 
+    /// The same for one to be shown with [`wide`](Self::wide).
+    pub fn prepare_wide(&mut self, path: PathBuf) {
+        self.prepare_cover(format!("{WIDE_KEY}{}", path.to_string_lossy()), path);
+    }
+
     pub fn loaded(&self) -> usize {
         self.loaded
     }
@@ -437,6 +496,17 @@ impl Art {
     /// The picture in a file that is no game's cover.
     pub fn file(&mut self, path: &Path) -> Option<Picture> {
         self.wanted(format!("{FILE_KEY}{}", path.to_string_lossy()), usize::MAX, true)
+    }
+
+    /// The same, kept large enough to fill the screen.
+    pub fn wide(&mut self, path: &Path) -> Option<Picture> {
+        self.wanted(format!("{WIDE_KEY}{}", path.to_string_lossy()), usize::MAX, true)
+    }
+
+    /// Whether there is no more to wait for before drawing what
+    /// [`wide`](Self::wide) gives: the picture is here, or never will be.
+    pub fn wide_settled(&mut self, path: &Path) -> bool {
+        self.wide(path).is_some() || matches!(self.entries.get(&format!("{WIDE_KEY}{}", path.to_string_lossy())), Some(Entry::Missing))
     }
 
     fn wanted(&mut self, key: String, index: usize, large: bool) -> Option<Picture> {
@@ -511,19 +581,19 @@ impl Art {
             }
             if self.loaders[at].pictures == 0
                 && !self.loaders[at].preparing
-                && let Some(path) = self.next_to_prepare()
+                && let Some((path, limit)) = self.next_to_prepare()
             {
                 let loader = &mut self.loaders[at];
                 self.preparing.get_or_insert_with(Instant::now);
-                loader.preparing = loader.jobs.send(Job::Prepare(path)).is_ok();
+                loader.preparing = loader.jobs.send(Job::Prepare(path, limit)).is_ok();
             }
         }
         // Without a thread it is loaded here and now.
         if self.loaders.is_empty()
             && let Some((key, index)) = self.queue.pop()
-            && let Job::Load { key, source, full } = self.job(key, index, games)
+            && let Job::Load { key, source, full, limit } = self.job(key, index, games)
         {
-            let levels = source.and_then(|source| load(source, self.cache.as_deref(), full));
+            let levels = source.and_then(|source| load(source, self.cache.as_deref(), full, limit));
             changed |= self.take(key, levels, store);
         }
         changed
@@ -531,17 +601,19 @@ impl Art {
 
     /// The next cover to save, passing over those being loaded or here
     /// already, which loading saves.
-    fn next_to_prepare(&mut self) -> Option<PathBuf> {
+    fn next_to_prepare(&mut self) -> Option<(PathBuf, [u32; 2])> {
         while let Some((key, path)) = self.prepare.pop() {
             if !self.entries.contains_key(&key) {
-                return Some(path);
+                return Some((path, if key.starts_with(WIDE_KEY) { WIDE_LIMIT } else { LIMIT }));
             }
         }
         None
     }
 
     fn job(&self, key: String, index: usize, games: &[Game]) -> Job {
-        let source = match key.strip_prefix(FILE_KEY) {
+        let wide = key.strip_prefix(WIDE_KEY);
+        let limit = if wide.is_some() { WIDE_LIMIT } else { LIMIT };
+        let source = match wide.or_else(|| key.strip_prefix(FILE_KEY)) {
             Some(path) => Some(Source::File(PathBuf::from(path))),
             None => games.get(index).filter(|game| game.key() == key).and_then(|game| match &game.cover {
                 Some(path) => Some(Source::File(path.clone())),
@@ -550,7 +622,7 @@ impl Art {
         };
         // A picture already here is being asked for whole.
         let full = !matches!(self.entries.get(&key), Some(Entry::Wanted { full: false }));
-        Job::Load { key, source, full }
+        Job::Load { key, source, full, limit }
     }
 
     fn take(&mut self, key: String, levels: Option<Levels>, store: &mut dyn TextureStore) -> bool {
@@ -568,11 +640,14 @@ impl Art {
             // Forgotten while it was being loaded.
             _ => return false,
         }
-        let Some(Levels { width, height, full, smaller }) = levels else {
+        let Some(Levels { width, height, full, smaller, tint }) = levels else {
             self.entries.insert(key, Entry::Missing);
             return false;
         };
         self.evict(store);
+        if key.starts_with(WIDE_KEY) {
+            self.evict_wide(store);
+        }
         self.loaded += 1;
         let whole = full.is_some();
         let mut smaller = smaller.into_iter().map(|pixels| pixels.upload(store));
@@ -583,7 +658,7 @@ impl Art {
             None => half.map(|texture| (texture, [None, quarter])),
         };
         let entry = match picture {
-            Some((texture, smaller)) => Entry::Ready { picture: Picture { texture, width: width as f32, height: height as f32, smaller }, used: self.frame, full: whole, asked: false },
+            Some((texture, smaller)) => Entry::Ready { picture: Picture { texture, width: width as f32, height: height as f32, smaller, tint }, used: self.frame, full: whole, asked: false },
             None => Entry::Missing,
         };
         self.entries.insert(key, entry);
@@ -608,6 +683,25 @@ impl Art {
         let oldest = self
             .entries
             .iter()
+            .filter_map(|(key, entry)| match entry {
+                Entry::Ready { used, picture, .. } if *used < self.frame => Some((*used, key, *picture)),
+                _ => None,
+            })
+            .min_by_key(|(used, ..)| *used)
+            .map(|(_, key, picture)| (key.clone(), picture));
+        if let Some((key, picture)) = oldest {
+            picture.destroy(store);
+            self.entries.remove(&key);
+        }
+    }
+
+    /// The same among the pictures that fill the screen, which are large.
+    fn evict_wide(&mut self, store: &mut dyn TextureStore) {
+        let wide = || self.entries.iter().filter(|(key, _)| key.starts_with(WIDE_KEY));
+        if wide().filter(|(_, entry)| matches!(entry, Entry::Ready { .. })).count() < WIDE_KEPT {
+            return;
+        }
+        let oldest = wide()
             .filter_map(|(key, entry)| match entry {
                 Entry::Ready { used, picture, .. } if *used < self.frame => Some((*used, key, *picture)),
                 _ => None,
@@ -646,19 +740,21 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("flux-art-{}", std::process::id()));
         let pixels = vec![Rgba8::new(200, 100, 50, 255); 900 * 600];
         let image = Image::new(NonZeroU32::new(900).unwrap(), NonZeroU32::new(600).unwrap(), pixels).unwrap();
-        let made = levels(shrink(image));
+        let made = levels(shrink(image, LIMIT));
+        // As near as the compression keeps it.
+        assert!(made.tint.iter().zip([200u8, 100, 50]).all(|(&got, was)| got.abs_diff(was) <= 8), "{:?}", made.tint);
         assert_eq!((made.width, made.height), (720, 480));
-        let saved = saved_path(&folder, Path::new("Covers/A game.jpg"));
+        let saved = saved_path(&folder, Path::new("Covers/A game.jpg"), LIMIT);
         save(&saved, (1000, 5), &made);
         let size = |pixels: &Pixels| match pixels {
             Pixels::Packed(picture) => (picture.width().get(), picture.height().get()),
             Pixels::Plain(_) => (0, 0),
         };
-        let small = read_saved(&saved, (1000, 5), false).unwrap();
+        let small = read_saved(&saved, (1000, 5), false, LIMIT).unwrap();
         assert!(small.full.is_none());
         assert_eq!(small.smaller.iter().map(size).collect::<Vec<_>>(), [(360, 240), (180, 120)]);
-        assert_eq!(read_saved(&saved, (1000, 5), true).unwrap().full.as_ref().map(size), Some((720, 480)));
-        assert!(read_saved(&saved, (1001, 5), true).is_none());
+        assert_eq!(read_saved(&saved, (1000, 5), true, LIMIT).unwrap().full.as_ref().map(size), Some((720, 480)));
+        assert!(read_saved(&saved, (1001, 5), true, LIMIT).is_none());
         let _ = fs::remove_dir_all(folder);
     }
 }

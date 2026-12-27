@@ -307,6 +307,34 @@ fn main() {
         preview.shot("download-list");
         return;
     }
+    // `FLUX_PREVIEW_ONLY=prism` takes only the Prism theme's pictures; start it
+    // with `theme=prism`.
+    if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "prism") {
+        preview.shot("prism-first");
+        preview.press(&[pad::RIGHT]);
+        preview.shot("prism-second");
+        preview.press(&[pad::RIGHT, pad::X]);
+        preview.shot("prism-third");
+        preview.press(&[pad::RIGHT, pad::RIGHT]);
+        preview.shot("prism-last");
+        preview.press(&[pad::RB]);
+        preview.shot("prism-next-library");
+        preview.press(&[pad::LB, pad::LB]);
+        preview.shot("prism-previous-library");
+        preview.press(&[pad::RB, pad::LEFT, pad::LEFT, pad::Y]);
+        preview.shot("prism-page");
+        preview.press(&[pad::B, pad::START]);
+        preview.shot("prism-menu");
+        preview.press(&[pad::B]);
+        preview.app.perform(flux_core::app::Action::SystemInfo);
+        preview.shot("prism-system");
+        preview.press(&[pad::B]);
+        preview.app.perform(flux_core::app::Action::StepGameList(1));
+        preview.shot("prism-list");
+        preview.press(&[pad::DOWN, pad::DOWN]);
+        preview.shot("prism-list-down");
+        return;
+    }
     // `FLUX_PREVIEW_ONLY=blades` takes only the Blades theme's pictures.
     if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "blades") {
         preview.shot("blades-home");

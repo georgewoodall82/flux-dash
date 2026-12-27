@@ -28,6 +28,8 @@ pub enum Face {
     Heading,
     /// Semibold, 44 px.
     Title,
+    /// Bold, 60 px.
+    Hero,
 }
 
 /// Index into the baked faces, in `gen_assets.py` order.
@@ -40,6 +42,7 @@ fn face_index(face: Face) -> usize {
         Face::Label => 4,
         Face::Heading => 5,
         Face::Title => 6,
+        Face::Hero => 7,
     }
 }
 

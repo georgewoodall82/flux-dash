@@ -1,9 +1,10 @@
 //! Drawing a game's page, over whichever theme it was opened from.
 
-use super::{Key, case, legend, palette, wrap};
+use super::{Key, case, colours as colours_of, legend, prism, wrap};
 use crate::app::Model;
 use crate::art::Art;
 use crate::assets::{Face, Icon};
+use crate::config::ThemeKind;
 use crate::canvas::{Canvas, Color, Rect};
 use crate::page::{self, Page};
 
@@ -57,15 +58,19 @@ fn grouped(mut number: u32) -> String {
 
 pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, page: &Page) {
     let Some(game) = model.games.get(page.game) else { return };
-    let colours = palette(model.config.theme, model.config.accent);
+    let colours = colours_of(model);
     let t = page.t;
     // The theme behind goes dark first, then the case arrives, then the words.
     let dark = ease(t / 0.4);
     let words = ease((t - 0.55) / 0.45);
     let night = colours.dark.mix(Color::rgb(0x05070a), 0.72);
     let everywhere = Rect::new(0.0, 0.0, WIDTH, HEIGHT);
-    canvas.gradient_v(everywhere, night.mix(colours.base, 0.20).alpha(dark), night.alpha(dark));
-    canvas.glow(REST.0, REST.1 + 40.0, 620.0, 620.0, colours.base.alpha(0.34 * dark));
+    if model.config.theme == ThemeKind::Prism {
+        prism::behind_page(canvas, art, model, page.game, dark);
+    } else {
+        canvas.gradient_v(everywhere, night.mix(colours.base, 0.20).alpha(dark), night.alpha(dark));
+        canvas.glow(REST.0, REST.1 + 40.0, 620.0, 620.0, colours.base.alpha(0.34 * dark));
+    }
 
     // The case: from where it was, a full turn on the way, to the left.
     let fly = ease(t / 0.75);

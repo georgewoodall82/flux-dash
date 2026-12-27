@@ -6,6 +6,7 @@ pub mod listing;
 pub mod page;
 pub mod shelf;
 pub mod blades;
+pub mod prism;
 
 use crate::keyboard;
 use crate::app::{Action, MenuKind, Naming, Typing, HEIGHT, Model, Overlay, WIDTH};
@@ -52,6 +53,7 @@ pub fn palette(theme: ThemeKind, accent: u8) -> Palette {
             ThemeKind::Nxe => 1,
             ThemeKind::Coverflow => 3,
             ThemeKind::Blades => 6,
+            ThemeKind::Prism => 2,
         };
     }
     let [light, base, dark] = ACCENT_TABLE[index].shades.map(Color::rgb);
@@ -555,27 +557,60 @@ fn dim(canvas: &mut Canvas) {
     canvas.rect(Rect::new(0.0, 0.0, WIDTH, HEIGHT), Color::BLACK.alpha(0.55));
 }
 
+/// The colours in use: those of the accent chosen, or the theme's own.
+fn colours(model: &Model) -> Palette {
+    match model.config.theme {
+        ThemeKind::Prism => prism::colours(model),
+        theme => palette(theme, model.config.accent),
+    }
+}
+
+/// What windows are made of: light under most themes, dark under Prism.
+#[derive(Clone, Copy)]
+struct Skin {
+    /// Words, and quieter ones.
+    ink: Color,
+    dim: Color,
+    /// Behind what is typed, keys and figures.
+    well: Color,
+    dark: bool,
+}
+
+const LIGHT: Skin = Skin { ink: Color::rgb(0x2b3138), dim: Color::rgb(0x6d757f), well: Color::WHITE, dark: false };
+const DARK: Skin = Skin { ink: Color::rgb(0xf2f4f8), dim: Color::rgb(0x9aa1ad), well: Color::rgb(0x262a33), dark: true };
+
+fn skin(model: &Model) -> Skin {
+    if model.config.theme == ThemeKind::Prism { DARK } else { LIGHT }
+}
+
 /// The frame of a dialog: shadow, body and title band.
-fn window(canvas: &mut Canvas, rect: Rect, title: &str, palette: Palette) {
+fn window(canvas: &mut Canvas, rect: Rect, title: &str, palette: Palette, skin: Skin) {
     canvas.shadow(rect.offset(0.0, 12.0), 16.0, 36.0, 0.55);
+    let title = canvas.fit(Face::Heading, title, rect.w - 56.0);
+    if skin.dark {
+        canvas.round_rect(rect, 20.0, Color::rgb(0x14171e).alpha(0.97));
+        canvas.round_frame(rect, 20.0, 1.5, Color::WHITE.alpha(0.12));
+        canvas.round_rect(Rect::new(rect.x + 24.0, rect.y + 22.0, 5.0, 30.0), 2.5, palette.base);
+        canvas.text(rect.x + 40.0, rect.y + 19.0, Face::Heading, Color::WHITE, &title);
+        return;
+    }
     canvas.round_gradient(rect, 14.0, Color::rgb(0xf4f6f8), Color::rgb(0xdde1e6));
     let band = Rect::new(rect.x + 8.0, rect.y + 8.0, rect.w - 16.0, 56.0);
     canvas.round_gradient(band, 9.0, palette.base, palette.dark);
     canvas.glow(band.x + band.w * 0.7, band.y, band.w * 0.8, 70.0, palette.light.alpha(0.35));
-    let title = canvas.fit(Face::Heading, title, band.w - 40.0);
     canvas.text_shadowed(band.x + 20.0, band.y + 9.0, Face::Heading, Color::WHITE, &title);
 }
 
-const INK: Color = Color::rgb(0x2b3138);
-const INK_DIM: Color = Color::rgb(0x6d757f);
-
-fn row(canvas: &mut Canvas, rect: Rect, selected: bool, palette: Palette) -> (Color, Color) {
-    if selected {
-        canvas.round_gradient(rect, 7.0, palette.base.mix(palette.light, 0.45), palette.base);
-        (Color::WHITE, Color::WHITE)
-    } else {
-        (INK, INK_DIM)
+fn row(canvas: &mut Canvas, rect: Rect, selected: bool, palette: Palette, skin: Skin) -> (Color, Color) {
+    if !selected {
+        return (skin.ink, skin.dim);
     }
+    if skin.dark {
+        canvas.round_rect(rect, 12.0, Color::WHITE);
+        return (Color::rgb(0x0b0d12), Color::rgb(0x4a505c));
+    }
+    canvas.round_gradient(rect, 7.0, palette.base.mix(palette.light, 0.45), palette.base);
+    (Color::WHITE, Color::WHITE)
 }
 
 /// A bar filled `fraction` of the way.
@@ -597,8 +632,8 @@ fn update_download(canvas: &mut Canvas, model: &Model) {
     // Under the card for game art, when that is up.
     let paged = model.overlays.iter().any(|o| matches!(o, Overlay::Page(_)));
     let middle = if model.downloading.is_some() && !paged { 118.0 } else { 36.0 };
-    let rect = Rect::centered(WIDTH / 2.0, middle, 440.0, 52.0);
-    let palette = palette(model.config.theme, model.config.accent);
+    let rect = card_place(model, middle, 52.0);
+    let palette = colours(model);
     canvas.shadow(rect.offset(0.0, 6.0), 12.0, 18.0, 0.45);
     canvas.round_rect(rect, 12.0, Color::rgb(0x262b31).alpha(0.96));
     let percent = format!("{}%", (download.fraction() * 100.0) as u32);
@@ -610,11 +645,89 @@ fn update_download(canvas: &mut Canvas, model: &Model) {
     bar(canvas, track, download.fraction(), Color::WHITE.alpha(0.18), palette.light);
 }
 
+/// How tall the badge for the disc in the drive is.
+pub const DISC_BADGE: f32 = 60.0;
+
+/// The part of `game`'s cover printed on its disc: a square of the front,
+/// under the console's banner.
+fn disc_print(art: &mut Art, index: usize, game: &Game, size: f32) -> Option<(xbox360_draw::draw::TextureId, [f32; 4])> {
+    let picture = art.get(index, game, size / (1.0 - WRAP_SPINE[1]), size * CASE_HEIGHT)?;
+    let texture = picture.sized(size / (1.0 - WRAP_SPINE[1]), size * CASE_HEIGHT);
+    let shape = picture.width / picture.height;
+    // Where the front starts across the picture, how wide it is, and its
+    // height for its width.
+    let (left, width, tall) = if is_wrap(picture) {
+        (WRAP_SPINE[1], 1.0 - WRAP_SPINE[1], 1.0 / (shape * (1.0 - WRAP_SPINE[1])))
+    } else if shape < 0.95 {
+        (0.0, 1.0, 1.0 / shape)
+    } else {
+        // A small square picture, as packages carry: all of it.
+        return Some((texture, [0.0, 0.0, 1.0, 1.0]));
+    };
+    let top = 0.16;
+    Some((texture, [left, top, left + width, (top + 1.0 / tall).min(1.0)]))
+}
+
+/// What is in the drive: a disc with the game's art printed on it, and its
+/// name, starting at (`x`, `y`) or ending at `x`. A disc just put in comes
+/// down spinning. `accent` colours the words above the name.
+pub fn disc_badge(canvas: &mut Canvas, art: &mut Art, model: &Model, x: f32, y: f32, ends: bool, accent: Color) {
+    let (Some(disc), Some(game)) = (model.disc, model.disc_game()) else { return };
+    let arrived = model.disc_in.value;
+    let name = canvas.fit(Face::Body, &game.name, 230.0);
+    let width = canvas.measure(Face::Body, &name).max(canvas.measure(Face::Label, "IN THE DRIVE")) + DISC_BADGE + 34.0;
+    let left = if ends { x - width } else { x };
+    let pill = Rect::new(left, y - (1.0 - arrived) * 26.0, width, DISC_BADGE);
+    let outer = canvas.opacity;
+    canvas.opacity = outer * (arrived * 3.0).min(1.0);
+    canvas.shadow(pill.offset(0.0, 5.0), 30.0, 18.0, 0.40);
+    canvas.round_rect(pill, 30.0, Color::rgb(0x0e1117).alpha(0.82));
+    canvas.round_frame(pill, 30.0, 1.5, Color::WHITE.alpha(0.14));
+
+    let (cx, cy, radius) = (pill.x + 30.0, pill.cy(), 25.0);
+    let angle = (1.0 - arrived) * 4.0 * std::f32::consts::TAU;
+    canvas.circle(cx, cy, radius + 1.5, Color::rgb(0xcfd6de));
+    match disc_print(art, disc.at, game, radius * 2.0 * canvas.scale()) {
+        Some((texture, uv)) => canvas.disc([cx, cy], radius, 7.0, Some(texture), uv, angle, Color::WHITE),
+        None => {
+            canvas.disc([cx, cy], radius, 7.0, None, [0.0; 4], 0.0, plastic(game.category).mix(Color::WHITE, 0.25));
+            canvas.icon(Icon::Disc, cx, cy, radius * 1.9, Color::WHITE.alpha(0.55));
+        }
+    }
+    // The clear middle and the hole, and light across the surface, which
+    // stays where it is as the disc turns.
+    canvas.circle(cx, cy, 7.5, Color::rgb(0xd9dfe6).alpha(0.92));
+    canvas.circle(cx, cy, 3.2, Color::rgb(0x0e1117));
+    for side in [-1.0, 1.0] {
+        let edge = |angle: f32| {
+            let (sin, cos) = angle.sin_cos();
+            [cx + side * cos * (radius - 1.0), cy + side * sin * (radius - 1.0)]
+        };
+        canvas.polygon(&[[cx, cy], edge(-1.05), edge(-0.62)], Color::WHITE.alpha(0.16));
+    }
+
+    let words = pill.x + DISC_BADGE + 10.0;
+    canvas.text(words, pill.y + 7.0, Face::Label, accent, "IN THE DRIVE");
+    canvas.text(words, pill.y + 27.0, Face::Body, Color::WHITE, &name);
+    canvas.opacity = outer;
+}
+
+/// Where a card about work going on stands: at the top, or under Prism's
+/// libraries at the right.
+fn card_place(model: &Model, middle: f32, height: f32) -> Rect {
+    let prism = model.config.theme == ThemeKind::Prism && !model.overlays.iter().any(|o| matches!(o, Overlay::Page(_)));
+    // Under the disc's badge too, when there is one.
+    let lower = if model.disc.is_some() { 70.0 } else { 0.0 };
+    let (across, down) = if prism { (WIDTH - 284.0, middle + 68.0 + lower) } else { (WIDTH / 2.0, middle) };
+    Rect::centered(across, down, 440.0, height)
+}
+
 /// The most rows of a menu on the screen at once.
 const MENU_ROWS: usize = 11;
 
 fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::MenuItem], selected: usize) {
-    let palette = palette(model.config.theme, model.config.accent);
+    let palette = colours(model);
+    let skin = skin(model);
     // A long menu scrolls to keep what is chosen in sight.
     let rows = items.len().min(MENU_ROWS);
     let first = selected.saturating_sub(rows / 2).min(items.len() - rows);
@@ -624,19 +737,19 @@ fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::Me
     let height = 92.0 + rows as f32 * 48.0 + if deletes { 36.0 } else { 0.0 };
     let widest = items.iter().map(|item| canvas.measure(Face::Body, &item.label) + canvas.measure(Face::Small, &item.value)).fold(0.0, f32::max);
     let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, (widest + 124.0).clamp(520.0, 720.0), height);
-    window(canvas, rect, title, palette);
+    window(canvas, rect, title, palette, skin);
     if rows < items.len() {
         let track = Rect::new(rect.right() - 8.0, rect.y + 76.0, 4.0, rows as f32 * 48.0 - 4.0);
         let step = track.h / items.len() as f32;
-        canvas.round_rect(track, 2.0, INK.alpha(0.12));
+        canvas.round_rect(track, 2.0, skin.ink.alpha(0.12));
         canvas.round_rect(Rect::new(track.x, track.y + first as f32 * step, track.w, rows as f32 * step), 2.0, palette.base);
     }
     if deletes && items.get(selected).is_some_and(here) {
-        legend(canvas, rect.x + 24.0, rect.bottom() - 30.0, INK, &[(Key::A, "Use"), (Key::X, "Delete")]);
+        legend(canvas, rect.x + 24.0, rect.bottom() - 30.0, skin.ink, &[(Key::A, "Use"), (Key::X, "Delete")]);
     }
     for (i, item) in items.iter().enumerate().skip(first).take(rows) {
         let line = Rect::new(rect.x + 12.0, rect.y + 76.0 + (i - first) as f32 * 48.0, rect.w - 24.0, 44.0);
-        let (ink, ink_dim) = row(canvas, line, i == selected, palette);
+        let (ink, ink_dim) = row(canvas, line, i == selected, palette, skin);
         canvas.icon(item.icon, line.x + 28.0, line.cy(), 26.0, ink);
         let room = line.w - 74.0 - canvas.measure(Face::Small, &item.value) - 16.0;
         let label = canvas.fit(Face::Body, &item.label, room);
@@ -652,21 +765,22 @@ fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::Me
 }
 
 fn file_window(canvas: &mut Canvas, model: &Model, manager: &FileManager) {
-    let palette = palette(model.config.theme, model.config.accent);
+    let palette = colours(model);
+    let skin = skin(model);
     let rect = Rect::new(190.0, 64.0, 900.0, 592.0);
     let start = if manager.picking { "Choose a game folder" } else { "File Manager" };
     let title = manager.dir.as_ref().map_or_else(|| start.to_string(), |d| d.display().to_string());
-    window(canvas, rect, &title, palette);
+    window(canvas, rect, &title, palette, skin);
     if let Some(error) = &manager.error {
-        canvas.text_center(rect.cx(), rect.y + 260.0, Face::Body, INK_DIM, error);
+        canvas.text_center(rect.cx(), rect.y + 260.0, Face::Body, skin.dim, error);
     } else if manager.entries.is_empty() {
         let empty = if manager.picking { "No folders in here" } else { "This folder is empty" };
-        canvas.text_center(rect.cx(), rect.y + 260.0, Face::Body, INK_DIM, empty);
+        canvas.text_center(rect.cx(), rect.y + 260.0, Face::Body, skin.dim, empty);
     }
     for (i, entry) in manager.entries.iter().enumerate().skip(manager.scroll).take(files::ROWS) {
         let y = rect.y + 74.0 + (i - manager.scroll) as f32 * 42.0;
         let line = Rect::new(rect.x + 12.0, y, rect.w - 36.0, 40.0);
-        let (ink, ink_dim) = row(canvas, line, i == manager.cursor, palette);
+        let (ink, ink_dim) = row(canvas, line, i == manager.cursor, palette, skin);
         let icon = match (manager.dir.is_none(), entry.is_dir) {
             (true, _) => Icon::Hdd,
             (false, true) => Icon::Folder,
@@ -681,7 +795,7 @@ fn file_window(canvas: &mut Canvas, model: &Model, manager: &FileManager) {
     }
     if manager.entries.len() > files::ROWS {
         let track = Rect::new(rect.right() - 18.0, rect.y + 74.0, 6.0, files::ROWS as f32 * 42.0 - 2.0);
-        canvas.round_rect(track, 3.0, INK.alpha(0.12));
+        canvas.round_rect(track, 3.0, skin.ink.alpha(0.12));
         let total = manager.entries.len() as f32;
         let thumb = Rect::new(track.x, track.y + track.h * manager.scroll as f32 / total, 6.0, track.h * files::ROWS as f32 / total);
         canvas.round_rect(thumb, 3.0, palette.base);
@@ -691,61 +805,63 @@ fn file_window(canvas: &mut Canvas, model: &Model, manager: &FileManager) {
     } else {
         &[(Key::A, "Open"), (Key::Y, "Options"), (Key::B, "Back")]
     };
-    legend(canvas, rect.x + 24.0, rect.bottom() - 26.0, INK, keys);
+    legend(canvas, rect.x + 24.0, rect.bottom() - 26.0, skin.ink, keys);
 }
 
 fn system_window(canvas: &mut Canvas, model: &Model) {
-    let palette = palette(model.config.theme, model.config.accent);
+    let palette = colours(model);
+    let skin = skin(model);
     let rect = Rect::new(240.0, 90.0, 800.0, 540.0);
-    window(canvas, rect, "System Information", palette);
+    window(canvas, rect, "System Information", palette, skin);
     let info = &model.info;
     let mut y = rect.y + 82.0;
     let address = info.address.map_or_else(|| "Not connected".to_string(), |[a, b, c, d]| format!("{a}.{b}.{c}.{d}"));
     for (label, value) in [("Console", info.console.as_str()), ("Kernel", &info.kernel), ("Network", &address)] {
-        canvas.text(rect.x + 32.0, y, Face::Body, INK_DIM, label);
-        canvas.text(rect.x + 200.0, y, Face::Body, INK, value);
+        canvas.text(rect.x + 32.0, y, Face::Body, skin.dim, label);
+        canvas.text(rect.x + 200.0, y, Face::Body, skin.ink, value);
         y += 36.0;
     }
     y += 8.0;
     if let Some(t) = info.temperatures {
         for (i, (label, value)) in [("CPU", t.cpu), ("GPU", t.gpu), ("Memory", t.memory), ("Board", t.board)].iter().enumerate() {
             let tile = Rect::new(rect.x + 32.0 + i as f32 * 188.0, y, 172.0, 92.0);
-            canvas.round_rect(tile, 10.0, Color::WHITE);
-            canvas.text(tile.x + 14.0, tile.y + 8.0, Face::Small, INK_DIM, label);
-            let colour = if *value >= 75.0 { Color::rgb(0xc8321e) } else { INK };
+            canvas.round_rect(tile, 10.0, skin.well);
+            canvas.text(tile.x + 14.0, tile.y + 8.0, Face::Small, skin.dim, label);
+            let colour = if *value >= 75.0 { Color::rgb(0xc8321e) } else { skin.ink };
             canvas.text(tile.x + 14.0, tile.y + 30.0, Face::Title, colour, &format!("{value:.0}°"));
         }
         y += 106.0;
-        canvas.text(rect.x + 32.0, y, Face::Small, INK_DIM, &format!("Fan {}%", t.fan));
+        canvas.text(rect.x + 32.0, y, Face::Small, skin.dim, &format!("Fan {}%", t.fan));
         y += 30.0;
     }
     for volume in model.volumes.iter().take(4) {
-        canvas.text(rect.x + 32.0, y, Face::Body, INK, &volume.name);
+        canvas.text(rect.x + 32.0, y, Face::Body, skin.ink, &volume.name);
         if volume.total > 0 {
             let bar = Rect::new(rect.x + 200.0, y + 9.0, 340.0, 12.0);
-            canvas.round_rect(bar, 6.0, INK.alpha(0.12));
+            canvas.round_rect(bar, 6.0, skin.ink.alpha(0.12));
             let used = 1.0 - volume.free as f32 / volume.total as f32;
             canvas.round_rect(Rect { w: (bar.w * used).max(12.0), ..bar }, 6.0, palette.base);
             let text = format!("{} free of {}", size_text(volume.free), size_text(volume.total));
-            canvas.text(bar.right() + 16.0, y + 3.0, Face::Small, INK_DIM, &text);
+            canvas.text(bar.right() + 16.0, y + 3.0, Face::Small, skin.dim, &text);
         }
         y += 34.0;
     }
 }
 
 fn copy_window(canvas: &mut Canvas, model: &Model, job: &files::CopyJob) {
-    let palette = palette(model.config.theme, model.config.accent);
+    let palette = colours(model);
+    let skin = skin(model);
     let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, 560.0, 200.0);
-    window(canvas, rect, "Copying", palette);
+    window(canvas, rect, "Copying", palette, skin);
     let name = canvas.fit(Face::Body, &job.name, rect.w - 60.0);
-    canvas.text(rect.x + 30.0, rect.y + 80.0, Face::Body, INK, &name);
+    canvas.text(rect.x + 30.0, rect.y + 80.0, Face::Body, skin.ink, &name);
     let bar = Rect::new(rect.x + 30.0, rect.y + 122.0, rect.w - 60.0, 14.0);
-    canvas.round_rect(bar, 7.0, INK.alpha(0.12));
+    canvas.round_rect(bar, 7.0, skin.ink.alpha(0.12));
     let fraction = if job.total == 0 { 0.0 } else { job.done as f32 / job.total as f32 };
     canvas.round_rect(Rect { w: (bar.w * fraction).max(14.0), ..bar }, 7.0, palette.base);
     let text = format!("{} of {}", size_text(job.done), size_text(job.total));
-    canvas.text(rect.x + 30.0, rect.y + 150.0, Face::Small, INK_DIM, &text);
-    legend(canvas, rect.right() - 110.0, rect.bottom() - 30.0, INK, &[(Key::B, "Stop")]);
+    canvas.text(rect.x + 30.0, rect.y + 150.0, Face::Small, skin.dim, &text);
+    legend(canvas, rect.right() - 110.0, rect.bottom() - 30.0, skin.ink, &[(Key::B, "Stop")]);
 }
 
 /// "1 cover", "2 covers".
@@ -757,8 +873,8 @@ pub fn counted(count: usize, thing: &str) -> String {
 /// screen, over any theme, while it runs.
 pub fn draw_downloads(canvas: &mut Canvas, model: &Model) {
     let Some(got) = model.downloading else { return };
-    let palette = palette(model.config.theme, model.config.accent);
-    let rect = Rect::centered(WIDTH / 2.0, 46.0, 440.0, 78.0);
+    let palette = colours(model);
+    let rect = card_place(model, 46.0, 78.0);
     canvas.shadow(rect.offset(0.0, 4.0), 12.0, 14.0, 0.35);
     canvas.round_rect(rect, 12.0, Color::rgb(0x1d2126).alpha(0.94));
     let (left, right) = (rect.x + 18.0, rect.right() - 18.0);
@@ -776,15 +892,16 @@ pub fn draw_downloads(canvas: &mut Canvas, model: &Model) {
 }
 
 fn keyboard_window(canvas: &mut Canvas, model: &Model, naming: &Naming) {
-    let palette = palette(model.config.theme, model.config.accent);
+    let palette = colours(model);
+    let skin = skin(model);
     let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, 760.0, 500.0);
     let title = match naming.of {
         Typing::Name(_) => "Rename",
         Typing::FtpPassword => "FTP password",
     };
-    window(canvas, rect, title, palette);
+    window(canvas, rect, title, palette, skin);
     let field = Rect::new(rect.x + 30.0, rect.y + 82.0, rect.w - 60.0, 48.0);
-    canvas.round_rect(field, 8.0, Color::WHITE);
+    canvas.round_rect(field, 8.0, skin.well);
     // The end of a long name is what is being typed.
     let mut shown = naming.keys.text.as_str();
     while canvas.measure(Face::Body, shown) > field.w - 40.0 {
@@ -793,15 +910,15 @@ fn keyboard_window(canvas: &mut Canvas, model: &Model, naming: &Naming) {
         shown = rest.as_str();
     }
     let end = field.x + 14.0 + canvas.measure(Face::Body, shown);
-    canvas.text(field.x + 14.0, field.y + 9.0, Face::Body, INK, shown);
+    canvas.text(field.x + 14.0, field.y + 9.0, Face::Body, skin.ink, shown);
     canvas.rect(Rect::new(end + 2.0, field.y + 10.0, 2.0, 28.0), palette.base);
     let top = field.bottom() + 16.0;
     let key = |canvas: &mut Canvas, at: Rect, chosen: bool, label: &str| {
         let (ink, _) = if chosen {
-            row(canvas, at, true, palette)
+            row(canvas, at, true, palette, skin)
         } else {
-            canvas.round_rect(at, 7.0, Color::WHITE.alpha(0.75));
-            (INK, INK_DIM)
+            canvas.round_rect(at, 7.0, skin.well.alpha(0.75));
+            (skin.ink, skin.dim)
         };
         canvas.text_center(at.cx(), at.y + 9.0, Face::Body, ink, label);
     };
@@ -817,7 +934,7 @@ fn keyboard_window(canvas: &mut Canvas, model: &Model, naming: &Naming) {
         let chosen = naming.keys.row == keyboard::ROWS.len() && naming.keys.column == column;
         key(canvas, at, chosen || (column == 0 && naming.keys.shift), word);
     }
-    legend(canvas, rect.x + 30.0, rect.bottom() - 30.0, INK, &[(Key::A, "Type"), (Key::X, "Delete"), (Key::Y, "Space"), (Key::Start, "Done"), (Key::B, "Cancel")]);
+    legend(canvas, rect.x + 30.0, rect.bottom() - 30.0, skin.ink, &[(Key::A, "Type"), (Key::X, "Delete"), (Key::Y, "Space"), (Key::Start, "Done"), (Key::B, "Cancel")]);
 }
 
 pub fn draw_overlays(canvas: &mut Canvas, model: &Model) {
@@ -845,11 +962,12 @@ pub fn draw_overlays(canvas: &mut Canvas, model: &Model) {
     update_download(canvas, model);
     if let Some(doing) = &model.busy {
         dim(canvas);
-        let palette = palette(model.config.theme, model.config.accent);
+        let palette = colours(model);
+        let skin = skin(model);
         let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, 560.0, 140.0);
-        window(canvas, rect, "Please wait", palette);
+        window(canvas, rect, "Please wait", palette, skin);
         let doing = canvas.fit(Face::Body, doing, rect.w - 40.0);
-        canvas.text_center(rect.cx(), rect.y + 86.0, Face::Body, INK, &doing);
+        canvas.text_center(rect.cx(), rect.y + 86.0, Face::Body, skin.ink, &doing);
     }
     if let Some((message, left)) = &model.toast {
         let width = canvas.measure(Face::Body, message) + 90.0;

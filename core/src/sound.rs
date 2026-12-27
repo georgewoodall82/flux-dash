@@ -168,7 +168,7 @@ pub fn cue(theme: ThemeKind, before: &Place, after: &Place, button: Button, acte
     if after.channel != before.channel {
         return Some(match button {
             Button::B => Sound::Back,
-            _ if up => Sound::ChannelUp,
+            _ if up || (theme == ThemeKind::Prism && matches!(button, Button::Left | Button::Lb)) => Sound::ChannelUp,
             _ => Sound::ChannelDown,
         });
     }
@@ -176,7 +176,7 @@ pub fn cue(theme: ThemeKind, before: &Place, after: &Place, button: Button, acte
         // By the button, for past the end a list can come round to its start.
         return Some(match theme {
             _ if button == Button::B => Sound::Back,
-            ThemeKind::Coverflow => Sound::Cover,
+            ThemeKind::Coverflow | ThemeKind::Prism => Sound::Cover,
             ThemeKind::Nxe if matches!(button, Button::Left | Button::Lb | Button::Lt) => Sound::CardLeft,
             _ => Sound::CardRight,
         });

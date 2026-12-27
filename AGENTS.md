@@ -4,7 +4,7 @@ A dashboard for RGH Xbox 360s, written from scratch in Rust on a fork of
 xenon-forge. The aims, in order: it looks beautiful, it does everything a
 dashboard should, and it is light enough not to heat the console. The NXE,
 Coverflow and Blades themes should look like what they are named after, not like
-a modern take on it.
+a modern take on it. Prism is Flux's own design and copies nothing.
 
 `README.md` describes what it does for the person using it. Keep it up to date
 when behaviour changes.
@@ -31,7 +31,7 @@ In `core/src/`:
 | `app.rs` | State, button handling, menus and overlays. The centre of it all |
 | `platform.rs` | The `Platform` trait, all that core asks of the machine |
 | `theme/mod.rs` | What themes share: colours, menus, keyboard and legend |
-| `theme/{nxe,coverflow,blades}.rs` | The three themes |
+| `theme/{nxe,coverflow,blades,prism}.rs` | The four themes |
 | `theme/shelf.rs`, `theme/listing.rs` | The other game list layouts and the list view |
 | `page.rs`, `theme/page.rs` | A game's details page |
 | `canvas.rs` | Shapes, images and text on a draw list |
@@ -88,7 +88,7 @@ dashboard can move and delete files in the library, so give it a throwaway copy.
 | `FLUX_PREVIEW_INI` | Text to start `flux.ini` with, such as `theme=blades` |
 | `FLUX_PREVIEW_ONLINE` | Allow downloads |
 | `FLUX_PREVIEW_DISC` | Folder to stand in for the disc drive |
-| `FLUX_PREVIEW_ONLY` | One scenario: `page`, `disc`, `download` or `blades` |
+| `FLUX_PREVIEW_ONLY` | One scenario: `page`, `disc`, `download`, `blades` or `prism` |
 | `FLUX_PREVIEW_KEYS` | For `page`: buttons that reach a game, such as `right,right` |
 | `FLUX_PREVIEW_UPDATE` | For `page`: also download a title update and use it |
 

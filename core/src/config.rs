@@ -17,6 +17,8 @@ pub enum ThemeKind {
     /// Coloured panels that slide across one another, one to a part of the
     /// dashboard.
     Blades,
+    /// The chosen game's picture over the whole screen, in its colours.
+    Prism,
 }
 
 impl ThemeKind {
@@ -25,6 +27,7 @@ impl ThemeKind {
             Self::Nxe => "NXE",
             Self::Coverflow => "Coverflow",
             Self::Blades => "Blades",
+            Self::Prism => "Prism",
         }
     }
 
@@ -32,7 +35,8 @@ impl ThemeKind {
         match self {
             Self::Nxe => Self::Coverflow,
             Self::Coverflow => Self::Blades,
-            Self::Blades => Self::Nxe,
+            Self::Blades => Self::Prism,
+            Self::Prism => Self::Nxe,
         }
     }
 }
@@ -74,6 +78,8 @@ pub enum GameList {
     /// Names down the left, a picture of the chosen game and what it is about
     /// on the right.
     List,
+    /// Prism's own: covers along the foot of the screen. No other theme has it.
+    Posters,
 }
 
 impl GameList {
@@ -88,6 +94,7 @@ impl GameList {
             Self::Lineup => "Lineup",
             Self::Bookshelf => "Bookshelf",
             Self::List => "List",
+            Self::Posters => "Posters",
         }
     }
 
@@ -99,7 +106,7 @@ impl GameList {
 
     /// Whether past the last game comes the first again.
     pub fn loops(self) -> bool {
-        !matches!(self, Self::Coverflow | Self::Nxe | Self::List)
+        !matches!(self, Self::Coverflow | Self::Nxe | Self::List | Self::Posters)
     }
 
     /// Where `by` places from `cursor` among `count` games is, and how many
@@ -130,6 +137,8 @@ pub struct Config {
     pub nxe_list: GameList,
     pub coverflow_list: GameList,
     pub blades_list: GameList,
+    /// [`GameList::Posters`] or [`GameList::List`].
+    pub prism_list: GameList,
     /// How games are shown in the rows.
     pub boxes: BoxStyle,
     /// Samples of each pixel on the console, which smooth edges: 1, 2 or 4.
@@ -173,6 +182,7 @@ impl Default for Config {
             nxe_list: GameList::Coverflow,
             coverflow_list: GameList::Coverflow,
             blades_list: GameList::List,
+            prism_list: GameList::Posters,
             boxes: BoxStyle::Solid,
             smoothing: 4,
             sounds: true,
@@ -212,12 +222,13 @@ impl Config {
             let byte = number.and_then(|n| u8::try_from(n).ok());
             match key {
                 "theme" => {
-                    let named = [ThemeKind::Coverflow, ThemeKind::Blades].into_iter().find(|theme| theme.name().eq_ignore_ascii_case(value));
+                    let named = [ThemeKind::Coverflow, ThemeKind::Blades, ThemeKind::Prism].into_iter().find(|theme| theme.name().eq_ignore_ascii_case(value));
                     config.theme = named.unwrap_or(ThemeKind::Nxe);
                 }
                 "nxe_list" => config.nxe_list = GameList::parse(value),
                 "coverflow_list" => config.coverflow_list = GameList::parse(value),
                 "blades_list" => config.blades_list = GameList::parse(value),
+                "prism_list" if value.eq_ignore_ascii_case("list") => config.prism_list = GameList::List,
                 "boxes" => config.boxes = if value.eq_ignore_ascii_case("flat") { BoxStyle::Flat } else { BoxStyle::Solid },
                 "smoothing" => config.smoothing = byte.filter(|n| SMOOTHING.contains(n)).unwrap_or(config.smoothing),
                 "sounds" => config.sounds = value != "0",
@@ -258,6 +269,7 @@ impl Config {
         line("nxe_list", &self.nxe_list.name().to_lowercase());
         line("coverflow_list", &self.coverflow_list.name().to_lowercase());
         line("blades_list", &self.blades_list.name().to_lowercase());
+        line("prism_list", &self.prism_list.name().to_lowercase());
         line("boxes", &self.boxes.name().to_lowercase());
         line("smoothing", &self.smoothing.to_string());
         line("sounds", if self.sounds { "1" } else { "0" });
@@ -298,6 +310,7 @@ impl Config {
             ThemeKind::Nxe => self.nxe_list,
             ThemeKind::Coverflow => self.coverflow_list,
             ThemeKind::Blades => self.blades_list,
+            ThemeKind::Prism => self.prism_list,
         }
     }
 
@@ -311,6 +324,11 @@ impl Config {
             ThemeKind::Nxe => &mut self.nxe_list,
             ThemeKind::Coverflow => &mut self.coverflow_list,
             ThemeKind::Blades => &mut self.blades_list,
+            // There are two to choose from.
+            ThemeKind::Prism => {
+                self.prism_list = if self.prism_list == GameList::List { GameList::Posters } else { GameList::List };
+                return;
+            }
         };
         *list = list.step(by);
     }
@@ -394,5 +412,11 @@ mod tests {
         config.played("x");
         assert_eq!(config.recent, ["x", "y"]);
         assert_eq!(Config::parse(&config.serialize()), config);
+        config.theme = ThemeKind::Prism;
+        config.step_game_list(1);
+        assert_eq!(config.game_list(), GameList::List);
+        assert_eq!(Config::parse(&config.serialize()), config);
+        config.step_game_list(-1);
+        assert_eq!(config.game_list(), GameList::Posters);
     }
 }
