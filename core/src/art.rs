@@ -146,7 +146,8 @@ fn tint(pixels: &Pixels) -> [u8; 3] {
 
 enum Entry {
     Wanted { full: bool },
-    Ready { picture: Picture, used: u64, full: bool, asked: bool },
+    /// `stale` while a changed file is loading to take its place.
+    Ready { picture: Picture, used: u64, full: bool, asked: bool, stale: bool },
     /// No picture, or one that cannot be decoded.
     Missing,
 }
@@ -538,7 +539,7 @@ impl Art {
 
     fn wanted(&mut self, key: String, index: usize, large: bool) -> Option<Picture> {
         match self.entries.get_mut(&key) {
-            Some(Entry::Ready { picture, used, full, asked }) => {
+            Some(Entry::Ready { picture, used, full, asked, .. }) => {
                 *used = self.frame;
                 let picture = *picture;
                 if large && !*full {
@@ -654,15 +655,25 @@ impl Art {
     }
 
     fn take(&mut self, key: String, levels: Option<Levels>, store: &mut dyn TextureStore) -> bool {
+        // The picture this one takes the place of.
+        let mut replaced = None;
         match self.entries.get(&key) {
             Some(Entry::Wanted { .. }) => {}
+            Some(&Entry::Ready { picture, used, full, stale: true, .. }) => {
+                // A new file that cannot be read leaves the old picture.
+                if levels.is_none() {
+                    self.entries.insert(key, Entry::Ready { picture, used, full, asked: false, stale: false });
+                    return false;
+                }
+                replaced = Some(picture);
+            }
             // The whole of a picture whose copies are here.
-            Some(&Entry::Ready { mut picture, used, full: false, asked: true }) => {
+            Some(&Entry::Ready { mut picture, used, full: false, asked: true, .. }) => {
                 let Some(texture) = levels.and_then(|levels| levels.full).and_then(|full| full.upload(store)) else {
                     return false;
                 };
                 picture.smaller[0] = Some(std::mem::replace(&mut picture.texture, texture));
-                self.entries.insert(key, Entry::Ready { picture, used, full: true, asked: false });
+                self.entries.insert(key, Entry::Ready { picture, used, full: true, asked: false, stale: false });
                 return true;
             }
             // Forgotten while it was being loaded.
@@ -686,10 +697,26 @@ impl Art {
             None => half.map(|texture| (texture, [None, quarter])),
         };
         let entry = match picture {
-            Some((texture, smaller)) => Entry::Ready { picture: Picture { texture, width: width as f32, height: height as f32, smaller, tint }, used: self.frame, full: whole, asked: false },
+            Some((texture, smaller)) => Entry::Ready { picture: Picture { texture, width: width as f32, height: height as f32, smaller, tint }, used: self.frame, full: whole, asked: false, stale: false },
             None => Entry::Missing,
         };
         self.entries.insert(key, entry);
+        if let Some(old) = replaced {
+            old.destroy(store);
+        }
+        true
+    }
+
+    /// Loads the cover of the game at `index` again, its file having changed,
+    /// with the old picture shown until the new one is here. False when there
+    /// is none to show meanwhile: [`forget`](Self::forget) it then.
+    pub fn refresh(&mut self, index: usize, key: &str) -> bool {
+        let Some(Entry::Ready { stale, asked, .. }) = self.entries.get_mut(key) else {
+            return false;
+        };
+        (*stale, *asked) = (true, false);
+        self.queue.retain(|(queued, _)| queued != key);
+        self.queue.push((key.to_string(), index));
         true
     }
 
@@ -762,6 +789,31 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_cover_keeps_the_old_picture_until_the_new_one_is_here() {
+        let made = |side: u32| {
+            let size = NonZeroU32::new(side).unwrap();
+            levels(Image::new(size, size, vec![Rgba8::new(9, 9, 9, 255); (side * side) as usize]).unwrap())
+        };
+        let mut store = xbox360_raster::SoftwareRenderer::new();
+        let mut art = Art::default();
+        art.entries.insert("game".into(), Entry::Wanted { full: true });
+        art.take("game".into(), Some(made(64)), &mut store);
+        let width = |art: &mut Art| art.wanted("game".into(), 0, true).map(|picture| picture.width);
+
+        assert!(art.refresh(0, "game"));
+        assert_eq!(width(&mut art), Some(64.0));
+        // A new file that cannot be read changes nothing.
+        assert!(!art.take("game".into(), None, &mut store));
+        assert_eq!(width(&mut art), Some(64.0));
+
+        assert!(art.refresh(0, "game"));
+        assert!(art.take("game".into(), Some(made(32)), &mut store));
+        assert_eq!(width(&mut art), Some(32.0));
+        // Nothing to show meanwhile, so it is for the caller to forget.
+        assert!(!art.refresh(0, "another"));
+    }
 
     #[test]
     fn a_saved_cover_is_read_back_whole_or_small_until_its_file_changes() {

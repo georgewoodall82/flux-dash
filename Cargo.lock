@@ -14,6 +14,7 @@ version = "0.1.0"
 dependencies = [
  "xbox360-draw",
  "xbox360-image",
+ "xbox360-raster",
 ]
 
 [[package]]

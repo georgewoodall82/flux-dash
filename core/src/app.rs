@@ -858,6 +858,21 @@ impl<P: Platform> App<P> {
         }
     }
 
+    /// Has the picture of the game at `index` follow its cover, which has
+    /// changed.
+    fn reload_cover(&mut self, index: usize, store: &mut dyn TextureStore) {
+        let Some(game) = self.model.games.get(index) else { return };
+        let (key, cover) = (game.key(), game.cover.clone());
+        // A picture on screen stays until the new one is ready.
+        if cover.is_some() && self.art.refresh(index, &key) {
+            return;
+        }
+        self.art.forget(&key, store);
+        if let Some(path) = cover {
+            self.art.prepare_cover(key, path);
+        }
+    }
+
     /// Takes in what the fetching has done. True when the screen changed.
     fn take_downloads(&mut self, store: &mut dyn TextureStore) -> bool {
         let Some(downloads) = &mut self.downloads else {
@@ -868,12 +883,11 @@ impl<P: Platform> App<P> {
         };
         match event {
             covers::Event::Saved { title_id, path } => {
-                for game in self.model.games.iter_mut().filter(|game| game.title_id == Some(title_id)) {
-                    let replaceable = game.cover.as_ref().is_none_or(|old| old.parent() == path.parent());
-                    if replaceable {
+                for at in 0..self.model.games.len() {
+                    let game = &mut self.model.games[at];
+                    if game.title_id == Some(title_id) && game.cover.as_ref().is_none_or(|old| old.parent() == path.parent()) {
                         game.cover = Some(path.clone());
-                        self.art.forget(&game.key(), store);
-                        self.art.prepare_cover(game.key(), path.clone());
+                        self.reload_cover(at, store);
                     }
                 }
                 true
@@ -1014,9 +1028,8 @@ impl<P: Platform> App<P> {
         }
         // A game whose cover is another one now has it loaded afresh.
         if let Some(key) = self.changed_cover.take() {
-            self.art.forget(&key, store);
-            if let Some(path) = self.model.games.iter().find(|game| game.key() == key).and_then(|game| game.cover.clone()) {
-                self.art.prepare_cover(key, path);
+            if let Some(at) = self.model.games.iter().position(|game| game.key() == key) {
+                self.reload_cover(at, store);
             }
             changed = true;
         }

@@ -9,3 +9,6 @@ path = "src/lib.rs"
 [dependencies]
 xbox360-draw = { path = "../xenon-forge/src/crates/xbox360-draw" }
 xbox360-image = { path = "../xenon-forge/src/crates/xbox360-image" }
+
+[dev-dependencies]
+xbox360-raster = { path = "../xenon-forge/src/crates/xbox360-raster" }

@@ -14,6 +14,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use crate::covers::objects;
+use crate::covers;
 use crate::http;
 use crate::library::read_start;
 
@@ -267,7 +268,7 @@ fn background(worker: fn(), work: impl FnOnce(&Sender<Answer>) -> Answer + Send 
 /// Asks XboxUnity what it has for a title, on a thread of its own.
 pub fn ask(title_id: u32, worker: fn()) -> Option<Receiver<Answer>> {
     background(worker, move |_| {
-        let list = match http::get(&format!("http://xboxunity.net/api/TU/{title_id:08X}"), LIST_LIMIT) {
+        let list = match covers::ask_unity(&format!("http://xboxunity.net/api/TU/{title_id:08X}"), LIST_LIMIT) {
             Ok(answer) if answer.status == 200 => Ok(offers(&String::from_utf8_lossy(&answer.body))),
             Ok(answer) => Err(format!("status {}", answer.status)),
             Err(error) => Err(error.to_string()),

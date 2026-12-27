@@ -879,7 +879,8 @@ pub fn draw_downloads(canvas: &mut Canvas, model: &Model) {
     canvas.shadow(rect.offset(0.0, 4.0), 12.0, 14.0, 0.35);
     canvas.round_rect(rect, 12.0, Color::rgb(0x1d2126).alpha(0.94));
     let (left, right) = (rect.x + 18.0, rect.right() - 18.0);
-    canvas.text(left, rect.y + 6.0, Face::Small, Color::WHITE, &format!("Getting game art: {} of {} titles", got.done, got.total));
+    let doing = if got.fronts { "Getting small covers" } else { "Getting game art" };
+    canvas.text(left, rect.y + 6.0, Face::Small, Color::WHITE, &format!("{doing}: {} of {} titles", got.done, got.total));
     let remaining = format!("{} left", got.total - got.done);
     canvas.text(right - canvas.measure(Face::Small, &remaining), rect.y + 6.0, Face::Small, Color::WHITE.alpha(0.70), &remaining);
     let bar = Rect::new(left, rect.y + 31.0, right - left, 6.0);
@@ -888,7 +889,11 @@ pub fn draw_downloads(canvas: &mut Canvas, model: &Model) {
     if fraction > 0.0 {
         canvas.round_rect(Rect { w: (bar.w * fraction).max(6.0), ..bar }, 3.0, palette.base);
     }
-    let saved = format!("Downloaded {} and {}", counted(got.covers, "cover"), counted(got.screenshots, "screenshot"));
+    let saved = if got.fronts {
+        "Whole covers and screenshots come next".to_string()
+    } else {
+        format!("Downloaded {} and {}", counted(got.covers, "cover"), counted(got.screenshots, "screenshot"))
+    };
     canvas.text(left, rect.y + 45.0, Face::Small, Color::WHITE.alpha(0.70), &saved);
 }
 

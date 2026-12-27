@@ -2,13 +2,17 @@
 //! `Covers` folder beside the dashboard, and what each is about, with a
 //! picture from it, into `Details`.
 //!
-//! XboxUnity has whole wraps (back, spine and front) and is asked first. When
-//! it has none or does not answer, Microsoft's store picture of the front is
-//! taken instead, and XboxUnity is asked again another time if it was down.
+//! First every game with no cover gets Microsoft's small store picture of its
+//! front, which one request brings. Then each title has its whole wrap (back,
+//! spine and front) from XboxUnity, its details and its screenshot. Where
+//! XboxUnity has no wrap or does not answer, the front stays, and XboxUnity is
+//! asked again another time if it was down. A few titles are fetched at once.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::details;
@@ -18,11 +22,17 @@ use crate::http;
 pub(crate) const LIMIT: usize = 4 << 20;
 /// Wraps tried from one list before giving up on it.
 const TRIES: usize = 3;
-/// Games in a row that could not be reached before the run is given up.
-const UNREACHABLE: u32 = 3;
+/// Titles in a row that could not be reached before the run is given up.
+const UNREACHABLE: usize = 3;
+/// Titles fetched at once: most of the time goes on waiting for answers.
+const AT_ONCE: usize = 3;
 /// How long the console's network may take to come up, in steps.
 const START_TRIES: u32 = 4;
 const START_WAIT: Duration = Duration::from_secs(4);
+/// XboxUnity's API turns away a request made while it is answering another.
+static UNITY: Mutex<()> = Mutex::new(());
+const BUSY_TRIES: u32 = 3;
+const BUSY_WAIT: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
 /// Marks a title id that no source has a cover for.
 const NONE: &str = "none";
 /// Marks a front that was taken because XboxUnity did not answer.
@@ -46,6 +56,9 @@ impl Default for Sources {
 pub enum Found {
     /// A picture, and whether a better one should be looked for another time.
     Picture { bytes: Vec<u8>, again: bool },
+    /// No wrap: the front already here stays. `settled` when XboxUnity
+    /// answered that it has none.
+    Front { settled: bool },
     /// Neither source has one.
     Nothing,
     /// Neither source could be asked.
@@ -63,6 +76,8 @@ pub struct Want {
 /// How far a run has got.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
+    /// The small fronts are being fetched, ahead of everything else.
+    pub fronts: bool,
     /// Titles dealt with, and titles there are to deal with.
     pub done: usize,
     pub total: usize,
@@ -192,9 +207,24 @@ fn wraps(list: &str) -> Vec<Wrap> {
     found
 }
 
+/// Asks XboxUnity's API for `url`, one request at a time, and again after a
+/// moment if it is turned away. The pictures themselves need no such care.
+pub(crate) fn ask_unity(url: &str, limit: usize) -> std::io::Result<http::Response> {
+    let _one = UNITY.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut tries = 1;
+    loop {
+        let answer = http::get(url, limit)?;
+        if answer.status != 503 || tries == BUSY_TRIES {
+            return Ok(answer);
+        }
+        tries += 1;
+        std::thread::sleep(BUSY_WAIT);
+    }
+}
+
 /// What XboxUnity has for `title_id`.
 pub fn list(unity: &str, title_id: u32) -> Result<Vec<Wrap>, String> {
-    match http::get(&format!("{unity}/api/Covers/{title_id:08X}"), LIMIT) {
+    match ask_unity(&format!("{unity}/api/Covers/{title_id:08X}"), LIMIT) {
         Ok(answer) if answer.status == 200 => Ok(wraps(&String::from_utf8_lossy(&answer.body))),
         Ok(answer) => Err(format!("XboxUnity gave status {}", answer.status)),
         Err(error) => Err(format!("XboxUnity: {error}")),
@@ -221,36 +251,47 @@ pub(crate) fn remove(dir: &Path, stem: &str) {
     }
 }
 
-/// Looks for the cover of `title_id`.
-pub fn fetch(sources: &Sources, title_id: u32) -> Found {
-    let mut unity_down = None;
-    match list(&sources.unity, title_id) {
-        Ok(wraps) => {
-            for wrap in wraps.iter().take(TRIES) {
-                match http::get(&wrap.url, LIMIT) {
-                    Ok(picture) if picture.status == 200 && picture_type(&picture.body).is_some() => {
-                        return Found::Picture { bytes: picture.body, again: false };
-                    }
-                    Ok(picture) => unity_down = Some(format!("XboxUnity gave status {}", picture.status)),
-                    Err(error) => unity_down = Some(format!("XboxUnity: {error}")),
-                }
-            }
-        }
-        Err(why) => unity_down = Some(why),
-    }
-
+/// Microsoft's picture of the front, which is small. `None` when the store has
+/// none.
+fn store_front(sources: &Sources, title_id: u32) -> Result<Option<Vec<u8>>, String> {
     let front = format!("{}/content/images/66acd000-77fe-1000-9115-d802{title_id:08x}/1033/boxartlg.jpg", sources.store);
     match http::get(&front, LIMIT) {
-        Ok(picture) if picture.status == 200 && picture_type(&picture.body).is_some() => {
-            Found::Picture { bytes: picture.body, again: unity_down.is_some() }
+        Ok(picture) if picture.status == 200 && picture_type(&picture.body).is_some() => Ok(Some(picture.body)),
+        Ok(picture) if picture.status >= 500 => Err(format!("the store gave status {}", picture.status)),
+        Ok(_) => Ok(None),
+        Err(error) => Err(format!("the store: {error}")),
+    }
+}
+
+/// XboxUnity's best wrap. `None` when it has none.
+fn best_wrap(sources: &Sources, title_id: u32) -> Result<Option<Vec<u8>>, String> {
+    let mut failed = None;
+    for wrap in list(&sources.unity, title_id)?.iter().take(TRIES) {
+        match http::get(&wrap.url, LIMIT) {
+            Ok(picture) if picture.status == 200 && picture_type(&picture.body).is_some() => return Ok(Some(picture.body)),
+            Ok(picture) => failed = Some(format!("XboxUnity gave status {}", picture.status)),
+            Err(error) => failed = Some(format!("XboxUnity: {error}")),
         }
+    }
+    failed.map_or(Ok(None), Err)
+}
+
+/// Looks for the cover of `title_id`. With `have_front` there is a front here
+/// already, so only a wrap will do.
+pub fn fetch(sources: &Sources, title_id: u32, have_front: bool) -> Found {
+    let unity_down = match best_wrap(sources, title_id) {
+        Ok(Some(bytes)) => return Found::Picture { bytes, again: false },
+        Ok(None) => None,
+        Err(why) => Some(why),
+    };
+    if have_front {
+        return Found::Front { settled: unity_down.is_none() };
+    }
+    match store_front(sources, title_id) {
+        Ok(Some(bytes)) => Found::Picture { bytes, again: unity_down.is_some() },
         // With XboxUnity down, the store not having it settles nothing.
-        Ok(picture) => match unity_down {
-            Some(why) => Found::Unreachable(why),
-            None if picture.status >= 500 => Found::Unreachable(format!("the store gave status {}", picture.status)),
-            None => Found::Nothing,
-        },
-        Err(error) => Found::Unreachable(format!("the store: {error}")),
+        Ok(None) => unity_down.map_or(Found::Nothing, Found::Unreachable),
+        Err(why) => Found::Unreachable(unity_down.unwrap_or(why)),
     }
 }
 
@@ -286,13 +327,21 @@ fn keep(dir: &Path, title_id: u32, found: &Found) -> std::io::Result<Option<Path
             if picture_type(bytes).is_none() {
                 return Ok(None);
             }
-            let path = put(dir, &format!("{title_id:08X}"), bytes)?;
+            // Marked first, so that a run cut short here is taken up again.
             if *again {
                 fs::write(marker(dir, title_id, RETRY), b"")?;
-            } else {
+            }
+            let path = put(dir, &format!("{title_id:08X}"), bytes)?;
+            if !*again {
                 let _ = fs::remove_file(marker(dir, title_id, RETRY));
             }
             Ok(Some(path))
+        }
+        Found::Front { settled } => {
+            if *settled {
+                let _ = fs::remove_file(marker(dir, title_id, RETRY));
+            }
+            Ok(None)
         }
         Found::Nothing => {
             fs::write(marker(dir, title_id, NONE), b"")?;
@@ -308,81 +357,159 @@ pub struct Folders {
     pub details: PathBuf,
 }
 
-fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, send: &dyn Fn(Event)) {
+/// Whether there is a picture here already for `title_id`.
+fn has_picture(dir: &Path, title_id: u32) -> bool {
+    ["jpg", "png"].iter().any(|kind| marker(dir, title_id, kind).is_file())
+}
+
+/// Does `work` for each of `items`, `AT_ONCE` at a time, until they are done
+/// or `UNREACHABLE` in a row could not be reached, which `work` says by
+/// returning false. True when it gave up. `worker` is run by each new thread.
+fn together<T: Sync>(items: &[T], worker: fn(), work: impl Fn(&T) -> bool + Sync) -> bool {
+    let (next, failures) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let gave_up = AtomicBool::new(false);
+    let take = || {
+        while !gave_up.load(Ordering::SeqCst) {
+            let Some(item) = items.get(next.fetch_add(1, Ordering::SeqCst)) else { break };
+            if work(item) {
+                failures.store(0, Ordering::SeqCst);
+            } else if failures.fetch_add(1, Ordering::SeqCst) + 1 >= UNREACHABLE {
+                gave_up.store(true, Ordering::SeqCst);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..AT_ONCE.min(items.len()) {
+            // Where no thread starts, the others do its share.
+            let _ = std::thread::Builder::new().stack_size(256 << 10).spawn_scoped(scope, || {
+                worker();
+                take();
+            });
+        }
+        take();
+    });
+    gave_up.load(Ordering::SeqCst)
+}
+
+fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, worker: fn(), send: &(dyn Fn(Event) + Sync)) {
     let dir = &folders.covers;
     let _ = fs::create_dir_all(dir);
     let store = details::Sources { catalog: sources.catalog.clone(), store: sources.store.clone() };
-    let mut got = Progress { total: wants.len(), ..Progress::default() };
-    let (mut failures, mut start_tries) = (0, 0);
-    let mut answered = false;
-    send(Event::Progress(got));
-    for &want in wants {
+    let fronts: Vec<u32> = wants.iter().filter(|want| want.cover && !has_picture(dir, want.title_id)).map(|want| want.title_id).collect();
+    let got = Mutex::new(Progress { fronts: !fronts.is_empty(), total: if fronts.is_empty() { wants.len() } else { fronts.len() }, ..Progress::default() });
+    // Reports a change to how far the run has got.
+    let report = |change: &dyn Fn(&mut Progress)| {
+        let mut got = got.lock().unwrap_or_else(PoisonError::into_inner);
+        change(&mut got);
+        send(Event::Progress(*got));
+    };
+    report(&|_| {});
+    // Set by the first answer: until then the console may still be getting
+    // onto the network.
+    let answered = AtomicBool::new(false);
+    let patiently = |unreached: &dyn Fn() -> bool| {
+        let mut tries = 0;
+        while unreached() {
+            if answered.load(Ordering::SeqCst) || tries == START_TRIES {
+                return;
+            }
+            tries += 1;
+            std::thread::sleep(wait);
+        }
+        answered.store(true, Ordering::SeqCst);
+    };
+    let saved = |title_id: u32, path: PathBuf| {
+        send(Event::Note(format!("cover {title_id:08X}: saved")));
+        send(Event::Saved { title_id, path });
+    };
+
+    if !fronts.is_empty() {
+        together(&fronts, worker, |&title_id| {
+            let front = Mutex::new(Ok(None));
+            patiently(&|| {
+                let found = store_front(sources, title_id);
+                let unreached = found.is_err();
+                *front.lock().unwrap_or_else(PoisonError::into_inner) = found;
+                unreached
+            });
+            let front = front.into_inner().unwrap_or_else(PoisonError::into_inner);
+            let reached = front.is_ok();
+            let mut covers = 0;
+            match front {
+                // To be bettered with a wrap.
+                Ok(Some(bytes)) => match keep(dir, title_id, &Found::Picture { bytes, again: true }) {
+                    Ok(Some(path)) => {
+                        covers = 1;
+                        saved(title_id, path);
+                    }
+                    Ok(None) => {}
+                    Err(error) => send(Event::Note(format!("cover {title_id:08X}: could not be saved: {error}"))),
+                },
+                Ok(None) => {}
+                Err(why) => send(Event::Note(format!("front {title_id:08X}: {why}"))),
+            }
+            report(&|got| (got.covers, got.done) = (got.covers + covers, got.done + 1));
+            reached
+        });
+        // The network has had its time to come up.
+        answered.store(true, Ordering::SeqCst);
+        report(&|got| (got.fronts, got.done, got.total) = (false, 0, wants.len()));
+    }
+
+    let gave_up = together(wants, worker, |want| {
         let title_id = want.title_id;
-        let mut unreached = false;
+        let mut reached = true;
         if want.cover {
-            let found = loop {
-                let found = fetch(sources, title_id);
-                // The console may still be getting onto the network.
-                if matches!(found, Found::Unreachable(_)) && !answered && start_tries < START_TRIES {
-                    start_tries += 1;
-                    std::thread::sleep(wait);
-                    continue;
-                }
-                break found;
-            };
-            match &found {
-                Found::Unreachable(why) => {
-                    unreached = true;
-                    send(Event::Note(format!("cover {title_id:08X}: {why}")));
-                }
-                _ => answered = true,
+            let have_front = has_picture(dir, title_id);
+            let found = Mutex::new(Found::Nothing);
+            patiently(&|| {
+                let new = fetch(sources, title_id, have_front);
+                let unreached = matches!(new, Found::Unreachable(_));
+                *found.lock().unwrap_or_else(PoisonError::into_inner) = new;
+                unreached
+            });
+            let found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
+            if let Found::Unreachable(why) = &found {
+                reached = false;
+                send(Event::Note(format!("cover {title_id:08X}: {why}")));
             }
             match keep(dir, title_id, &found) {
                 Ok(Some(path)) => {
-                    got.covers += 1;
-                    send(Event::Note(format!("cover {title_id:08X}: saved")));
-                    send(Event::Saved { title_id, path });
+                    if !have_front {
+                        report(&|got| got.covers += 1);
+                    }
+                    saved(title_id, path);
                 }
                 Ok(None) if found == Found::Nothing => send(Event::Note(format!("cover {title_id:08X}: none to be had"))),
                 Ok(None) => {}
                 Err(error) => send(Event::Note(format!("cover {title_id:08X}: could not be saved: {error}"))),
             }
         }
+        let mut screenshots = 0;
         if want.details {
-            let fetched = loop {
-                let fetched = details::fetch(&store, &folders.details, title_id);
-                if fetched.is_err() && !answered && start_tries < START_TRIES {
-                    start_tries += 1;
-                    std::thread::sleep(wait);
-                    continue;
-                }
-                break fetched;
-            };
-            match fetched {
+            let fetched = Mutex::new(Err(String::new()));
+            patiently(&|| {
+                let new = details::fetch(&store, &folders.details, title_id);
+                let unreached = new.is_err();
+                *fetched.lock().unwrap_or_else(PoisonError::into_inner) = new;
+                unreached
+            });
+            match fetched.into_inner().unwrap_or_else(PoisonError::into_inner) {
                 Ok((info, name)) => {
-                    answered = true;
-                    got.screenshots += usize::from(info.picture.is_some());
+                    screenshots = usize::from(info.picture.is_some());
                     send(Event::Described { title_id, info, name });
                 }
                 Err(why) => {
-                    unreached = true;
+                    reached = false;
                     send(Event::Note(format!("details {title_id:08X}: {why}")));
                 }
             }
         }
-        if unreached {
-            failures += 1;
-            if failures >= UNREACHABLE {
-                send(Event::Done { got, offline: true });
-                return;
-            }
-        } else {
-            failures = 0;
-        }
-        got.done += 1;
-        send(Event::Progress(got));
-    }
-    send(Event::Done { got, offline: false });
+        report(&|got| (got.screenshots, got.done) = (got.screenshots + screenshots, got.done + 1));
+        reached
+    });
+    let got = *got.lock().unwrap_or_else(PoisonError::into_inner);
+    send(Event::Done { got, offline: gave_up });
 }
 
 /// A run in the background.
@@ -400,7 +527,7 @@ impl Downloader {
             .spawn(move || {
                 worker();
                 let send = |event| drop(sender.send(event));
-                run(&Sources::default(), &folders, &wants, START_WAIT, &send);
+                run(&Sources::default(), &folders, &wants, START_WAIT, worker, &send);
             })
             .ok()?;
         Some(Self { events })
@@ -414,11 +541,11 @@ impl Downloader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
     const JPEG: &[u8] = &[0xff, 0xd8, 0xff, 0xe0, 1, 2, 3];
+    const SMALL: &[u8] = &[0xff, 0xd8, 0xff, 0xe0, 9];
 
     /// Answers each request by its path until the test ends.
     fn serve(answer: fn(&str, &str) -> (u16, Vec<u8>)) -> String {
@@ -458,6 +585,7 @@ mod tests {
         let base = serve(|path, own| match path {
             "/api/Covers/00000001" => (200, format!(r#"[{{"url":"{own}/wrap","official":true}}]"#).into_bytes()),
             "/wrap" => (200, JPEG.to_vec()),
+            "/content/images/66acd000-77fe-1000-9115-d80200000001/1033/boxartlg.jpg" => (200, SMALL.to_vec()),
             "/api/Covers/00000002" => (200, b"[]".to_vec()),
             "/content/images/66acd000-77fe-1000-9115-d80200000002/1033/boxartlg.jpg" => (200, JPEG.to_vec()),
             "/api/Covers/00000003" => (503, Vec::new()),
@@ -467,19 +595,29 @@ mod tests {
         });
         let sources = Sources { unity: base.clone(), store: base.clone(), catalog: base };
         let picture = |again| Found::Picture { bytes: JPEG.to_vec(), again };
-        assert_eq!(fetch(&sources, 1), picture(false));
-        assert_eq!(fetch(&sources, 2), picture(false));
+        assert_eq!(fetch(&sources, 1, false), picture(false));
+        assert_eq!(fetch(&sources, 2, false), picture(false));
         // A front taken while XboxUnity is down is to be bettered later.
-        assert_eq!(fetch(&sources, 3), picture(true));
-        assert_eq!(fetch(&sources, 4), Found::Nothing);
+        assert_eq!(fetch(&sources, 3, false), picture(true));
+        assert_eq!(fetch(&sources, 4, false), Found::Nothing);
+        // With a front here, only a wrap is wanted.
+        assert_eq!(fetch(&sources, 1, true), picture(false));
+        assert_eq!(fetch(&sources, 3, true), Found::Front { settled: false });
+        assert_eq!(fetch(&sources, 4, true), Found::Front { settled: true });
 
         let dir = std::env::temp_dir().join(format!("flux-covers-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let events = RefCell::new(Vec::new());
+        let events = Mutex::new(Vec::new());
         let folders = Folders { covers: dir.clone(), details: dir.join("details") };
         let wants = |ids: &[u32]| ids.iter().map(|&title_id| Want { title_id, cover: true, details: true }).collect::<Vec<_>>();
-        run(&sources, &folders, &wants(&[1, 3, 4]), Duration::ZERO, &|event| events.borrow_mut().push(event));
-        assert!(matches!(events.borrow().last(), Some(Event::Done { got: Progress { done: 3, total: 3, covers: 2, screenshots: 0 }, offline: false })));
+        run(&sources, &folders, &wants(&[1, 3, 4]), Duration::ZERO, || {}, &|event| events.lock().unwrap().push(event));
+        let events = events.into_inner().unwrap();
+        assert!(matches!(events.last(), Some(Event::Done { got: Progress { fronts: false, done: 3, total: 3, covers: 2, screenshots: 0 }, offline: false })));
+        // Both fronts come before anything else, and one is then bettered.
+        let saved: Vec<u32> = events.iter().filter_map(|event| if let Event::Saved { title_id, .. } = event { Some(*title_id) } else { None }).collect();
+        assert_eq!(saved.len(), 3, "{saved:?}");
+        assert!(saved[..2].contains(&1) && saved[..2].contains(&3) && saved[2] == 1, "{saved:?}");
+        assert_eq!(fs::read(dir.join("00000001.jpg")).unwrap(), JPEG);
         // The catalogue's answer that it has nothing settles it.
         assert!(!details::wanted(&folders.details, 4));
         assert!(dir.join("00000001.jpg").exists());
@@ -491,17 +629,24 @@ mod tests {
     }
 
     #[test]
+    fn asks_again_when_turned_away_as_busy() {
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let base = serve(|_, _| if ASKED.fetch_add(1, Ordering::SeqCst) == 0 { (503, Vec::new()) } else { (200, br#"[{"url":"a"}]"#.to_vec()) });
+        assert_eq!(list(&base, 1).unwrap().len(), 1);
+    }
+
+    #[test]
     fn gives_up_when_nothing_answers() {
         // A port that nothing listens on.
         let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let nothing = format!("http://{closed}");
         let sources = Sources { unity: nothing.clone(), store: nothing.clone(), catalog: nothing };
         let dir = std::env::temp_dir().join(format!("flux-offline-{}", std::process::id()));
-        let events = RefCell::new(Vec::new());
+        let events = Mutex::new(Vec::new());
         let folders = Folders { covers: dir.clone(), details: dir.join("details") };
         let wants: Vec<Want> = (1..=5).map(|title_id| Want { title_id, cover: true, details: true }).collect();
-        run(&sources, &folders, &wants, Duration::ZERO, &|event| events.borrow_mut().push(event));
-        assert!(matches!(events.borrow().last(), Some(Event::Done { got: Progress { covers: 0, .. }, offline: true })));
+        run(&sources, &folders, &wants, Duration::ZERO, || {}, &|event| events.lock().unwrap().push(event));
+        assert!(matches!(events.lock().unwrap().last(), Some(Event::Done { got: Progress { covers: 0, .. }, offline: true })));
         assert!(details::wanted(&folders.details, 1), "an unreachable game is asked about again");
         assert!(wanted(&dir, 1, false), "an unreachable game is not marked as missing");
         let _ = fs::remove_dir_all(&dir);

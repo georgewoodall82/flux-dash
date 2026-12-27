@@ -76,14 +76,15 @@ takes one, which is saved in `Covers/Chosen` for that game alone and is used
 ahead of any other; X goes back to the usual one. It helps where two releases
 share a title ID, as Red Dead Redemption and Undead Nightmare do.
 
-**Downloads:** at each start Flux fetches what any Xbox game is missing, one
-title after another, with a card at the top of the screen showing how many are
-done and left. Covers go into that `Covers` folder, named after the title ID.
-[XboxUnity](https://xboxunity.net) is asked first, as it has whole wraps (back,
-spine and front). When it has none or does not answer, the front from
-Microsoft's store is used, and XboxUnity is tried again at a later start. The
-picture, developer and description shown by the game list come from
-Microsoft's store servers and go into a `Details` folder.
+**Downloads:** at each start Flux fetches what any Xbox game is missing, with a
+card at the top of the screen showing how many are done and left. Covers go into
+that `Covers` folder, named after the title ID. First every game with no cover
+gets the small front from Microsoft's store, so the library has its art within
+moments. Then, three titles at a time, come the whole wraps (back, spine and
+front) from [XboxUnity](https://xboxunity.net), which take the fronts' place.
+When it has none or does not answer, the front stays, and XboxUnity is tried
+again at a later start. The picture, developer and description shown by the
+game list come from Microsoft's store servers and go into a `Details` folder.
 
 This sends the title IDs of your games to those two services; turn it off under
 Settings, Library, **Download game art**. **Scan drives again** looks once more

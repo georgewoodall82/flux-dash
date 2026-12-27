@@ -134,6 +134,8 @@ the CPU driver.
 - Never block the drawing thread. Start background work on a new thread that
   calls `platform.worker()` first, which moves it to another core.
 - The networking can listen and connect, but not to loopback. HTTP only, no TLS.
+- XboxUnity's API answers 503 to requests that overlap: ask it through
+  `covers::ask_unity`. Its picture files can be fetched side by side.
 - Drives are FAT: names are at most 42 characters.
 - Change the copy (resolve) step or other GPU state only with a way to confirm
   it on the console. Check register values against a primary source.
