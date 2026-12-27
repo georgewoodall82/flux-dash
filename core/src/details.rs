@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::drive;
 use crate::http;
 
 const PICTURE_LIMIT: usize = 2 << 20;
@@ -139,10 +140,15 @@ fn shortened(about: &str) -> String {
     }
 }
 
+/// The text of the file at `path`, which may still be on its way to the drive.
+fn text(path: &Path) -> std::io::Result<String> {
+    drive::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// What has been saved for `title_id`, if it has been fetched. What an earlier
 /// version saved, only a maker and a description, still shows.
 fn saved(dir: &Path, title_id: u32) -> Option<Info> {
-    let mut info = match fs::read_to_string(file(dir, title_id, "info")) {
+    let mut info = match text(&file(dir, title_id, "info")) {
         Ok(text) => Info::parse(&text),
         Err(_) => {
             let text = fs::read_to_string(file(dir, title_id, "txt")).ok()?;
@@ -156,18 +162,18 @@ fn saved(dir: &Path, title_id: u32) -> Option<Info> {
 
 /// The picture saved for `title_id`, if there is one.
 pub fn picture(dir: &Path, title_id: u32) -> Option<PathBuf> {
-    Some(file(dir, title_id, "jpg")).filter(|path| path.exists())
+    Some(file(dir, title_id, "jpg")).filter(|path| drive::exists(path))
 }
 
 /// The store's name for `title_id`, if it has been fetched.
 pub fn title(dir: &Path, title_id: u32) -> Option<String> {
-    let text = fs::read_to_string(file(dir, title_id, "info")).ok()?;
+    let text = text(&file(dir, title_id, "info")).ok()?;
     text.lines().find_map(|line| line.strip_prefix("name=")).filter(|name| !name.is_empty()).map(str::to_string)
 }
 
 /// Whether `title_id` is still to be asked about.
 pub fn wanted(dir: &Path, title_id: u32) -> bool {
-    !file(dir, title_id, "info").exists()
+    !drive::exists(&file(dir, title_id, "info"))
 }
 
 /// Fetches and saves what the store has for `title_id`, and gives it back
@@ -183,22 +189,19 @@ pub fn fetch(store: &Sources, dir: &Path, title_id: u32) -> Result<(Info, String
     let xml = String::from_utf8_lossy(&answer.body);
     let mut info = facts(&xml);
     let name = element(&xml, "fullTitle").unwrap_or_default();
-    let fail = |error: std::io::Error| format!("could not be saved: {error}");
-    fs::create_dir_all(dir).map_err(fail)?;
     let picture = http::get(&format!("{}/content/images/{product}/1033/screenlg1.jpg", store.store), PICTURE_LIMIT).map_err(|error| format!("the store: {error}"))?;
     if picture.status >= 500 {
         return Err(format!("the store gave status {}", picture.status));
     }
     let pictured = picture.status == 200 && picture.body.starts_with(&[0xff, 0xd8, 0xff]);
     if pictured {
-        // Put in place whole: a game may be started while this runs.
-        let part = file(dir, title_id, "part");
-        fs::write(&part, picture.body).map_err(fail)?;
-        fs::rename(&part, file(dir, title_id, "jpg")).map_err(fail)?;
+        let (to, part) = (file(dir, title_id, "jpg"), file(dir, title_id, "part"));
+        drive::file(to.clone(), picture.body, move |bytes| drive::replace(&to, &part, bytes));
     }
     info.picture = pictured.then(|| file(dir, title_id, "jpg"));
     // Written last: its presence says the rest is settled.
-    fs::write(file(dir, title_id, "info"), info.serialize(&name)).map_err(fail)?;
+    let (to, part) = (file(dir, title_id, "info"), file(dir, title_id, "part"));
+    drive::file(to.clone(), info.serialize(&name).into_bytes(), move |bytes| drive::replace(&to, &part, bytes));
     Ok((info, name))
 }
 

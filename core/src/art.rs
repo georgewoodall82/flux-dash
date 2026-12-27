@@ -15,6 +15,7 @@ use xbox360_draw::image::{AlphaMode, Image};
 use xbox360_draw::texture::TextureStore;
 
 use crate::details::Details;
+use crate::drive;
 use crate::library::Game;
 
 /// Covers kept at once: more than any list shows. Compressed, one takes a
@@ -174,6 +175,9 @@ pub struct Art {
     /// Covers saved so far, since when, and whether that has been reported.
     prepared: usize,
     preparing: Option<Instant>,
+    notes: Vec<String>,
+    /// How many there have been.
+    noted: usize,
     frame: u64,
 }
 
@@ -190,36 +194,68 @@ fn shrink(image: Image, limit: [u32; 2]) -> Image {
     if (w, h) == (width, height) { image } else { resized(&image, w.max(1), h.max(1)) }
 }
 
+/// Pictures narrower than this are not saved ready for loading: they take
+/// little to decode, and a store front is soon replaced by a whole cover.
+const SAVED_FROM: u32 = 400;
+/// Lines about how long pictures took that are passed on, at most.
+const NOTES: usize = 100;
 /// Smaller pictures than this are never drawn small enough to need a copy.
 const SMALLEST_LEVELLED: u32 = 200;
 /// What the sides of a compressed picture are multiples of, so that those of
 /// its quarter are still whole blocks.
 const SIDE: u32 = 16;
 
+/// The mean of each block of four pixels.
+fn halved(source: &[Rgba8], width: usize) -> Vec<Rgba8> {
+    let mut pixels = Vec::with_capacity(source.len() / 4);
+    for rows in source.chunks_exact(2 * width) {
+        let (top, bottom) = rows.split_at(width);
+        pixels.extend(top.chunks_exact(2).zip(bottom.chunks_exact(2)).map(|(a, b)| {
+            let mean = |channel: fn(&Rgba8) -> u8| ((u32::from(channel(&a[0])) + u32::from(channel(&a[1])) + u32::from(channel(&b[0])) + u32::from(channel(&b[1]))) >> 2) as u8;
+            Rgba8::new(mean(|p| p.red()), mean(|p| p.green()), mean(|p| p.blue()), mean(|p| p.alpha()))
+        }));
+    }
+    pixels
+}
+
+/// The mean of the source pixels that each pixel of a `w` by `h` copy covers.
+/// Division is slow on the console, so it is done ahead: once for each place
+/// along a side, and once for each number of pixels there is to average.
+fn averaged(source: &[Rgba8], width: u32, height: u32, w: u32, h: u32) -> Vec<Rgba8> {
+    let span = |at: u32, out: u32, from: u32| (at * from / out) as usize..((at + 1) * from).div_ceil(out).min(from) as usize;
+    let across: Vec<_> = (0..w).map(|x| span(x, w, width)).collect();
+    let down: Vec<_> = (0..h).map(|y| span(y, h, height)).collect();
+    let longest = |spans: &[std::ops::Range<usize>]| spans.iter().map(ExactSizeIterator::len).max().unwrap_or(1);
+    // 2^24 over each count: exact below 256 pixels, which is all but the
+    // most extreme shrinking.
+    let shares: Vec<u32> = (0..=(longest(&across) * longest(&down)) as u32).map(|count| (1u32 << 24).div_ceil(count.max(1))).collect();
+    let width = width as usize;
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    for rows in down {
+        let block = &source[rows.start * width..rows.end * width];
+        for columns in &across {
+            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+            for row in block.chunks_exact(width) {
+                for p in &row[columns.start..columns.end] {
+                    r += u32::from(p.red());
+                    g += u32::from(p.green());
+                    b += u32::from(p.blue());
+                    a += u32::from(p.alpha());
+                }
+            }
+            let count = rows.len() * columns.len();
+            let mean = |sum: u32| if count < 256 { (sum.wrapping_mul(shares[count]) >> 24) as u8 } else { (sum / count as u32) as u8 };
+            pixels.push(Rgba8::new(mean(r), mean(g), mean(b), mean(a)));
+        }
+    }
+    pixels
+}
+
 /// Box filter to `w` by `h`.
 fn resized(image: &Image, w: u32, h: u32) -> Image {
     let (width, height) = (image.width().get(), image.height().get());
     let source = image.pixels();
-    // The source pixels that pixel `at` of `out` along a side of `from` covers.
-    let span = |at: u32, out: u32, from: u32| at * from / out..((at + 1) * from).div_ceil(out).min(from);
-    let mut pixels = Vec::with_capacity((w * h) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            let mut sum = [0u32; 4];
-            let mut count = 0;
-            for sy in span(y, h, height) {
-                for sx in span(x, w, width) {
-                    let p = source[(sy * width + sx) as usize];
-                    for (total, channel) in sum.iter_mut().zip([p.red(), p.green(), p.blue(), p.alpha()]) {
-                        *total += u32::from(channel);
-                    }
-                    count += 1;
-                }
-            }
-            let [r, g, b, a] = sum.map(|total| (total / count.max(1)) as u8);
-            pixels.push(Rgba8::new(r, g, b, a));
-        }
-    }
+    let pixels = if (w * 2, h * 2) == (width, height) { halved(source, width as usize) } else { averaged(source, width, height, w, h) };
     let size = |v| NonZeroU32::new(v).expect("at least one");
     let shrunk = match image.alpha_mode() {
         AlphaMode::Straight => Image::new_straight(size(w), size(h), pixels),
@@ -270,24 +306,58 @@ fn saved_path(cache: &Path, source: &Path, limit: [u32; 2]) -> PathBuf {
     cache.join(format!("{hash:016x}{kind}.fxt"))
 }
 
-fn save(path: &Path, (length, time): (u32, u64), levels: &Levels) {
-    let (Some(Pixels::Packed(full)), [Pixels::Packed(half), Pixels::Packed(quarter)]) = (&levels.full, &levels.smaller[..]) else {
-        return;
-    };
-    let mut bytes = Vec::with_capacity(HEADER + block_bytes(levels.width, levels.height) * 3 / 2);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(&time.to_be_bytes());
-    bytes.extend_from_slice(&(levels.width as u16).to_be_bytes());
-    bytes.extend_from_slice(&(levels.height as u16).to_be_bytes());
-    for picture in [half, quarter, full] {
-        bytes.extend(picture.words().iter().flat_map(|word| word.to_be_bytes()));
+/// A cover to be written ready for loading.
+struct Saving {
+    path: PathBuf,
+    /// The picture it was made from, whose stamp it takes: its length, and its
+    /// time where it has one yet.
+    source: PathBuf,
+    length: u32,
+    time: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+impl Saving {
+    /// `None` for a picture that is not saved.
+    fn new(path: PathBuf, source: PathBuf, (length, time): (u32, Option<u64>), levels: &Levels) -> Option<Self> {
+        let (Some(Pixels::Packed(full)), [Pixels::Packed(half), Pixels::Packed(quarter)]) = (&levels.full, &levels.smaller[..]) else {
+            return None;
+        };
+        if levels.width < SAVED_FROM {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(HEADER + block_bytes(levels.width, levels.height) * 3 / 2);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&[0; 12]);
+        bytes.extend_from_slice(&(levels.width as u16).to_be_bytes());
+        bytes.extend_from_slice(&(levels.height as u16).to_be_bytes());
+        for picture in [half, quarter, full] {
+            bytes.extend(picture.words().iter().flat_map(|word| word.to_be_bytes()));
+        }
+        Some(Self { path, source, length, time, bytes })
     }
-    // A cover that cannot be saved is prepared again next time.
-    if let Some(folder) = path.parent() {
-        let _ = fs::create_dir_all(folder);
+
+    /// Writes it, if the picture it was made from is still the one there.
+    fn write(mut self) {
+        let Some((length, time)) = stamp(&self.source) else { return };
+        if length != self.length || self.time.is_some_and(|read| read != time) {
+            return;
+        }
+        self.bytes[4..8].copy_from_slice(&length.to_be_bytes());
+        self.bytes[8..16].copy_from_slice(&time.to_be_bytes());
+        let started = Instant::now();
+        // A cover that cannot be saved is prepared again next time.
+        if let Some(folder) = self.path.parent() {
+            let _ = fs::create_dir_all(folder);
+        }
+        let _ = fs::write(&self.path, &self.bytes);
+        drive::note(format!("picture saved: {} KB in {} ms", self.bytes.len() / 1024, started.elapsed().as_millis()));
     }
-    let _ = fs::write(path, bytes);
+
+    /// Has it written in its turn, if there is room for it to wait.
+    fn queue(self) {
+        drive::spare(self.bytes.len(), move || self.write());
+    }
 }
 
 /// The size of the cover saved at `path`, and the file to read on, if it was
@@ -334,27 +404,76 @@ enum Done {
     Loaded(String, Option<Levels>),
     /// Whether it had to be prepared.
     Prepared(bool),
+    /// A line about how long something took.
+    Noted(String),
+}
+
+/// What came of a job, and what is left to do about it.
+struct Outcome {
+    done: Done,
+    saving: Option<Saving>,
+    note: Option<String>,
 }
 
 fn decode(bytes: &[u8], limit: [u32; 2]) -> Option<Levels> {
     xbox360_image::decode(bytes).ok().map(|image| levels(shrink(image, limit)))
 }
 
-fn load(source: Source, cache: Option<&Path>, want_full: bool, limit: [u32; 2]) -> Option<Levels> {
-    let mut levels = match source {
-        Source::File(path) => {
-            let stamp = stamp(&path)?;
-            let saved = cache.map(|cache| saved_path(cache, &path, limit));
-            if let Some(levels) = saved.as_deref().and_then(|saved| read_saved(saved, stamp, want_full, limit)) {
-                return Some(levels);
-            }
-            let levels = decode(&fs::read(path).ok()?, limit)?;
-            if let Some(saved) = saved {
-                save(&saved, stamp, &levels);
-            }
-            levels
+/// Reads and decodes the file at `path`, which may still be on its way to the
+/// drive, with a line on how long each part took and the stamp to save it by.
+fn decode_file(path: &Path, limit: [u32; 2]) -> Option<(Levels, (u32, Option<u64>), String)> {
+    let started = Instant::now();
+    // From memory there is no time yet: it is taken when the copy is written.
+    let (bytes, stamp) = match drive::waiting(path) {
+        Some(bytes) => {
+            let length = u32::try_from(bytes.len()).ok()?;
+            (bytes, (length, None))
         }
-        Source::Bytes(bytes) => decode(&bytes, limit)?,
+        None => {
+            let (length, time) = stamp(path)?;
+            (std::sync::Arc::new(fs::read(path).ok()?), (length, Some(time)))
+        }
+    };
+    let read = Instant::now();
+    let image = xbox360_image::decode(&bytes).ok()?;
+    let decoded = Instant::now();
+    let image = shrink(image, limit);
+    let shrunk = Instant::now();
+    let levels = levels(image);
+    let ms = |from: Instant, to: Instant| (to - from).as_millis();
+    let note = format!(
+        "picture {}: {} KB read in {} ms, decoded {} ms, shrunk {} ms, converted {} ms",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        bytes.len() / 1024,
+        ms(started, read),
+        ms(read, decoded),
+        ms(decoded, shrunk),
+        ms(shrunk, Instant::now()),
+    );
+    Some((levels, stamp, note))
+}
+
+/// The picture, and the copy of it to save and the line about it where it
+/// had to be decoded from a file.
+fn load(source: Source, cache: Option<&Path>, want_full: bool, limit: [u32; 2]) -> (Option<Levels>, Option<Saving>, Option<String>) {
+    let (mut levels, saving, note) = match source {
+        Source::File(path) => {
+            let saved = cache.map(|cache| saved_path(cache, &path, limit));
+            // Nothing saved can have been made from a file not written yet.
+            let written = stamp(&path).filter(|_| drive::waiting(&path).is_none());
+            if let Some(levels) = written.and_then(|stamp| saved.as_deref().and_then(|saved| read_saved(saved, stamp, want_full, limit))) {
+                return (Some(levels), None, None);
+            }
+            let Some((levels, stamp, note)) = decode_file(&path, limit) else {
+                return (None, None, None);
+            };
+            let saving = saved.and_then(|saved| Saving::new(saved, path, stamp, &levels));
+            (levels, saving, Some(note))
+        }
+        Source::Bytes(bytes) => match decode(&bytes, limit) {
+            Some(levels) => (levels, None, None),
+            None => return (None, None, None),
+        },
     };
     // A picture that fills the screen is never drawn small.
     if limit == WIDE_LIMIT && levels.full.is_some() {
@@ -364,23 +483,18 @@ fn load(source: Source, cache: Option<&Path>, want_full: bool, limit: [u32; 2]) 
     if !want_full && !levels.smaller.is_empty() {
         levels.full = None;
     }
-    Some(levels)
+    (Some(levels), saving, note)
 }
 
-/// Saves the cover at `path` ready for loading. True if it was not already.
-fn prepare(path: &Path, cache: &Path, limit: [u32; 2]) -> bool {
-    let Some(stamp) = stamp(path) else {
-        return false;
-    };
+/// Saves the cover at `path` ready for loading, if it is one to be saved and
+/// has not been.
+fn prepare(path: &Path, cache: &Path, limit: [u32; 2]) -> Option<(Saving, String)> {
     let saved = saved_path(cache, path, limit);
-    if open_saved(&saved, stamp, limit).is_some() {
-        return false;
+    if drive::waiting(path).is_none() && open_saved(&saved, stamp(path)?, limit).is_some() {
+        return None;
     }
-    let Some(levels) = fs::read(path).ok().and_then(|bytes| decode(&bytes, limit)) else {
-        return false;
-    };
-    save(&saved, stamp, &levels);
-    true
+    let (levels, stamp, note) = decode_file(path, limit)?;
+    Some((Saving::new(saved, path.to_path_buf(), stamp, &levels)?, note))
 }
 
 /// Reads and decodes pictures away from the drawing loop.
@@ -403,8 +517,16 @@ impl Loader {
                     worker();
                 }
                 for job in wanted {
-                    if answer.send(run(job, cache.as_deref())).is_err() {
+                    let Outcome { done, saving, note } = run(job, cache.as_deref());
+                    if answer.send(done).is_err() {
                         break;
+                    }
+                    if let Some(note) = note {
+                        let _ = answer.send(Done::Noted(note));
+                    }
+                    // The picture does not wait for its copy to be written.
+                    if let Some(saving) = saving {
+                        saving.queue();
                     }
                 }
             })
@@ -413,10 +535,16 @@ impl Loader {
     }
 }
 
-fn run(job: Job, cache: Option<&Path>) -> Done {
+fn run(job: Job, cache: Option<&Path>) -> Outcome {
     match job {
-        Job::Load { key, source, full, limit } => Done::Loaded(key, source.and_then(|source| load(source, cache, full, limit))),
-        Job::Prepare(path, limit) => Done::Prepared(cache.is_some_and(|cache| prepare(&path, cache, limit))),
+        Job::Load { key, source, full, limit } => {
+            let (levels, saving, note) = source.map_or((None, None, None), |source| load(source, cache, full, limit));
+            Outcome { done: Done::Loaded(key, levels), saving, note }
+        }
+        Job::Prepare(path, limit) => {
+            let (saving, note) = cache.and_then(|cache| prepare(&path, cache, limit)).unzip();
+            Outcome { done: Done::Prepared(saving.is_some()), saving, note }
+        }
     }
 }
 
@@ -462,6 +590,18 @@ impl Art {
     /// The same for one to be shown with [`wide`](Self::wide).
     pub fn prepare_wide(&mut self, path: PathBuf) {
         self.prepare_cover(format!("{WIDE_KEY}{}", path.to_string_lossy()), path);
+    }
+
+    fn note(&mut self, line: String) {
+        if self.noted < NOTES {
+            self.noted += 1;
+            self.notes.push(line);
+        }
+    }
+
+    /// The lines there are to log about how long pictures took.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 
     pub fn loaded(&self) -> usize {
@@ -588,6 +728,7 @@ impl Art {
                 match done {
                     Done::Loaded(..) => loader.pictures -= 1,
                     Done::Prepared(_) => loader.preparing = false,
+                    Done::Noted(_) => {}
                 }
                 answers.push(done);
             }
@@ -596,6 +737,7 @@ impl Art {
             match done {
                 Done::Loaded(key, levels) => changed |= self.take(key, levels, store),
                 Done::Prepared(made) => self.prepared += usize::from(made),
+                Done::Noted(note) => self.note(note),
             }
         }
         for at in 0..self.loaders.len() {
@@ -619,10 +761,18 @@ impl Art {
         // Without a thread it is loaded here and now.
         if self.loaders.is_empty()
             && let Some((key, index)) = self.queue.pop()
-            && let Job::Load { key, source, full, limit } = self.job(key, index, games)
         {
-            let levels = source.and_then(|source| load(source, self.cache.as_deref(), full, limit));
-            changed |= self.take(key, levels, store);
+            let job = self.job(key, index, games);
+            let Outcome { done, saving, note } = run(job, self.cache.as_deref());
+            if let Done::Loaded(key, levels) = done {
+                changed |= self.take(key, levels, store);
+            }
+            if let Some(note) = note {
+                self.note(note);
+            }
+            if let Some(saving) = saving {
+                saving.queue();
+            }
         }
         changed
     }
@@ -816,6 +966,22 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_averages_the_pixels_covered() {
+        let pixels = (0..900u32 * 600).map(|at| Rgba8::new((at % 251) as u8, (at / 900 % 241) as u8, (at * 7 % 256) as u8, 255)).collect();
+        let image = Image::new(NonZeroU32::new(900).unwrap(), NonZeroU32::new(600).unwrap(), pixels).unwrap();
+        for (w, h) in [(720, 480), (450, 300), (224, 304), (7, 5)] {
+            let got = resized(&image, w, h);
+            let span = |at: u32, out: u32, from: u32| at * from / out..((at + 1) * from).div_ceil(out).min(from);
+            for (at, pixel) in got.pixels().iter().enumerate() {
+                let (x, y) = (at as u32 % w, at as u32 / w);
+                let covered: Vec<&Rgba8> = span(y, h, 600).flat_map(|sy| span(x, w, 900).map(move |sx| (sy * 900 + sx) as usize)).map(|at| &image.pixels()[at]).collect();
+                let mean = |channel: fn(&Rgba8) -> u8| (covered.iter().map(|&p| u32::from(channel(p))).sum::<u32>() / covered.len() as u32) as u8;
+                assert_eq!([pixel.red(), pixel.green(), pixel.blue()], [mean(|p| p.red()), mean(|p| p.green()), mean(|p| p.blue())], "{w}x{h} at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
     fn a_saved_cover_is_read_back_whole_or_small_until_its_file_changes() {
         let folder = std::env::temp_dir().join(format!("flux-art-{}", std::process::id()));
         let pixels = vec![Rgba8::new(200, 100, 50, 255); 900 * 600];
@@ -825,16 +991,23 @@ mod tests {
         assert!(made.tint.iter().zip([200u8, 100, 50]).all(|(&got, was)| got.abs_diff(was) <= 8), "{:?}", made.tint);
         assert_eq!((made.width, made.height), (720, 480));
         let saved = saved_path(&folder, Path::new("Covers/A game.jpg"), LIMIT);
-        save(&saved, (1000, 5), &made);
+        // The stamp comes from the file it was made from.
+        fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("source");
+        fs::write(&source, [0; 1000]).unwrap();
+        let time = stamp(&source).unwrap().1;
+        Saving::new(saved.clone(), source.clone(), (999, None), &made).unwrap().write();
+        assert!(!saved.exists(), "made from another file");
+        Saving::new(saved.clone(), source, (1000, None), &made).unwrap().write();
         let size = |pixels: &Pixels| match pixels {
             Pixels::Packed(picture) => (picture.width().get(), picture.height().get()),
             Pixels::Plain(_) => (0, 0),
         };
-        let small = read_saved(&saved, (1000, 5), false, LIMIT).unwrap();
+        let small = read_saved(&saved, (1000, time), false, LIMIT).unwrap();
         assert!(small.full.is_none());
         assert_eq!(small.smaller.iter().map(size).collect::<Vec<_>>(), [(360, 240), (180, 120)]);
-        assert_eq!(read_saved(&saved, (1000, 5), true, LIMIT).unwrap().full.as_ref().map(size), Some((720, 480)));
-        assert!(read_saved(&saved, (1001, 5), true, LIMIT).is_none());
+        assert_eq!(read_saved(&saved, (1000, time), true, LIMIT).unwrap().full.as_ref().map(size), Some((720, 480)));
+        assert!(read_saved(&saved, (1001, time), true, LIMIT).is_none());
         let _ = fs::remove_dir_all(folder);
     }
 }

@@ -18,6 +18,7 @@ use crate::card_art::CardArt;
 use crate::config::{BESIDE_FLUX, GameList, BoxStyle, Config, ThemeKind};
 use crate::covers::{self, Downloader, Folders, Want, Wrap};
 use crate::details;
+use crate::drive;
 use crate::files::{self, FileManager};
 use crate::input::{Button, Input, PadState};
 use crate::disc::{self, Disc};
@@ -278,6 +279,10 @@ pub struct Model {
     pub disc_in: Smooth,
     /// How far the fetching of game art has got, while it runs.
     pub downloading: Option<covers::Progress>,
+    /// Downloaded files still to be written to the drive.
+    pub saving: usize,
+    /// Whether that drive is a USB one.
+    pub on_usb: bool,
     pub updates: Option<TitleUpdates>,
     /// Where the FTP server can be reached, while it runs.
     pub ftp_at: Option<String>,
@@ -636,7 +641,11 @@ impl<P: Platform> App<P> {
             ftp_at: None,
             download: None,
             busy: None,
+            saving: 0,
+            on_usb: platform.on_usb(),
         };
+        // Copies of pictures are saved by it as well as downloads.
+        drive::start(platform.worker());
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
         let mut app = Self { smoothed: false, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
         app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
@@ -846,7 +855,8 @@ impl<P: Platform> App<P> {
                 // A cover the user put there is left alone.
                 let cover = self.model.games.iter().filter(|game| game.title_id == Some(title_id)).any(|game| {
                     let fetched = game.cover.as_deref().is_some_and(|path| path.starts_with(&folders.covers));
-                    (game.cover.is_none() || fetched) && covers::wanted(&folders.covers, title_id, game.cover.is_some())
+                    // Nor one fetched already and not yet written.
+                    (game.cover.is_none() || fetched) && !covers::on_the_way(&folders.covers, title_id) && covers::wanted(&folders.covers, title_id, game.cover.is_some())
                 });
                 let details = details::wanted(&folders.details, title_id);
                 (cover || details).then_some(Want { title_id, cover, details })
@@ -1801,6 +1811,10 @@ impl<P: Platform> App<P> {
             redraw = Redraw::Yes;
         }
         self.time_loading();
+        let saving = drive::backlog();
+        if saving != std::mem::replace(&mut self.model.saving, saving) {
+            redraw = Redraw::Yes;
+        }
 
         self.profile_poll += dt;
         if self.profile_poll >= PROFILE_SECONDS {
@@ -1852,6 +1866,9 @@ impl<P: Platform> App<P> {
     /// Notes, the first few times, how long pictures took to load and the
     /// longest gap between frames while they did.
     fn time_loading(&mut self) {
+        for line in self.art.take_notes().into_iter().chain(drive::take_notes()) {
+            self.platform.note(&line);
+        }
         if let Some((count, took)) = self.art.take_prepared() {
             self.platform.note(&format!("{count} pictures prepared in {took} ms"));
         }

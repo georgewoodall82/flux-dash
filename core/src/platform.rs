@@ -86,6 +86,12 @@ pub trait Platform {
     /// Who is signed in, if anyone.
     fn profile(&mut self) -> Option<Profile>;
 
+    /// Whether the dashboard's folder is on a USB drive, which is slow to
+    /// write to.
+    fn on_usb(&self) -> bool {
+        false
+    }
+
     /// Whether covers may be fetched from the internet.
     fn online(&self) -> bool {
         false

@@ -4,14 +4,24 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 const PATH: &str = r"game:\boot.log";
 
 pub struct BootLog(Option<File>);
 
+/// `text` after the seconds since the program started.
+pub fn stamped(text: &str) -> String {
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+    format!("{:7.2}  {text}", STARTED.get_or_init(Instant::now).elapsed().as_secs_f32())
+}
+
 impl BootLog {
     /// Starts the file again.
     pub fn create() -> Self {
+        // The times are counted from here.
+        stamped("");
         Self(File::create(PATH).ok())
     }
 
@@ -33,10 +43,16 @@ impl BootLog {
         Some(file)
     }
 
-    /// Adds many lines with one write to the drive.
+    /// Adds many lines, [`stamped`] already, with one write to the drive. They
+    /// are not flushed: [`flush`](Self::flush) does that.
     pub fn lines(&mut self, lines: &[String]) {
         if let Some(file) = self.end() {
             let _ = writeln!(file, "{}", lines.join("\n"));
+        }
+    }
+
+    pub fn flush(&mut self) {
+        if let Some(file) = &self.0 {
             let _ = file.sync_all();
         }
     }
@@ -44,6 +60,7 @@ impl BootLog {
     /// A drive that cannot be written to is no reason not to start.
     pub fn line(&mut self, text: &str) {
         println!("flux: {text}");
+        let text = stamped(text);
         if let Some(file) = self.end() {
             let _ = writeln!(file, "{text}");
             let _ = file.sync_all();

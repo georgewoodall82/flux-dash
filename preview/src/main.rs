@@ -64,6 +64,10 @@ impl Platform for Host {
         println!("{line}");
     }
 
+    fn on_usb(&self) -> bool {
+        std::env::var_os("FLUX_PREVIEW_USB").is_some()
+    }
+
     fn profile(&mut self) -> Option<Profile> {
         Some(Profile { name: "Player1".into(), gamerscore: 1250, picture: None })
     }
@@ -156,6 +160,13 @@ impl Preview {
         std::fs::write(self.out.join(format!("{name}.ppm")), ppm).expect("write a screenshot");
         let triangles: usize = self.list.commands().iter().map(|c| c.triangles().len()).sum();
         println!("{name}: {} commands, {triangles} triangles", self.list.commands().len());
+    }
+}
+
+impl Drop for Preview {
+    /// Lets what was downloaded reach the drive before the program ends.
+    fn drop(&mut self) {
+        flux_core::drive::settle();
     }
 }
 

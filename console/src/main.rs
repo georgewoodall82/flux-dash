@@ -212,17 +212,17 @@ fn dashboard() -> Result<Leave, String> {
                 scanned = false;
                 let next = pending.last().map(|v| v.name.clone());
                 if next.is_some() && next != scanning {
-                    log.line(&format!("scanning {}", next.as_deref().unwrap_or_default()));
+                    app.platform.note(&format!("scanning {}", next.as_deref().unwrap_or_default()));
                     scanning = next;
                 }
             }
             None if !scanned => {
                 for folder in &app.model.config.scan {
-                    log.line(&format!("chosen folder {folder}"));
+                    app.platform.note(&format!("chosen folder {folder}"));
                 }
-                log.line(&format!("running, {} games found", app.model.games.len()));
+                app.platform.note(&format!("running, {} games found", app.model.games.len()));
                 for game in app.model.games.iter().take(LOGGED_GAMES) {
-                    log.line(&format!("  {:?} {}", game.kind, game.path.display()));
+                    app.platform.note(&format!("  {:?} {}", game.kind, game.path.display()));
                 }
                 scanned = true;
                 scanning = None;
@@ -256,7 +256,7 @@ fn dashboard() -> Result<Leave, String> {
         let open = xbox360::xam::ui::is_ui_active();
         let was_open = std::mem::replace(&mut menu_open, open);
         if open != was_open {
-            log.line(if open { "a system menu opened" } else { "the system menu closed" });
+            app.platform.note(if open { "a system menu opened" } else { "the system menu closed" });
             menu_since = (now, 0, 0);
         }
         if open {
@@ -265,7 +265,7 @@ fn dashboard() -> Result<Leave, String> {
             if seconds > menu_since.1 && seconds <= 30 {
                 menu_since.1 = seconds;
                 let (black, sampled) = display.black_in_system_picture();
-                log.line(&format!(
+                app.platform.note(&format!(
                     "menu up {seconds} s: {} frames, drawn {} times running, menu picture {black} of {sampled} black, frame {} of 1024 written",
                     menu_since.2,
                     presenter.menu_settled(),
@@ -280,7 +280,7 @@ fn dashboard() -> Result<Leave, String> {
             let seconds = since.elapsed().as_secs();
             if seconds > *noted {
                 *noted = seconds;
-                log.line(&format!("still running after {seconds} s"));
+                app.platform.note(&format!("still running after {seconds} s"));
                 if seconds >= WATCHED_SECONDS {
                     watched = None;
                 }
@@ -292,7 +292,11 @@ fn dashboard() -> Result<Leave, String> {
         }
         if redraw != Redraw::No {
             app.smoothed = app.model.config.smoothing > 1 && !presenter.unsmoothed();
+            let drawing = Instant::now();
             app.draw(&mut list, size.width, size.height);
+            if drawing.elapsed() >= SLOW {
+                app.platform.note(&format!("slow: drawing took {} ms", drawing.elapsed().as_millis()));
+            }
         }
         sent = Instant::now();
         let smoothing = samples(app.model.config.smoothing);
@@ -305,11 +309,11 @@ fn dashboard() -> Result<Leave, String> {
         }
         if smoothing != Samples::One && !smoothed_noted {
             smoothed_noted = true;
-            log.line(&format!("first smoothed frame: {attempts} attempts"));
+            app.platform.note(&format!("first smoothed frame: {attempts} attempts"));
         }
         if presenter.unsmoothed() && !unsmoothed_noted {
             unsmoothed_noted = true;
-            log.line("smoothed frames did not arrive; smoothing is off until the next start");
+            app.platform.note("smoothed frames did not arrive; smoothing is off until the next start");
             // Drawn again with the soft edges that smoothing does without.
             app.smoothed = false;
             app.draw(&mut list, size.width, size.height);
@@ -318,14 +322,14 @@ fn dashboard() -> Result<Leave, String> {
         if shown.map(|p| (p.address, p.width, p.height)) != system_picture.map(|p: xbox360_video::SystemPicture| (p.address, p.width, p.height)) {
             system_picture = shown;
             log_registers(&mut log, "shown");
-            log.line(&match shown {
+            app.platform.note(&match shown {
                 Some(p) => format!("showing the system's picture: {:#x} (at {:#x}, writable {}), format {}, {}x{}", p.address, p.base, p.writable, p.format, p.width, p.height),
                 None => "showing the dashboard's own picture again".to_string(),
             });
         }
         if attempts > 1 && redraws_noted < REDRAWS_NOTED {
             redraws_noted += 1;
-            log.line(&format!("a frame took {attempts} attempts"));
+            app.platform.note(&format!("a frame took {attempts} attempts"));
         }
         if redraw == Redraw::Ambient {
             std::thread::sleep(AMBIENT_SLEEP);

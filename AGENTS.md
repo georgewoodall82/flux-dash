@@ -38,6 +38,7 @@ In `core/src/`:
 | `art.rs`, `case_art.rs`, `card_art.rs` | Cover loading and caching, case and card pictures |
 | `library.rs`, `formats.rs`, `disc.rs` | Finding and naming games, the disc drive |
 | `covers.rs`, `details.rs`, `http.rs` | Downloading art and game details |
+| `drive.rs` | The one thread that writes what is downloaded, and reading it from memory meanwhile |
 | `picker.rs` | Choosing a game's cover from XboxUnity's |
 | `updates.rs` | Title updates |
 | `ftp.rs` | The FTP server |
@@ -128,9 +129,14 @@ the CPU driver.
 ## The console
 
 - `boot.log` beside `flux.xex` says what each step did and how long slow ones
-  took. `Platform::note` adds to it. Read it first.
+  took, each line after the seconds since the start. Read it first.
+  `Platform::note` adds to it from another thread: a synced write waits for all
+  else being written to the drive, so the drawing loop must not make one.
 - The user's console runs homebrew through Aurora. Ask before writing to it.
   Aurora's FTP has corrupted files, so read back anything uploaded and compare.
+- A USB drive can take seconds over a file. Write downloads with `drive::file`
+  and read them with `drive::read` or `drive::exists`, so nothing on screen
+  waits for the drive.
 - Never block the drawing thread. Start background work on a new thread that
   calls `platform.worker()` first, which moves it to another core.
 - The networking can listen and connect, but not to loopback. HTTP only, no TLS.

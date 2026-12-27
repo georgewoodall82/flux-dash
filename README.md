@@ -86,6 +86,12 @@ When it has none or does not answer, the front stays, and XboxUnity is tried
 again at a later start. The picture, developer and description shown by the
 game list come from Microsoft's store servers and go into a `Details` folder.
 
+What is downloaded is shown at once and written to the drive afterwards, one
+file at a time, as USB drives can take seconds over each. The card stays while
+files are still being written, and says so when Flux is on a USB drive. A game
+started or a console switched off before then loses nothing but those files,
+which are downloaded again next time.
+
 This sends the title IDs of your games to those two services; turn it off under
 Settings, Library, **Download game art**. **Scan drives again** looks once more
 for covers that were not found. Homebrew and emulators keep a blank case.

@@ -16,6 +16,7 @@ pub mod page;
 pub mod picker;
 pub mod updates;
 pub mod disc;
+pub mod drive;
 pub mod files;
 pub mod formats;
 pub mod ftp;

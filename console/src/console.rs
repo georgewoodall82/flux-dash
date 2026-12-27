@@ -1,7 +1,7 @@
 //! The console as `flux_core` sees it.
 
-use crate::bootlog::BootLog;
-use std::sync::mpsc::{self, Sender};
+use crate::bootlog::{self, BootLog};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,21 +21,44 @@ use crate::profile;
 /// The first hardware thread of the third core, which the dashboard does not
 /// draw on.
 const WORKER_MASK: u32 = 1 << 4;
+/// The other one of that core, for work that mostly waits, such as downloads:
+/// it leaves the thread beside it to read pictures.
+const BACKGROUND_MASK: u32 = 1 << 5;
 /// The second hardware thread of the second core.
 const SECOND_LOADER_MASK: u32 = 1 << 3;
 
+/// How long with nothing to log before what has been logged is flushed.
+const QUIET: Duration = Duration::from_secs(3);
+
 /// A thread that writes the lines sent to it to `boot.log`, those that have
-/// gathered all at once.
+/// gathered all at once. It flushes only once things are quiet: a flush waits
+/// for all else being written to the drive, which may be slow.
 fn start_notes() -> Option<Sender<String>> {
     let (send, lines) = mpsc::channel::<String>();
     std::thread::Builder::new()
         .stack_size(64 << 10)
         .spawn(move || {
             move_to(WORKER_MASK);
-            for line in &lines {
+            let mut unflushed = false;
+            loop {
+                let line = if unflushed {
+                    match lines.recv_timeout(QUIET) {
+                        Ok(line) => line,
+                        Err(RecvTimeoutError::Timeout) => {
+                            BootLog::append().flush();
+                            unflushed = false;
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    let Ok(line) = lines.recv() else { break };
+                    line
+                };
                 let mut batch = vec![line];
                 batch.extend(lines.try_iter());
                 BootLog::append().lines(&batch);
+                unflushed = true;
             }
         })
         .ok()?;
@@ -198,6 +221,14 @@ impl Platform for Console {
         PathBuf::from(HOME)
     }
 
+    fn on_usb(&self) -> bool {
+        // `game:` does not say which drive it is; the running file's own path
+        // does, and USB drives are the `Mass` devices.
+        let mut path = [0; 256];
+        let length = xboxkrnl::ExLoadedImageName.get().map_or(0, |name| name.copy_to(&mut path));
+        path[..length].starts_with(br"\Device\Mass")
+    }
+
     fn launch(&mut self, path: &Path, kind: LaunchKind) -> Result<(), String> {
         if !path.is_file() {
             return Err("The game is no longer there. Scan the drives again.".into());
@@ -301,12 +332,13 @@ impl Platform for Console {
     fn worker(&self) -> fn() {
         // A new thread shares the processor of the one that made it, which
         // here is the one drawing.
-        || move_to(WORKER_MASK)
+        || move_to(BACKGROUND_MASK)
     }
 
     fn loaders(&self) -> [fn(); 2] {
         // One beside the downloads and one beside the avatar, which both
-        // spend most of their time waiting.
+        // spend most of their time waiting. The downloads are on the other
+        // hardware thread of the first one's core.
         [|| move_to(WORKER_MASK), || move_to(SECOND_LOADER_MASK)]
     }
 
@@ -314,7 +346,8 @@ impl Platform for Console {
     /// that is being written to the drive, which during downloads is seconds.
     fn note(&mut self, line: &str) {
         match &self.notes {
-            Some(notes) if notes.send(line.to_string()).is_ok() => {}
+            // Stamped now: the writing may wait on the drive.
+            Some(notes) if notes.send(bootlog::stamped(line)).is_ok() => {}
             _ => BootLog::append().line(line),
         }
     }

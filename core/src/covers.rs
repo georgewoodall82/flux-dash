@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::details;
+use crate::drive;
 use crate::http;
 
 /// The most a cover or a list of covers may weigh.
@@ -328,6 +329,7 @@ fn keep(dir: &Path, title_id: u32, found: &Found) -> std::io::Result<Option<Path
                 return Ok(None);
             }
             // Marked first, so that a run cut short here is taken up again.
+            fs::create_dir_all(dir)?;
             if *again {
                 fs::write(marker(dir, title_id, RETRY), b"")?;
             }
@@ -357,9 +359,31 @@ pub struct Folders {
     pub details: PathBuf,
 }
 
-/// Whether there is a picture here already for `title_id`.
+/// Whether there is a picture here already for `title_id`, or on its way.
 fn has_picture(dir: &Path, title_id: u32) -> bool {
-    ["jpg", "png"].iter().any(|kind| marker(dir, title_id, kind).is_file())
+    ["jpg", "png"].iter().any(|kind| drive::exists(&marker(dir, title_id, kind)))
+}
+
+/// Whether a picture for `title_id` is still on its way to the drive.
+pub fn on_the_way(dir: &Path, title_id: u32) -> bool {
+    ["jpg", "png"].iter().any(|kind| drive::waiting(&marker(dir, title_id, kind)).is_some())
+}
+
+/// Keeps what was found, in its turn: a picture can be read from memory until
+/// then. True when there is one, and where it will be.
+fn keep_later(dir: &Path, title_id: u32, found: Found) -> Option<PathBuf> {
+    let folder = dir.to_path_buf();
+    match found {
+        Found::Picture { bytes, again } => {
+            let path = marker(dir, title_id, picture_type(&bytes)?);
+            drive::file(path.clone(), bytes, move |bytes| keep(&folder, title_id, &Found::Picture { bytes: bytes.to_vec(), again }).map(drop));
+            Some(path)
+        }
+        other => {
+            drive::later(move || drop(keep(&folder, title_id, &other)));
+            None
+        }
+    }
 }
 
 /// Does `work` for each of `items`, `AT_ONCE` at a time, until they are done
@@ -418,13 +442,21 @@ fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, wor
         }
         answered.store(true, Ordering::SeqCst);
     };
-    let saved = |title_id: u32, path: PathBuf| {
-        send(Event::Note(format!("cover {title_id:08X}: saved")));
+    // Hands on what was found. True when it was a picture.
+    let kept = |title_id: u32, found: Found, fetching: Duration| {
+        let size = if let Found::Picture { bytes, .. } = &found { bytes.len() / 1024 } else { 0 };
+        let Some(path) = keep_later(dir, title_id, found) else {
+            return false;
+        };
+        send(Event::Note(format!("cover {title_id:08X}: {size} KB, fetched in {} ms", fetching.as_millis())));
         send(Event::Saved { title_id, path });
+        true
     };
+    let began = Instant::now();
 
     if !fronts.is_empty() {
         together(&fronts, worker, |&title_id| {
+            let fetching = Instant::now();
             let front = Mutex::new(Ok(None));
             patiently(&|| {
                 let found = store_front(sources, title_id);
@@ -437,14 +469,7 @@ fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, wor
             let mut covers = 0;
             match front {
                 // To be bettered with a wrap.
-                Ok(Some(bytes)) => match keep(dir, title_id, &Found::Picture { bytes, again: true }) {
-                    Ok(Some(path)) => {
-                        covers = 1;
-                        saved(title_id, path);
-                    }
-                    Ok(None) => {}
-                    Err(error) => send(Event::Note(format!("cover {title_id:08X}: could not be saved: {error}"))),
-                },
+                Ok(Some(bytes)) => covers = usize::from(kept(title_id, Found::Picture { bytes, again: true }, fetching.elapsed())),
                 Ok(None) => {}
                 Err(why) => send(Event::Note(format!("front {title_id:08X}: {why}"))),
             }
@@ -453,6 +478,7 @@ fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, wor
         });
         // The network has had its time to come up.
         answered.store(true, Ordering::SeqCst);
+        send(Event::Note(format!("small fronts done after {} ms", began.elapsed().as_millis())));
         report(&|got| (got.fronts, got.done, got.total) = (false, 0, wants.len()));
     }
 
@@ -461,6 +487,7 @@ fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, wor
         let mut reached = true;
         if want.cover {
             let have_front = has_picture(dir, title_id);
+            let fetching = Instant::now();
             let found = Mutex::new(Found::Nothing);
             patiently(&|| {
                 let new = fetch(sources, title_id, have_front);
@@ -473,20 +500,16 @@ fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, wor
                 reached = false;
                 send(Event::Note(format!("cover {title_id:08X}: {why}")));
             }
-            match keep(dir, title_id, &found) {
-                Ok(Some(path)) => {
-                    if !have_front {
-                        report(&|got| got.covers += 1);
-                    }
-                    saved(title_id, path);
-                }
-                Ok(None) if found == Found::Nothing => send(Event::Note(format!("cover {title_id:08X}: none to be had"))),
-                Ok(None) => {}
-                Err(error) => send(Event::Note(format!("cover {title_id:08X}: could not be saved: {error}"))),
+            if found == Found::Nothing {
+                send(Event::Note(format!("cover {title_id:08X}: none to be had")));
+            }
+            if kept(title_id, found, fetching.elapsed()) && !have_front {
+                report(&|got| got.covers += 1);
             }
         }
         let mut screenshots = 0;
         if want.details {
+            let fetching = Instant::now();
             let fetched = Mutex::new(Err(String::new()));
             patiently(&|| {
                 let new = details::fetch(&store, &folders.details, title_id);
@@ -497,6 +520,7 @@ fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, wor
             match fetched.into_inner().unwrap_or_else(PoisonError::into_inner) {
                 Ok((info, name)) => {
                     screenshots = usize::from(info.picture.is_some());
+                    send(Event::Note(format!("details {title_id:08X}: fetched in {} ms", fetching.elapsed().as_millis())));
                     send(Event::Described { title_id, info, name });
                 }
                 Err(why) => {
@@ -509,6 +533,7 @@ fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, wor
         reached
     });
     let got = *got.lock().unwrap_or_else(PoisonError::into_inner);
+    send(Event::Note(format!("downloads done after {} ms", began.elapsed().as_millis())));
     send(Event::Done { got, offline: gave_up });
 }
 
@@ -521,6 +546,7 @@ impl Downloader {
     /// Fetches what is in `wants` into `folders`, on a thread that runs
     /// `worker` first. `None` when no thread could be started.
     pub fn start(folders: Folders, wants: Vec<Want>, worker: fn()) -> Option<Self> {
+        drive::start(worker);
         let (sender, events) = mpsc::channel();
         std::thread::Builder::new()
             .stack_size(256 << 10)
@@ -612,6 +638,7 @@ mod tests {
         let wants = |ids: &[u32]| ids.iter().map(|&title_id| Want { title_id, cover: true, details: true }).collect::<Vec<_>>();
         run(&sources, &folders, &wants(&[1, 3, 4]), Duration::ZERO, || {}, &|event| events.lock().unwrap().push(event));
         let events = events.into_inner().unwrap();
+        drive::settle();
         assert!(matches!(events.last(), Some(Event::Done { got: Progress { fronts: false, done: 3, total: 3, covers: 2, screenshots: 0 }, offline: false })));
         // Both fronts come before anything else, and one is then bettered.
         let saved: Vec<u32> = events.iter().filter_map(|event| if let Event::Saved { title_id, .. } = event { Some(*title_id) } else { None }).collect();

@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::drive;
 use crate::formats::{self, content_type};
 use crate::platform::{LaunchKind, Volume};
 
@@ -176,7 +177,10 @@ pub struct Scanner {
 
 impl Scanner {
     pub fn new(home: &Path) -> Self {
-        let covers = list(&home.join("Covers")).unwrap_or_default();
+        let folder = home.join("Covers");
+        let mut covers = list(&folder).unwrap_or_default();
+        // And those downloaded but not written yet.
+        covers.extend(drive::waiting_in(&folder).into_iter().filter_map(|path| Some((path.file_name()?.to_str()?.to_string(), path, false))));
         let chosen = list(&home.join("Covers").join(CHOSEN)).unwrap_or_default();
         Self { covers, chosen, games: Vec::new() }
     }

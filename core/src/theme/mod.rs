@@ -873,12 +873,25 @@ pub fn counted(count: usize, thing: &str) -> String {
 /// How far the fetching of game art has got: a small card at the top of the
 /// screen, over any theme, while it runs.
 pub fn draw_downloads(canvas: &mut Canvas, model: &Model) {
-    let Some(got) = model.downloading else { return };
+    // Once all is here, the card stays while it is being written.
+    if model.downloading.is_none() && model.saving == 0 {
+        return;
+    }
     let palette = colours(model);
-    let rect = card_place(model, 46.0, 78.0);
+    let height = if model.on_usb { 99.0 } else { 78.0 };
+    let rect = card_place(model, 7.0 + height / 2.0, height);
     canvas.shadow(rect.offset(0.0, 4.0), 12.0, 14.0, 0.35);
     canvas.round_rect(rect, 12.0, Color::rgb(0x1d2126).alpha(0.94));
     let (left, right) = (rect.x + 18.0, rect.right() - 18.0);
+    if model.on_usb {
+        canvas.text(left, rect.y + 70.0, Face::Small, Color::rgb(0xffc34d), "Flux is on a USB drive, so this is slower");
+    }
+    let Some(got) = model.downloading else {
+        let waiting = format!("Saving to the drive: {} left", counted(model.saving, "file"));
+        canvas.text(left, rect.y + 6.0, Face::Small, Color::WHITE, &waiting);
+        canvas.text(left, rect.y + 32.0, Face::Small, Color::WHITE.alpha(0.70), "Stop now and the rest are downloaded again");
+        return;
+    };
     let doing = if got.fronts { "Getting small covers" } else { "Getting game art" };
     canvas.text(left, rect.y + 6.0, Face::Small, Color::WHITE, &format!("{doing}: {} of {} titles", got.done, got.total));
     let remaining = format!("{} left", got.total - got.done);
