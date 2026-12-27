@@ -146,6 +146,17 @@ the CPU driver.
 - Change the copy (resolve) step or other GPU state only with a way to confirm
   it on the console. Check register values against a primary source.
 - Measure frame rate from one flip to the next, not by loop time.
+  `boot.log` reports it about every 300 moving frames, those with the aisle of
+  games counted apart.
+- Frames are sent from the second core (`sender.rs`), which owns the display and
+  the renderer. The main loop makes textures and draws lists, and hands both
+  over with `Sender::show`, so what it wants to know about the screen comes back
+  from there. The chip draws each frame while the next is sent and prepared
+  (`presenter.rs`), so a frame shows when the next is handed over: call
+  `Sender::flush` before anything that stops the loop sending more.
+- The console cuts a quad list's quads from their first corner and Xenia Canary
+  from their second. Flux finds out at startup (`quad_split` in `main.rs`), so
+  that both draw right, and `boot.log` says which.
 - Never shut the avatar system down or free its buffers: it crashed the console.
   The `ABadAvatar` profile's avatar is never loaded, as that runs an exploit.
 

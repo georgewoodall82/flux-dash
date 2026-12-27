@@ -27,6 +27,14 @@ const BACKGROUND_MASK: u32 = 1 << 5;
 /// The second hardware thread of the second core.
 const SECOND_LOADER_MASK: u32 = 1 << 3;
 
+/// The first hardware thread of the second core, which frames are sent from.
+const SENDER_MASK: u32 = 1 << 2;
+
+/// Moves the running thread to where frames are sent from.
+pub fn to_sender_core() {
+    move_to(SENDER_MASK);
+}
+
 /// How long with nothing to log before what has been logged is flushed.
 const QUIET: Duration = Duration::from_secs(3);
 

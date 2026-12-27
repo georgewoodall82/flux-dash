@@ -3,11 +3,12 @@
 //! round: past the last game comes the first again.
 
 use std::f32::consts::FRAC_PI_2;
+use std::time::Instant;
 
 use crate::app::{Model, WIDTH};
 use crate::art::Art;
 use crate::assets::Icon;
-use crate::canvas::{Canvas, Color, Rect, Warp};
+use crate::canvas::{length, Canvas, Color, Rect, Warp};
 use crate::case_art::TOP_MARGIN;
 use crate::config::{BoxStyle, GameList};
 use crate::library::{Category, Game};
@@ -48,7 +49,11 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize], 
     }
     let mut scene = Scene { canvas, art, model, games, pos, fade, stage };
     match model.config.game_list() {
-        GameList::Aisle => scene.aisle(),
+        GameList::Aisle => {
+            let began = Instant::now();
+            scene.aisle();
+            *scene.canvas.aisle.get_or_insert_default() += began.elapsed();
+        }
         GameList::Carousel => scene.carousel(),
         GameList::Lineup => scene.lineup(),
         _ => scene.bookshelf(),
@@ -144,19 +149,26 @@ impl Pose {
         Self { x: lerp(self.x, to.x, t), y: lerp(self.y, to.y, t), z: lerp(self.z, to.z, t), yaw: lerp(self.yaw, to.yaw, t) }
     }
 
-    /// Its own directions: along its front towards the side it opens at, down,
-    /// and out of its front.
-    fn axes(self) -> [[f32; 3]; 3] {
+    fn turned(self) -> Turned {
+        // Its own directions: along its front towards the side it opens at,
+        // down, and out of its front.
         let (sin, cos) = self.yaw.sin_cos();
-        [[cos, 0.0, sin], [0.0, 1.0, 0.0], [sin, 0.0, -cos]]
+        Turned { centre: [self.x, self.y, self.z], axes: [[cos, 0.0, sin], [0.0, 1.0, 0.0], [sin, 0.0, -cos]] }
     }
+}
 
+/// A case in its place with its turn worked out, which all its points need.
+#[derive(Clone, Copy)]
+struct Turned {
+    centre: [f32; 3],
+    axes: [[f32; 3]; 3],
+}
+
+impl Turned {
     /// The place in the room of a point of the case: across its front, down
     /// and out of it, each -1 to 1 from one side of it to the other.
     fn room(self, v: [f32; 3]) -> [f32; 3] {
-        let axes = self.axes();
-        let centre = [self.x, self.y, self.z];
-        std::array::from_fn(|i| centre[i] + (0..3).map(|axis| v[axis] * CASE[axis] / 2.0 * axes[axis][i]).sum::<f32>())
+        std::array::from_fn(|i| self.centre[i] + (0..3).map(|axis| v[axis] * CASE[axis] / 2.0 * self.axes[axis][i]).sum::<f32>())
     }
 
     /// Where that point is on screen.
@@ -168,8 +180,7 @@ impl Pose {
 
     /// The way a part of the surface facing along `v` faces in the room.
     fn normal(self, v: [f32; 3]) -> [f32; 3] {
-        let axes = self.axes();
-        unit(std::array::from_fn(|i| (0..3).map(|axis| v[axis] * axes[axis][i]).sum()))
+        unit(std::array::from_fn(|i| (0..3).map(|axis| v[axis] * self.axes[axis][i]).sum()))
     }
 }
 
@@ -202,7 +213,7 @@ fn facing([a, b, c, _]: [[f32; 2]; 4]) -> bool {
 /// quarter round along each edge and an eighth of a ball at each corner.
 #[derive(Clone, Copy)]
 struct Shape {
-    pose: Pose,
+    pose: Turned,
     stage: Stage,
     /// How far in from the sides the flat faces stop, as parts of the case.
     inset: [f32; 3],
@@ -212,7 +223,7 @@ struct Shape {
 }
 
 impl Shape {
-    fn new(pose: Pose, stage: Stage, bevel: [f32; 3]) -> Self {
+    fn new(pose: Turned, stage: Stage, bevel: [f32; 3]) -> Self {
         Self { pose, stage, inset: std::array::from_fn(|i| 1.0 - 2.0 * bevel[i] / CASE[i]), rim: [Color::BLACK; 2] }
     }
 
@@ -434,7 +445,7 @@ impl Shape {
     /// `over` is, square to the way the edge from `from` to `along` runs.
     fn pixels(canvas: &Canvas, from: [f32; 2], along: [f32; 2], over: [f32; 2]) -> f32 {
         let run = [along[0] - from[0], along[1] - from[1]];
-        let width = ((over[0] - from[0]) * run[1] - (over[1] - from[1]) * run[0]).abs() / run[0].hypot(run[1]).max(0.001);
+        let width = ((over[0] - from[0]) * run[1] - (over[1] - from[1]) * run[0]).abs() / length(run[0], run[1]).max(0.001);
         width * canvas.scale()
     }
 
@@ -525,7 +536,7 @@ fn slanted(canvas: &mut Canvas, corners: [[f32; 2]; 4], across: f32, [shade, shi
     let [tl, tr, br, bl] = corners;
     let tall = (bl[1] - tl[1] + br[1] - tr[1]) / 2.0;
     let from = Rect::new(tl[0], tl[1], tall * across / CASE[1], bl[1] - tl[1]);
-    canvas.warp = Some(Warp { from, to: corners });
+    canvas.warp = Some(Warp::new(from, corners));
     canvas.shade = shade;
     if shine > 0.0 {
         // Below the rounded foot, `foot` of the face's height.
@@ -603,13 +614,22 @@ impl<'a> Scene<'a, '_> {
             }
             let pose = self.pose(place, t);
             // Off the right of the screen, or too near the eye to be in view.
-            if pose.z < 200.0 || pose.point(stage, [-1.0, -1.0, -1.0])[0] > WIDTH {
+            if pose.z < 200.0 || pose.turned().point(stage, [-1.0, -1.0, -1.0])[0] > WIDTH {
                 continue;
             }
             self.canvas.opacity = self.fade * ((115.0 + d) / 20.0).clamp(0.0, 1.0);
             // The next one nearer covers the front, unless it has been taken.
-            self.case_in_aisle(place, pose, out(d + 1.0) > 0.0 || t > 0.0, t);
+            let front = out(d + 1.0) > 0.0 || t > 0.0;
+            // One stood in the row with its front covered overlaps no other,
+            // and most are such: their pieces are drawn together.
+            if front {
+                self.canvas.release();
+            } else {
+                self.canvas.gather();
+            }
+            self.case_in_aisle(place, pose, front, t);
         }
+        self.canvas.release();
         // The one farther out of the shelf goes over the one going back.
         taken.sort_by(|a, b| a.1.total_cmp(&b.1));
         for (place, t) in taken {
@@ -634,6 +654,7 @@ impl<'a> Scene<'a, '_> {
         let (index, game) = self.game(place);
         let stage = self.stage;
         let rounded = (t * 4.0).min(1.0);
+        let pose = pose.turned();
         let mut shape = Shape::new(pose, stage, [lerp(SHELF_BEVEL[0], BEVEL[0], rounded), lerp(SHELF_BEVEL[1], BEVEL[1], rounded), BEVEL[2] * rounded]);
         // Darker on the shelf, where the next one stands over it.
         let shade = 0.30 * (1.0 - t);

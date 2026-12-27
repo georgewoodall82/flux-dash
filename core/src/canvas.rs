@@ -161,17 +161,25 @@ impl Card {
 /// the shorter, or one merely stretched.
 #[derive(Clone, Copy)]
 pub struct Warp {
-    pub from: Rect,
-    pub to: [[f32; 2]; 4],
+    from: Rect,
+    to: [[f32; 2]; 4],
+    /// How long its left and right sides are, which every point needs.
+    sides: [f32; 2],
 }
 
 impl Warp {
+    /// `from` onto the four corners `to`.
+    pub fn new(from: Rect, to: [[f32; 2]; 4]) -> Self {
+        let [tl, tr, br, bl] = to;
+        let tall = |a: [f32; 2], b: [f32; 2]| length(b[0] - a[0], b[1] - a[1]);
+        Self { from, to, sides: [tall(tl, bl), tall(tr, br)] }
+    }
+
     fn map(self, [x, y]: [f32; 2]) -> [f32; 2] {
         let (u, v) = ((x - self.from.x) / self.from.w, (y - self.from.y) / self.from.h);
         let [tl, tr, br, bl] = self.to;
         // In perspective the nearer, taller side takes more of the width.
-        let tall = |a: [f32; 2], b: [f32; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
-        let (left, right) = (tall(tl, bl), tall(tr, br));
+        let [left, right] = self.sides;
         let u = u * left / ((1.0 - u) * right + u * left).max(0.001);
         [0, 1].map(|i| {
             let top = tl[i] + (tr[i] - tl[i]) * u;
@@ -192,6 +200,49 @@ struct Mirror {
 /// affine texture mapping of the GPU is not visible.
 const CARD_STRIPS: usize = 16;
 
+/// The length of a line `x` across and `y` down. `hypot` is worked out in
+/// software on the console; a square root is one instruction there.
+pub fn length(x: f32, y: f32) -> f32 {
+    (x * x + y * y).sqrt()
+}
+
+/// Triangles drawn with one state, held back to go out together.
+struct Batch {
+    state: DrawState,
+    vertices: Vec<Vertex>,
+    triangles: Vec<[u32; 3]>,
+}
+
+/// What has been drawn of things that stand apart from each other, their
+/// alike pieces put together. Every change of picture or clip is a draw of its
+/// own, and many small things cost more in draws than in triangles.
+#[derive(Default)]
+struct Gathered {
+    batches: Vec<Batch>,
+    /// The batch that the thing being drawn has got to: nothing of it may go
+    /// earlier, or it would be under what it was drawn over.
+    from: usize,
+}
+
+impl Gathered {
+    fn add(&mut self, state: DrawState, vertices: &[Vertex], triangles: &[[u32; 3]]) {
+        let at = match self.batches[self.from..].iter().position(|batch| batch.state == state) {
+            Some(found) => self.from + found,
+            // Straight after, so that the next thing finds what follows it.
+            None => {
+                let at = (self.from + 1).min(self.batches.len());
+                self.batches.insert(at, Batch { state, vertices: Vec::new(), triangles: Vec::new() });
+                at
+            }
+        };
+        let batch = &mut self.batches[at];
+        let base = batch.vertices.len() as u32;
+        batch.vertices.extend_from_slice(vertices);
+        batch.triangles.extend(triangles.iter().map(|triangle| triangle.map(|index| index + base)));
+        self.from = at;
+    }
+}
+
 pub struct Canvas<'a> {
     list: &'a mut DrawList,
     pub assets: &'a Assets,
@@ -201,6 +252,10 @@ pub struct Canvas<'a> {
     pub focus: Option<usize>,
     /// Where the largest case of that game was drawn this frame, and its turn.
     pub focused: Option<(Rect, f32)>,
+    gathered: Option<Gathered>,
+    /// The last two corner colours turned into bytes. Most corners repeat one
+    /// of them, and turning floats into integers is slow on the console.
+    converted: [(Color, Rgba8); 2],
     /// A quarter turn, made before anything else is done to a point.
     turn: Option<Warp>,
     /// Multiplies the opacity of everything drawn.
@@ -210,6 +265,11 @@ pub struct Canvas<'a> {
     /// Whether rectangles get a soft edge a pixel wide, however they are
     /// turned.
     pub soft: bool,
+    /// How much of the light caught on the film over a case's front is drawn.
+    /// It pales what is under it, so a case looked at closely goes without.
+    pub film: f32,
+    /// How long drawing the aisle of games took, where one was drawn.
+    pub aisle: Option<std::time::Duration>,
     /// The renderer smooths the edges of triangles itself, so flat shapes are
     /// not faded out past theirs as well, which would blur them.
     pub smoothed: bool,
@@ -233,10 +293,14 @@ impl<'a> Canvas<'a> {
             focus: None,
             focused: None,
             warp: None,
+            gathered: None,
+            converted: [(Color { r: f32::NAN, g: 0.0, b: 0.0, a: 0.0 }, Rgba8::TRANSPARENT); 2],
             turn: None,
             opacity: 1.0,
             shade: 0.0,
             soft: false,
+            film: 1.0,
+            aisle: None,
             smoothed: false,
             text_scale: 1.0,
             mirror: None,
@@ -277,17 +341,49 @@ impl<'a> Canvas<'a> {
         let position = [self.origin[0] + position[0] * self.scale, self.origin[1] + position[1] * self.scale];
         let light = 1.0 - self.shade;
         let color = Color { r: color.r * light, g: color.g * light, b: color.b * light, a: color.a };
-        let color = color.alpha(opacity).premultiplied();
+        let color = self.bytes(color.alpha(opacity));
         self.vertices.push(Vertex { position, uv: [u, v], color });
         self.vertices.len() as u32 - 1
     }
 
+    fn bytes(&mut self, color: Color) -> Rgba8 {
+        let [last, before] = self.converted;
+        if color == last.0 {
+            return last.1;
+        }
+        let bytes = if color == before.0 { before.1 } else { color.premultiplied() };
+        self.converted = [(color, bytes), last];
+        bytes
+    }
+
     fn flush(&mut self, texture: Option<TextureId>) {
         let state = DrawState { texture, clip: self.clip, ..DrawState::default() };
-        // Only an index out of range or more than 2^32 vertices fail.
-        let _ = self.list.push(state, &self.vertices, &self.triangles);
+        match &mut self.gathered {
+            Some(gathered) => gathered.add(state, &self.vertices, &self.triangles),
+            // Only an index out of range or more than 2^32 vertices fail.
+            None => {
+                let _ = self.list.push(state, &self.vertices, &self.triangles);
+            }
+        }
         self.vertices.clear();
         self.triangles.clear();
+    }
+
+    /// Starts a thing that overlaps none of the others started since the last
+    /// [`Self::release`]. What is drawn of them is held until then. Only
+    /// where the chip smooths edges: the soft edges made without it lie over
+    /// the neighbours, so there the order counts.
+    pub fn gather(&mut self) {
+        if self.smoothed {
+            self.gathered.get_or_insert_with(Gathered::default).from = 0;
+        }
+    }
+
+    /// Draws what [`Self::gather`] held back.
+    pub fn release(&mut self) {
+        for batch in self.gathered.take().into_iter().flat_map(|gathered| gathered.batches) {
+            let _ = self.list.push(batch.state, &batch.vertices, &batch.triangles);
+        }
     }
 
     /// Draws on its side, top to the right: what `draw` puts in the upright
@@ -295,7 +391,7 @@ impl<'a> Canvas<'a> {
     pub fn sideways(&mut self, rect: Rect, unit: f32, draw: impl FnOnce(&mut Self, Rect)) {
         let across = Rect::new(rect.x, rect.y, rect.h / unit, rect.w / unit);
         let to = [[rect.right(), rect.y], [rect.right(), rect.bottom()], [rect.x, rect.bottom()], [rect.x, rect.y]];
-        let outer = self.turn.replace(Warp { from: across, to });
+        let outer = self.turn.replace(Warp::new(across, to));
         draw(self, across);
         self.turn = outer;
     }
@@ -394,7 +490,14 @@ impl<'a> Canvas<'a> {
     pub fn mirrored(&mut self, axis: f32, depth: f32, strength: f32, draw: impl FnOnce(&mut Self)) {
         self.mirror = Some(Mirror { axis, depth, strength });
         // The far side of a turned card reflects from a little higher up.
-        self.clipped(Rect::new(-2000.0, axis - depth * 0.5, 6000.0, depth * 1.5), draw);
+        let limits = Rect::new(-2000.0, axis - depth * 0.5, 6000.0, depth * 1.5);
+        // Things gathered share their draws, which a clip of each one's own
+        // would undo. It only trims what has already faded to nothing.
+        if self.gathered.is_some() {
+            draw(self);
+        } else {
+            self.clipped(limits, draw);
+        }
         self.mirror = None;
     }
 
@@ -755,8 +858,8 @@ impl<'a> Canvas<'a> {
     pub fn stretched_part(&mut self, corners: [[f32; 2]; 4], texture: TextureId, uv: [f32; 4], top: Color, bottom: Color) {
         let [tl, tr, ..] = corners;
         // Long enough to be cut into as many strips as the perspective needs.
-        let from = Rect::new(0.0, 0.0, (tr[0] - tl[0]).hypot(tr[1] - tl[1]).max(1.0), 1.0);
-        let outer = (self.warp.replace(Warp { from, to: corners }), std::mem::replace(&mut self.soft, false));
+        let from = Rect::new(0.0, 0.0, length(tr[0] - tl[0], tr[1] - tl[1]).max(1.0), 1.0);
+        let outer = (self.warp.replace(Warp::new(from, corners)), std::mem::replace(&mut self.soft, false));
         self.image_part(from, texture, uv, top, bottom);
         (self.warp, self.soft) = outer;
     }
@@ -764,7 +867,7 @@ impl<'a> Canvas<'a> {
     /// A line a pixel wide from `a` to `b`, fading to nothing either side, so
     /// that many of them close together do not ripple.
     pub fn hairline(&mut self, a: [f32; 2], b: [f32; 2], color: Color) {
-        let length = (b[0] - a[0]).hypot(b[1] - a[1]).max(0.001);
+        let length = length(b[0] - a[0], b[1] - a[1]).max(0.001);
         let pixel = 1.0 / self.scale.max(0.001);
         let out = [(a[1] - b[1]) / length * pixel, (b[0] - a[0]) / length * pixel];
         let clear = color.alpha(0.0);
@@ -873,5 +976,31 @@ impl<'a> Canvas<'a> {
     pub fn text_shadowed(&mut self, x: f32, y: f32, face: Face, color: Color, text: &str) -> f32 {
         self.text(x + 1.0, y + 2.0, face, Color::BLACK.alpha(0.35 * color.a), text);
         self.text(x, y, face, color, text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gathered_things_share_draws_and_keep_their_own_order() {
+        // Told apart by their clips, as a texture cannot be made here.
+        let state = |left| DrawState { clip: Some(ClipRect { left, top: 0, right: 9, bottom: 9 }), ..DrawState::default() };
+        let mut gathered = Gathered::default();
+        let corner = Vertex { position: [0.0; 2], uv: [0.0; 2], color: Color::WHITE.premultiplied() };
+        // Two things of a plate, then a picture of their own, then a shadow.
+        for picture in [1, 2, 1] {
+            gathered.from = 0;
+            for draw in [0, picture, 3] {
+                gathered.add(state(draw), &[corner; 3], &[[0, 1, 2]]);
+            }
+        }
+        let order: Vec<_> = gathered.batches.iter().map(|batch| batch.state.clip.unwrap().left).collect();
+        assert_eq!(order[0], 0);
+        assert_eq!(order[3], 3);
+        assert_eq!(order.len(), 4);
+        // Indices stay with their own vertices.
+        assert_eq!(gathered.batches[0].triangles, [[0, 1, 2], [3, 4, 5], [6, 7, 8]]);
     }
 }

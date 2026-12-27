@@ -8,21 +8,23 @@ mod console;
 mod presenter;
 mod profile;
 mod scaler_data;
+mod sender;
 
 use std::time::{Duration, Instant};
 
 use flux_core::platform::Platform;
 use flux_core::{App, Redraw};
-use xbox360_draw::draw::DrawList;
+use xbox360_draw::draw::{DrawList, DrawState, Rgba8, Vertex};
 use xbox360::sys::mmio::GpuRegisters;
 use xbox360::sys::xboxkrnl::{self, DisplayInformation};
-use xbox360_gpu::Gpu;
+use xbox360_gpu::{Gpu, QuadSplit};
 use xbox360_gpu::Samples;
 use xbox360_video::{Display, FrameView};
 
 use crate::bootlog::BootLog;
 use crate::console::{Console, Leave};
 use crate::presenter::Presenter;
+use crate::sender::{Frame, Sender};
 
 /// How long the loop sleeps when there is nothing to draw: often enough for
 /// the controller to feel immediate.
@@ -38,6 +40,8 @@ const AMBIENT_SLEEP: Duration = Duration::from_millis(15);
 const STACK: usize = 1 << 20;
 /// Frames that needed drawing again that are noted in `boot.log`, at most.
 const REDRAWS_NOTED: u32 = 20;
+/// Reports on the frame rate in `boot.log`, at most.
+const RATES_NOTED: u32 = 40;
 /// How often a frame goes out when nothing has changed. The console's own menus
 /// are drawn onto the title's frames, so some must always be coming.
 const KEEP_ALIVE: Duration = Duration::from_millis(250);
@@ -137,6 +141,49 @@ fn check_first_frame(display: &mut Display, log: &mut BootLog) {
     log.line(&format!("GPU finished the first frame, {} of 1024 sampled pixels written", display.sample_shown()));
 }
 
+/// Which way the chip cuts a quad list's quads, found by drawing one that is
+/// white in one corner only and reading it back: cut from that corner nearly
+/// all of it is lit, cut the other way half of it is black. `None` if it shows
+/// neither, and the frames then go as triangles.
+fn quad_split(display: &mut Display, gpu: &mut Gpu, log: &mut BootLog) -> Option<QuadSplit> {
+    let size = display.size();
+    let (width, height) = (size.width as f32, size.height as f32);
+    let corner = |x, y, color| Vertex { position: [x, y], color, ..Vertex::default() };
+    let black = Rgba8(0);
+    let corners = [corner(0.0, 0.0, Rgba8::WHITE), corner(width, 0.0, black), corner(width, height, black), corner(0.0, height, black)];
+    let mut list = DrawList::new();
+    list.set_clear_color(Some(black));
+    list.push(DrawState::default(), &corners, &[[0, 1, 2], [0, 2, 3]]).ok()?;
+    gpu.set_quads(Some(QuadSplit::FirstThird));
+    display.mark_back_buffer();
+    gpu.render_unshown(display, &list).ok()?;
+    let sent = Instant::now();
+    while !display.ring().pipeline_drained() {
+        if sent.elapsed() > FIRST_FRAME_LIMIT {
+            log.line("quads: the GPU never finished the test");
+            return None;
+        }
+        std::thread::sleep(IDLE_SLEEP);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let (mut drawn, mut dark) = (0, 0);
+    for word in display.back_samples() {
+        drawn += 1;
+        // Black has three zero bytes, whatever its alpha.
+        if word.to_be_bytes().iter().filter(|&&byte| byte == 0).count() >= 3 {
+            dark += 1;
+        }
+    }
+    let split = match dark * 100 / drawn.max(1) {
+        _ if drawn < 512 => None,
+        0..=10 => Some(QuadSplit::FirstThird),
+        40..=60 => Some(QuadSplit::SecondFourth),
+        _ => None,
+    };
+    log.line(&format!("quads: {dark} of {drawn} sampled pixels black, cut {split:?}"));
+    split
+}
+
 /// The renderer's samples for the smoothing setting.
 fn samples(smoothing: u8) -> Samples {
     match smoothing {
@@ -182,22 +229,47 @@ fn dashboard() -> Result<Leave, String> {
     gpu.render(&mut display, &list).map_err(|e| format!("frame: {e}"))?;
     log.line("first frame sent to the GPU");
     check_first_frame(&mut display, &mut log);
-    // Shown again the way every later frame is, so that it surely arrives.
+    // Twice if need be: an emulator may skip the first draw of a new kind.
+    let split = quad_split(&mut display, &mut gpu, &mut log).or_else(|| quad_split(&mut display, &mut gpu, &mut log));
+    gpu.set_quads(split);
     display.set_system_scalers(scaler_data::for_menus(width, height));
-    let mut presenter = Presenter::new();
+    // From here the frames go out from another core, and this one only makes
+    // the textures and works out what to draw.
+    let (mut textures, renderer) = gpu.split();
+    let mut sender = Sender::start(display, renderer, Presenter::new(), console::to_sender_core, STACK).map_err(|e| format!("sending thread: {e}"))?;
+    // Lists that have been sent, to draw over.
+    let mut spares: Vec<DrawList> = Vec::new();
     // While a menu is up: since when, the seconds noted and the frames sent.
     let mut menu_since = (Instant::now(), 0, 0u32);
-    let smoothing = samples(app.model.config.smoothing);
-    presenter.show(&mut display, &mut gpu, &list, smoothing).map_err(|e| format!("frame: {e}"))?;
+    // Shown again the way every later frame is, so that it surely arrives.
+    let first = Frame {
+        list: Some((std::mem::replace(&mut list, DrawList::new()), app.aisle)),
+        changes: textures.take_changes(),
+        samples: samples(app.model.config.smoothing),
+        following: false,
+        prepared: Duration::ZERO,
+        look: false,
+        count: false,
+    };
+    if sender.show(first).is_err() {
+        return Err(sender.stop().err().unwrap_or_default());
+    }
+    // Whether `list` holds a picture not handed over yet.
+    let mut fresh = false;
 
     let mut redraws_noted = 0;
+    let mut rates_noted = 0;
+    // Whether the loop has slept since the last frame was sent.
+    let mut rested = true;
     let mut smoothed_noted = false;
-    let mut unsmoothed_noted = false;
+    // The sending thread has given up on smoothing.
+    let mut unsmoothed = false;
     let mut last = Instant::now();
     let mut scanning = None;
     let mut scanned = false;
     let mut menu_open = false;
     let mut system_picture = None;
+    let mut menu_settled = 0;
     let mut sent = Instant::now();
     // Since when the dashboard is being watched, and the seconds noted.
     let mut watched: Option<(Instant, u64)> = None;
@@ -206,6 +278,52 @@ fn dashboard() -> Result<Leave, String> {
         // A long stall must not become a long jump.
         let dt = (now - last).as_secs_f32().min(0.05);
         last = now;
+
+        while let Some(shown) = sender.results() {
+            spares.extend(shown.spare.filter(|_| spares.len() < 2));
+            menu_settled = shown.menu_settled;
+            if let Some(rate) = shown.rate.filter(|_| rates_noted < RATES_NOTED) {
+                rates_noted += 1;
+                app.platform.note(&format!("{}p {}: {rate}", size.height, app.model.config.theme.name()));
+            }
+            if let Some(rate) = shown.counted {
+                app.platform.note(&format!("{}p {}: {rate}", size.height, app.model.config.theme.name()));
+            }
+            if let Some((black, sampled, written)) = shown.looked {
+                app.platform.note(&format!(
+                    "menu up {} s: {} frames, drawn {menu_settled} times running, menu picture {black} of {sampled} black, frame {written} of 1024 written",
+                    menu_since.1, menu_since.2
+                ));
+            }
+            if shown.took >= SLOW {
+                app.platform.note(&format!("slow: showing took {} ms", shown.took.as_millis()));
+            }
+            if app.smoothed && !smoothed_noted && shown.attempts > 0 {
+                smoothed_noted = true;
+                app.platform.note(&format!("first smoothed frame: {} attempts", shown.attempts));
+            }
+            if shown.attempts > 1 && redraws_noted < REDRAWS_NOTED {
+                redraws_noted += 1;
+                app.platform.note(&format!("a frame took {} attempts", shown.attempts));
+            }
+            if shown.unsmoothed && !unsmoothed {
+                unsmoothed = true;
+                app.platform.note("smoothed frames did not arrive; smoothing is off until the next start");
+                // Drawn again with the soft edges that smoothing does without.
+                app.smoothed = false;
+                app.draw(&mut list, size.width, size.height);
+                fresh = true;
+            }
+            let picture = shown.system_picture;
+            if picture.map(|p| (p.address, p.width, p.height)) != system_picture.map(|p: xbox360_video::SystemPicture| (p.address, p.width, p.height)) {
+                system_picture = picture;
+                log_registers(&mut log, "shown");
+                app.platform.note(&match picture {
+                    Some(p) => format!("showing the system's picture: {:#x} (at {:#x}, writable {}), format {}, {}x{}", p.address, p.base, p.writable, p.format, p.width, p.height),
+                    None => "showing the dashboard's own picture again".to_string(),
+                });
+            }
+        }
 
         match &app.model.scanning {
             Some((_, pending)) => {
@@ -232,20 +350,25 @@ fn dashboard() -> Result<Leave, String> {
 
         let pad = console::controller();
         let updating = Instant::now();
-        let redraw = app.update(&pad, dt, &mut gpu);
+        let redraw = app.update(&pad, dt, &mut textures);
         if updating.elapsed() >= SLOW {
             app.platform.note(&format!("slow: updating took {} ms", updating.elapsed().as_millis()));
         }
         if let Some(leave) = app.platform.leave.take() {
             // Each step is noted: a launch that fails is found by the last.
             log.line("leaving: waiting for the graphics chip");
+            let (mut display, renderer, mut presenter) = sender.stop()?;
+            if let Some(rate) = presenter.pace.report() {
+                log.line(&format!("{}p: {rate}", size.height));
+            }
             // Long enough to hear what was chosen.
             std::thread::sleep(LAST_SOUND);
             // The renderer's memory is freed first, so it must be done with it.
             display.finish_flip();
             log.line("leaving: closing the renderer");
             drop(app);
-            drop(gpu);
+            drop(textures);
+            drop(renderer);
             log.line("leaving: closing the display");
             drop(display);
             log.line("leaving: the display is closed");
@@ -255,22 +378,21 @@ fn dashboard() -> Result<Leave, String> {
         // more once it has gone.
         let open = xbox360::xam::ui::is_ui_active();
         let was_open = std::mem::replace(&mut menu_open, open);
+        let mut count = false;
         if open != was_open {
             app.platform.note(if open { "a system menu opened" } else { "the system menu closed" });
             menu_since = (now, 0, 0);
+            // What was counted is noted now: the Guide is a way out of Flux,
+            // and a report not yet due would be lost.
+            count = open;
         }
+        let mut look = false;
         if open {
             menu_since.2 += 1;
             let seconds = menu_since.0.elapsed().as_secs();
             if seconds > menu_since.1 && seconds <= 30 {
                 menu_since.1 = seconds;
-                let (black, sampled) = display.black_in_system_picture();
-                app.platform.note(&format!(
-                    "menu up {seconds} s: {} frames, drawn {} times running, menu picture {black} of {sampled} black, frame {} of 1024 written",
-                    menu_since.2,
-                    presenter.menu_settled(),
-                    display.sample_shown()
-                ));
+                look = true;
             }
         }
         if std::mem::take(&mut app.platform.watch) {
@@ -287,52 +409,43 @@ fn dashboard() -> Result<Leave, String> {
             }
         }
         if redraw == Redraw::No && !open && !was_open && sent.elapsed() < KEEP_ALIVE {
+            // No frame is coming to take the last one's place.
+            if sender.flush().is_err() {
+                return Err(sender.stop().err().unwrap_or_default());
+            }
             std::thread::sleep(IDLE_SLEEP);
+            rested = true;
             continue;
         }
         if redraw != Redraw::No {
-            app.smoothed = app.model.config.smoothing > 1 && !presenter.unsmoothed();
+            app.smoothed = app.model.config.smoothing > 1 && !unsmoothed;
             let drawing = Instant::now();
             app.draw(&mut list, size.width, size.height);
+            fresh = true;
             if drawing.elapsed() >= SLOW {
                 app.platform.note(&format!("slow: drawing took {} ms", drawing.elapsed().as_millis()));
             }
         }
         sent = Instant::now();
-        let smoothing = samples(app.model.config.smoothing);
-        // Waits for the previous frame to reach the screen, which paces the
-        // loop at the refresh rate.
-        let showing = Instant::now();
-        let attempts = presenter.show(&mut display, &mut gpu, &list, smoothing).map_err(|e| format!("frame: {e}"))?;
-        if showing.elapsed() >= SLOW {
-            app.platform.note(&format!("slow: showing took {} ms", showing.elapsed().as_millis()));
-        }
-        if smoothing != Samples::One && !smoothed_noted {
-            smoothed_noted = true;
-            app.platform.note(&format!("first smoothed frame: {attempts} attempts"));
-        }
-        if presenter.unsmoothed() && !unsmoothed_noted {
-            unsmoothed_noted = true;
-            app.platform.note("smoothed frames did not arrive; smoothing is off until the next start");
-            // Drawn again with the soft edges that smoothing does without.
-            app.smoothed = false;
-            app.draw(&mut list, size.width, size.height);
-        }
-        let shown = display.system_picture();
-        if shown.map(|p| (p.address, p.width, p.height)) != system_picture.map(|p: xbox360_video::SystemPicture| (p.address, p.width, p.height)) {
-            system_picture = shown;
-            log_registers(&mut log, "shown");
-            app.platform.note(&match shown {
-                Some(p) => format!("showing the system's picture: {:#x} (at {:#x}, writable {}), format {}, {}x{}", p.address, p.base, p.writable, p.format, p.width, p.height),
-                None => "showing the dashboard's own picture again".to_string(),
-            });
-        }
-        if attempts > 1 && redraws_noted < REDRAWS_NOTED {
-            redraws_noted += 1;
-            app.platform.note(&format!("a frame took {attempts} attempts"));
+        let next = std::mem::take(&mut fresh).then(|| (std::mem::replace(&mut list, spares.pop().unwrap_or_else(DrawList::new)), app.aisle));
+        let frame = Frame {
+            list: next,
+            changes: textures.take_changes(),
+            samples: samples(app.model.config.smoothing),
+            following: !std::mem::take(&mut rested),
+            // Everything since the controller was read.
+            prepared: updating.elapsed(),
+            look,
+            count,
+        };
+        // Waits for the frame before to be done with, which paces the loop at
+        // the refresh rate.
+        if sender.show(frame).is_err() {
+            return Err(sender.stop().err().unwrap_or_default());
         }
         if redraw == Redraw::Ambient {
             std::thread::sleep(AMBIENT_SLEEP);
+            rested = true;
         }
     }
 }

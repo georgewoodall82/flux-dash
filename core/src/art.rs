@@ -19,7 +19,7 @@ use crate::drive;
 use crate::library::Game;
 
 /// Covers kept at once: more than any list shows. Compressed, one takes a
-/// quarter of a megabyte whole and a fraction of that in small copies.
+/// third of a megabyte whole and a quarter of that in small copies.
 const CAPACITY: usize = 192;
 /// Covers asked for before any is on screen.
 const PREFETCHED: usize = CAPACITY - 32;
@@ -29,10 +29,10 @@ pub const LOADERS: usize = 2;
 const QUEUED: usize = 3;
 /// Pictures uploaded in one frame at most.
 const TAKEN_A_FRAME: usize = 8;
-/// The largest a kept cover is: a whole wrap this size has a front as tall as
-/// the largest one drawn.
-const MAX_WIDTH: u32 = 720;
-const MAX_HEIGHT: u32 = 480;
+/// The largest a kept cover is: the size XboxUnity's whole wraps come in, so
+/// that they are not resampled, which blurs their lettering.
+const MAX_WIDTH: u32 = 900;
+const MAX_HEIGHT: u32 = 600;
 /// Marks a key that is a file's path, not a game's.
 const FILE_KEY: &str = "file:";
 /// The same, for a picture to be drawn as large as the screen.
@@ -70,7 +70,7 @@ impl Picture {
     pub fn sized(&self, width: f32, height: f32) -> TextureId {
         // How many texels fall on a pixel, between across and down.
         let ratio = (self.width / width.max(1.0) * (self.height / height.max(1.0))).sqrt();
-        let level = if ratio > 2.8 { 2 } else if ratio > 1.5 { 1 } else { 0 };
+        let level = if ratio > 2.8 { 2 } else if ratio > SOFTEST { 1 } else { 0 };
         self.smaller[..level].iter().rev().find_map(|&texture| texture).unwrap_or(self.texture)
     }
 
@@ -80,6 +80,10 @@ impl Picture {
         }
     }
 }
+
+/// The most texels of the whole picture that fall on a pixel before the half
+/// size copy is drawn instead.
+const SOFTEST: f32 = 1.75;
 
 /// A picture as it is handed to the renderer.
 enum Pixels {
@@ -201,9 +205,8 @@ const SAVED_FROM: u32 = 400;
 const NOTES: usize = 100;
 /// Smaller pictures than this are never drawn small enough to need a copy.
 const SMALLEST_LEVELLED: u32 = 200;
-/// What the sides of a compressed picture are multiples of, so that those of
-/// its quarter are still whole blocks.
-const SIDE: u32 = 16;
+/// What the sides of a compressed picture are multiples of: a whole block.
+const SIDE: u32 = 4;
 
 /// The mean of each block of four pixels.
 fn halved(source: &[Rgba8], width: usize) -> Vec<Rgba8> {
@@ -256,12 +259,30 @@ fn resized(image: &Image, w: u32, h: u32) -> Image {
     let (width, height) = (image.width().get(), image.height().get());
     let source = image.pixels();
     let pixels = if (w * 2, h * 2) == (width, height) { halved(source, width as usize) } else { averaged(source, width, height, w, h) };
+    rebuilt(image, w, h, pixels)
+}
+
+/// A picture of `pixels`, with the alpha of the one they came from.
+fn rebuilt(image: &Image, w: u32, h: u32, pixels: Vec<Rgba8>) -> Image {
     let size = |v| NonZeroU32::new(v).expect("at least one");
-    let shrunk = match image.alpha_mode() {
+    let rebuilt = match image.alpha_mode() {
         AlphaMode::Straight => Image::new_straight(size(w), size(h), pixels),
         AlphaMode::Premultiplied => Image::new(size(w), size(h), pixels),
     };
-    shrunk.expect("layout of a shrunk image")
+    rebuilt.expect("layout of a resized image")
+}
+
+/// The picture with its last column and row repeated until its sides are whole
+/// blocks. Copies are made so rather than resampled, which would blur them.
+fn padded(image: Image) -> Image {
+    let (width, height) = (image.width().get(), image.height().get());
+    let (w, h) = (width.next_multiple_of(SIDE), height.next_multiple_of(SIDE));
+    if (w, h) == (width, height) {
+        return image;
+    }
+    let source = image.pixels();
+    let pixels = (0..h).flat_map(|y| (0..w).map(move |x| source[(y.min(height - 1) * width + x.min(width - 1)) as usize])).collect();
+    rebuilt(&image, w, h, pixels)
 }
 
 /// The picture with copies at half and a quarter of its size, compressed
@@ -272,6 +293,7 @@ fn levels(image: Image) -> Levels {
     if height >= SMALLEST_LEVELLED {
         let half = resized(&image, (width / 2).max(1), (height / 2).max(1));
         let quarter = resized(&half, (width / 4).max(1), (height / 4).max(1));
+        let (half, quarter) = (padded(half), padded(quarter));
         if let (Some(full), Some(half), Some(quarter)) = (Dxt1::compress(&image), Dxt1::compress(&half), Dxt1::compress(&quarter)) {
             let (full, half, quarter) = (Pixels::Packed(full), Pixels::Packed(half), Pixels::Packed(quarter));
             return Levels { width, height, tint: tint(&quarter), full: Some(full), smaller: vec![half, quarter] };
@@ -284,8 +306,13 @@ fn levels(image: Image) -> Levels {
 
 // A saved cover is a header, then the blocks of the half, the quarter and the
 // whole, so that the smaller copies are read without the rest.
-const MAGIC: &[u8; 4] = b"FXT1";
+const MAGIC: &[u8; 4] = b"FXT2";
 const HEADER: usize = 20;
+
+/// The size of the copy `parts` times smaller than a compressed picture.
+fn copy_size(width: u32, height: u32, parts: u32) -> (u32, u32) {
+    ((width / parts).next_multiple_of(SIDE), (height / parts).next_multiple_of(SIDE))
+}
 
 /// Bytes of the blocks of a picture, 8 for every 16 pixels.
 fn block_bytes(width: u32, height: u32) -> usize {
@@ -368,22 +395,23 @@ fn open_saved(path: &Path, (length, time): (u32, u64), limit: [u32; 2]) -> Optio
     file.read_exact(&mut header).ok()?;
     let side = |at: usize| u32::from(u16::from_be_bytes([header[at], header[at + 1]]));
     let (width, height) = (side(16), side(18));
-    let whole = HEADER + block_bytes(width, height) + block_bytes(width / 2, height / 2) + block_bytes(width / 4, height / 4);
+    let bytes = |(width, height)| block_bytes(width, height);
+    let whole = HEADER + bytes((width, height)) + bytes(copy_size(width, height, 2)) + bytes(copy_size(width, height, 4));
     let made_from = header[..4] == *MAGIC && header[4..8] == length.to_be_bytes() && header[8..16] == time.to_be_bytes();
     (made_from && width <= limit[0] + SIDE && height <= limit[1] + SIDE && file.metadata().ok()?.len() == whole as u64).then_some((file, width, height))
 }
 
 fn read_saved(path: &Path, stamp: (u32, u64), want_full: bool, limit: [u32; 2]) -> Option<Levels> {
     let (mut file, width, height) = open_saved(path, stamp, limit)?;
-    let mut read = |width: u32, height: u32| {
+    let mut read = |(width, height): (u32, u32)| {
         let mut bytes = vec![0; block_bytes(width, height)];
         file.read_exact(&mut bytes).ok()?;
         let words = bytes.chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
         Dxt1::new(NonZeroU32::new(width)?, NonZeroU32::new(height)?, words).map(Pixels::Packed)
     };
-    let half = read(width / 2, height / 2)?;
-    let quarter = read(width / 4, height / 4)?;
-    let full = if want_full { Some(read(width, height)?) } else { None };
+    let half = read(copy_size(width, height, 2))?;
+    let quarter = read(copy_size(width, height, 4))?;
+    let full = if want_full { Some(read((width, height))?) } else { None };
     Some(Levels { width, height, full, tint: tint(&quarter), smaller: vec![half, quarter] })
 }
 
@@ -634,7 +662,7 @@ impl Art {
             return None;
         }
         // Past this the half-size copy would look soft.
-        let large = width > MAX_WIDTH as f32 / 1.5 || height > MAX_HEIGHT as f32 / 1.5;
+        let large = width > MAX_WIDTH as f32 / SOFTEST || height > MAX_HEIGHT as f32 / SOFTEST;
         self.wanted(game.key(), index, large)
     }
 
@@ -989,7 +1017,7 @@ mod tests {
         let made = levels(shrink(image, LIMIT));
         // As near as the compression keeps it.
         assert!(made.tint.iter().zip([200u8, 100, 50]).all(|(&got, was)| got.abs_diff(was) <= 8), "{:?}", made.tint);
-        assert_eq!((made.width, made.height), (720, 480));
+        assert_eq!((made.width, made.height), (900, 600), "a whole wrap is kept as it is");
         let saved = saved_path(&folder, Path::new("Covers/A game.jpg"), LIMIT);
         // The stamp comes from the file it was made from.
         fs::create_dir_all(&folder).unwrap();
@@ -1005,8 +1033,8 @@ mod tests {
         };
         let small = read_saved(&saved, (1000, time), false, LIMIT).unwrap();
         assert!(small.full.is_none());
-        assert_eq!(small.smaller.iter().map(size).collect::<Vec<_>>(), [(360, 240), (180, 120)]);
-        assert_eq!(read_saved(&saved, (1000, time), true, LIMIT).unwrap().full.as_ref().map(size), Some((720, 480)));
+        assert_eq!(small.smaller.iter().map(size).collect::<Vec<_>>(), [(452, 300), (228, 152)]);
+        assert_eq!(read_saved(&saved, (1000, time), true, LIMIT).unwrap().full.as_ref().map(size), Some((900, 600)));
         assert!(read_saved(&saved, (1001, time), true, LIMIT).is_none());
         let _ = fs::remove_dir_all(folder);
     }

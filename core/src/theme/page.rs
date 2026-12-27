@@ -85,7 +85,9 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, page: &Page) {
         canvas.opacity = outer * dark;
     }
     canvas.shadow(Rect::new(at.x + at.w * 0.1, at.bottom() - 8.0, at.w * 0.85, 16.0), 8.0, 30.0, 0.55 * fly);
+    canvas.film = 1.0 - fly;
     case(canvas, art, page.game, game, at, lerp(turned, REST.3) + spin, 0.0);
+    canvas.film = 1.0;
     canvas.opacity = outer;
 
     if words <= 0.0 {

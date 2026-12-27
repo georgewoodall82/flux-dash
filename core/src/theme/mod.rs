@@ -185,7 +185,7 @@ pub fn face(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect:
     // on the film over it.
     canvas.gradient_h(Rect { w: rect.w * 0.035, ..paper }, Color::BLACK.alpha(0.16), Color::BLACK.alpha(0.0));
     canvas.gradient_h(Rect { w: rect.w * 0.012, ..paper }, Color::WHITE.alpha(0.55), Color::WHITE.alpha(0.0));
-    canvas.gradient_v(Rect { h: paper.h * 0.30, ..paper }, Color::WHITE.alpha(0.11), Color::WHITE.alpha(0.0));
+    canvas.gradient_v(Rect { h: paper.h * 0.30, ..paper }, Color::WHITE.alpha(0.11 * canvas.film), Color::WHITE.alpha(0.0));
     canvas.soft = soft;
 }
 

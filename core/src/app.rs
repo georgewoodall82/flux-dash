@@ -555,6 +555,9 @@ struct Loading {
 pub struct App<P: Platform> {
     /// Set where the renderer smooths edges itself.
     pub smoothed: bool,
+    /// How long the last draw spent on the aisle of games, if it showed one:
+    /// the heaviest thing drawn, so its frames are counted apart.
+    pub aisle: Option<Duration>,
     pub platform: P,
     pub model: Model,
     pub assets: Assets,
@@ -647,7 +650,7 @@ impl<P: Platform> App<P> {
         // Copies of pictures are saved by it as well as downloads.
         drive::start(platform.worker());
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
-        let mut app = Self { smoothed: false, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
+        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
         app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
         app.rescan();
         if app.model.config.ftp {
@@ -1925,6 +1928,7 @@ impl<P: Platform> App<P> {
             None => theme::draw_downloads(&mut canvas, &self.model),
         }
         theme::draw_overlays(&mut canvas, &mut self.art, &self.model);
+        self.aisle = canvas.aisle;
     }
 
     /// True while drives, pictures or files are still being worked on.
