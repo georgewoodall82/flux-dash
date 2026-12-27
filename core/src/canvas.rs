@@ -568,8 +568,10 @@ impl<'a> Canvas<'a> {
 
     /// A soft shadow of `rect` that spreads `blur` pixels.
     pub fn shadow(&mut self, rect: Rect, radius: f32, blur: f32, alpha: f32) {
-        let core = rect.inset(blur / 3.0);
-        self.fill_outline(core, radius + blur / 3.0, blur, |_, _| Color::BLACK.alpha(alpha));
+        // How far in the solid middle starts: less for a thin shape, which
+        // would otherwise be turned inside out and drawn hard-edged.
+        let inset = (blur / 3.0).min(rect.w / 3.0).min(rect.h / 3.0);
+        self.fill_outline(rect.inset(inset), radius + inset, inset + blur * 2.0 / 3.0, |_, _| Color::BLACK.alpha(alpha));
     }
 
     /// The border of a rounded rectangle, `width` pixels wide.
