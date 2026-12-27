@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Instant, UNIX_EPOCH};
 use std::num::NonZeroU32;
 
+use crate::theme::WRAP_SPINE;
 use xbox360_draw::draw::{Rgba8, TextureId};
 use xbox360_draw::dxt::Dxt1;
 use xbox360_draw::image::{AlphaMode, Image};
@@ -56,12 +57,14 @@ pub struct Picture {
     smaller: [Option<TextureId>; 2],
     /// The colour that stands out most in it.
     pub tint: [u8; 3],
+    /// The share of its height that a cover's banner takes at the top, or 0.
+    pub banner: f32,
 }
 
 impl Picture {
     /// A picture drawn from the one texture at any size.
     pub fn new(texture: TextureId, width: f32, height: f32) -> Self {
-        Self { texture, width, height, smaller: [None; 2], tint: NO_TINT }
+        Self { texture, width, height, smaller: [None; 2], tint: NO_TINT, banner: 0.0 }
     }
 
     /// The texture to draw when the whole picture would cover `width` by
@@ -110,6 +113,7 @@ struct Levels {
     /// At half and a quarter of the size.
     smaller: Vec<Pixels>,
     tint: [u8; 3],
+    banner: f32,
 }
 
 /// What a picture with no colour to speak of gives.
@@ -285,10 +289,49 @@ fn padded(image: Image) -> Image {
     rebuilt(&image, w, h, pixels)
 }
 
+/// Between these shares of a cover's height its banner ends.
+const BANNER_WITHIN: [f32; 2] = [0.06, 0.15];
+
+/// The share of a cover's height that the banner at its top takes: Xbox 360,
+/// Indie and the like all end in a straight line across the front. 0 when there
+/// is none, or the picture is not shaped like a cover.
+fn banner_of(image: &Image) -> f32 {
+    let (width, height) = (image.width().get() as usize, image.height().get() as usize);
+    let shape = width as f32 / height as f32;
+    // A whole wrap has its front to the right of the spine.
+    let left = if (1.3..1.7).contains(&shape) {
+        (width as f32 * WRAP_SPINE[1]) as usize
+    } else if (0.6..0.8).contains(&shape) {
+        0
+    } else {
+        return 0.0;
+    };
+    if height < SMALLEST_LEVELLED as usize {
+        return 0.0;
+    }
+    let pixels = image.pixels();
+    // The edges of a scan are left out.
+    let margin = (width - left) / 25;
+    let across = left + margin..width - margin;
+    // An edge may be a little soft, so the rows compared are apart.
+    let reach = (height / 300).max(1);
+    let [from, to] = BANNER_WITHIN.map(|share| (height as f32 * share) as usize);
+    let edge = |y: usize| {
+        let differing = across.clone().filter(|&x| {
+            let (a, b) = (pixels[(y - reach) * width + x], pixels[(y + reach) * width + x]);
+            u32::from(a.red().abs_diff(b.red())) + u32::from(a.green().abs_diff(b.green())) + u32::from(a.blue().abs_diff(b.blue())) > 48
+        });
+        differing.count() * 5 >= across.len() * 4
+    };
+    // The lowest, since a banner can have lines within it.
+    (from..to).rev().find(|&y| edge(y)).map_or(0.0, |y| (y + 1) as f32 / height as f32)
+}
+
 /// The picture with copies at half and a quarter of its size, compressed
 /// where it can be.
 fn levels(image: Image) -> Levels {
     let (width, height) = (image.width().get(), image.height().get());
+    let banner = banner_of(&image);
     let mut smaller = Vec::new();
     if height >= SMALLEST_LEVELLED {
         let half = resized(&image, (width / 2).max(1), (height / 2).max(1));
@@ -296,18 +339,19 @@ fn levels(image: Image) -> Levels {
         let (half, quarter) = (padded(half), padded(quarter));
         if let (Some(full), Some(half), Some(quarter)) = (Dxt1::compress(&image), Dxt1::compress(&half), Dxt1::compress(&quarter)) {
             let (full, half, quarter) = (Pixels::Packed(full), Pixels::Packed(half), Pixels::Packed(quarter));
-            return Levels { width, height, tint: tint(&quarter), full: Some(full), smaller: vec![half, quarter] };
+            return Levels { width, height, banner, tint: tint(&quarter), full: Some(full), smaller: vec![half, quarter] };
         }
         smaller = vec![Pixels::Plain(half), Pixels::Plain(quarter)];
     }
     let full = Pixels::Plain(image);
-    Levels { width, height, tint: tint(smaller.last().unwrap_or(&full)), full: Some(full), smaller }
+    Levels { width, height, banner, tint: tint(smaller.last().unwrap_or(&full)), full: Some(full), smaller }
 }
 
 // A saved cover is a header, then the blocks of the half, the quarter and the
 // whole, so that the smaller copies are read without the rest.
-const MAGIC: &[u8; 4] = b"FXT2";
-const HEADER: usize = 20;
+const MAGIC: &[u8; 4] = b"FXT3";
+/// The magic, what it was made from, the size and the banner.
+const HEADER: usize = 22;
 
 /// The size of the copy `parts` times smaller than a compressed picture.
 fn copy_size(width: u32, height: u32, parts: u32) -> (u32, u32) {
@@ -358,6 +402,7 @@ impl Saving {
         bytes.extend_from_slice(&[0; 12]);
         bytes.extend_from_slice(&(levels.width as u16).to_be_bytes());
         bytes.extend_from_slice(&(levels.height as u16).to_be_bytes());
+        bytes.extend_from_slice(&((levels.banner * f32::from(u16::MAX)).round() as u16).to_be_bytes());
         for picture in [half, quarter, full] {
             bytes.extend(picture.words().iter().flat_map(|word| word.to_be_bytes()));
         }
@@ -387,22 +432,23 @@ impl Saving {
     }
 }
 
-/// The size of the cover saved at `path`, and the file to read on, if it was
-/// made from a file with this stamp and is all there.
-fn open_saved(path: &Path, (length, time): (u32, u64), limit: [u32; 2]) -> Option<(fs::File, u32, u32)> {
+/// The size and banner of the cover saved at `path`, and the file to read on,
+/// if it was made from a file with this stamp and is all there.
+fn open_saved(path: &Path, (length, time): (u32, u64), limit: [u32; 2]) -> Option<(fs::File, u32, u32, f32)> {
     let mut file = fs::File::open(path).ok()?;
     let mut header = [0; HEADER];
     file.read_exact(&mut header).ok()?;
     let side = |at: usize| u32::from(u16::from_be_bytes([header[at], header[at + 1]]));
     let (width, height) = (side(16), side(18));
+    let banner = side(20) as f32 / f32::from(u16::MAX);
     let bytes = |(width, height)| block_bytes(width, height);
     let whole = HEADER + bytes((width, height)) + bytes(copy_size(width, height, 2)) + bytes(copy_size(width, height, 4));
     let made_from = header[..4] == *MAGIC && header[4..8] == length.to_be_bytes() && header[8..16] == time.to_be_bytes();
-    (made_from && width <= limit[0] + SIDE && height <= limit[1] + SIDE && file.metadata().ok()?.len() == whole as u64).then_some((file, width, height))
+    (made_from && width <= limit[0] + SIDE && height <= limit[1] + SIDE && file.metadata().ok()?.len() == whole as u64).then_some((file, width, height, banner))
 }
 
 fn read_saved(path: &Path, stamp: (u32, u64), want_full: bool, limit: [u32; 2]) -> Option<Levels> {
-    let (mut file, width, height) = open_saved(path, stamp, limit)?;
+    let (mut file, width, height, banner) = open_saved(path, stamp, limit)?;
     let mut read = |(width, height): (u32, u32)| {
         let mut bytes = vec![0; block_bytes(width, height)];
         file.read_exact(&mut bytes).ok()?;
@@ -412,7 +458,7 @@ fn read_saved(path: &Path, stamp: (u32, u64), want_full: bool, limit: [u32; 2]) 
     let half = read(copy_size(width, height, 2))?;
     let quarter = read(copy_size(width, height, 4))?;
     let full = if want_full { Some(read((width, height))?) } else { None };
-    Some(Levels { width, height, full, tint: tint(&quarter), smaller: vec![half, quarter] })
+    Some(Levels { width, height, banner, full, tint: tint(&quarter), smaller: vec![half, quarter] })
 }
 
 /// Where a picture comes from.
@@ -429,7 +475,8 @@ enum Job {
 }
 
 enum Done {
-    Loaded(String, Option<Levels>),
+    /// The key, the file it was loaded from if from one, and the picture.
+    Loaded(String, Option<PathBuf>, Option<Levels>),
     /// Whether it had to be prepared.
     Prepared(bool),
     /// A line about how long something took.
@@ -566,8 +613,12 @@ impl Loader {
 fn run(job: Job, cache: Option<&Path>) -> Outcome {
     match job {
         Job::Load { key, source, full, limit } => {
+            let from = match &source {
+                Some(Source::File(path)) => Some(path.clone()),
+                _ => None,
+            };
             let (levels, saving, note) = source.map_or((None, None, None), |source| load(source, cache, full, limit));
-            Outcome { done: Done::Loaded(key, levels), saving, note }
+            Outcome { done: Done::Loaded(key, from, levels), saving, note }
         }
         Job::Prepare(path, limit) => {
             let (saving, note) = cache.and_then(|cache| prepare(&path, cache, limit)).unzip();
@@ -763,7 +814,7 @@ impl Art {
         }
         for done in answers {
             match done {
-                Done::Loaded(key, levels) => changed |= self.take(key, levels, store),
+                Done::Loaded(key, from, levels) => changed |= self.arrived(key, from.as_deref(), levels, games, store),
                 Done::Prepared(made) => self.prepared += usize::from(made),
                 Done::Noted(note) => self.note(note),
             }
@@ -792,8 +843,8 @@ impl Art {
         {
             let job = self.job(key, index, games);
             let Outcome { done, saving, note } = run(job, self.cache.as_deref());
-            if let Done::Loaded(key, levels) = done {
-                changed |= self.take(key, levels, store);
+            if let Done::Loaded(key, from, levels) = done {
+                changed |= self.arrived(key, from.as_deref(), levels, games, store);
             }
             if let Some(note) = note {
                 self.note(note);
@@ -832,6 +883,24 @@ impl Art {
         Job::Load { key, source, full, limit }
     }
 
+    /// Takes in a game's picture unless the game has been given another since
+    /// it was asked for. A load already under way when a cover is downloaded
+    /// would otherwise take the cover's place.
+    fn arrived(&mut self, key: String, from: Option<&Path>, levels: Option<Levels>, games: &[Game], store: &mut dyn TextureStore) -> bool {
+        let special = [FILE_KEY, WIDE_KEY, HELD_KEY].iter().any(|start| key.starts_with(start));
+        let at = if special { None } else { games.iter().position(|game| game.key() == key) };
+        if let Some(at) = at
+            && games[at].cover.as_deref() != from
+        {
+            // Make sure the right one is still on its way.
+            if self.entries.contains_key(&key) && !self.queue.iter().any(|(queued, _)| *queued == key) {
+                self.queue.push((key, at));
+            }
+            return false;
+        }
+        self.take(key, levels, store)
+    }
+
     fn take(&mut self, key: String, levels: Option<Levels>, store: &mut dyn TextureStore) -> bool {
         // The picture this one takes the place of.
         let mut replaced = None;
@@ -857,7 +926,7 @@ impl Art {
             // Forgotten while it was being loaded.
             _ => return false,
         }
-        let Some(Levels { width, height, full, smaller, tint }) = levels else {
+        let Some(Levels { width, height, full, smaller, tint, banner }) = levels else {
             self.entries.insert(key, Entry::Missing);
             return false;
         };
@@ -875,7 +944,7 @@ impl Art {
             None => half.map(|texture| (texture, [None, quarter])),
         };
         let entry = match picture {
-            Some((texture, smaller)) => Entry::Ready { picture: Picture { texture, width: width as f32, height: height as f32, smaller, tint }, used: self.frame, full: whole, asked: false, stale: false },
+            Some((texture, smaller)) => Entry::Ready { picture: Picture { texture, width: width as f32, height: height as f32, smaller, tint, banner }, used: self.frame, full: whole, asked: false, stale: false },
             None => Entry::Missing,
         };
         self.entries.insert(key, entry);
@@ -994,6 +1063,47 @@ mod tests {
     }
 
     #[test]
+    fn a_cover_is_not_lost_to_the_icon_that_was_loading_when_it_came() {
+        use crate::library::Category;
+        use crate::platform::LaunchKind;
+
+        let made = |side: u32| {
+            let size = NonZeroU32::new(side).unwrap();
+            levels(Image::new(size, size, vec![Rgba8::new(9, 9, 9, 255); (side * side) as usize]).unwrap())
+        };
+        let cover = PathBuf::from("Covers/58550EA6.jpg");
+        let game = Game { name: "Climb".into(), path: "climb".into(), kind: LaunchKind::Package, category: Category::Arcade, title_id: None, cover: Some(cover.clone()), thumbnail: Some(Vec::new()), volume: "Hard drive".into() };
+        let (games, key) = ([game.clone()], game.key());
+        let mut store = xbox360_raster::SoftwareRenderer::new();
+        let mut art = Art::default();
+        art.entries.insert(key.clone(), Entry::Wanted { full: true });
+        // The icon, asked for before the cover was here.
+        assert!(!art.arrived(key.clone(), None, Some(made(64)), &games, &mut store));
+        assert_eq!(art.queue, [(key.clone(), 0)]);
+        assert!(art.arrived(key.clone(), Some(&cover), Some(made(32)), &games, &mut store));
+        assert_eq!(art.wanted(key, 0, true).map(|picture| picture.width), Some(32.0));
+    }
+
+    #[test]
+    fn a_cover_s_banner_ends_at_the_lowest_line_across_its_top() {
+        let cover = |width: u32, height: u32, colour: &dyn Fn(u32, u32) -> u8| {
+            let pixels = (0..width * height).map(|at| colour(at % width, at / width)).map(|v| Rgba8::new(v, v, v, 255)).collect();
+            Image::new(NonZeroU32::new(width).unwrap(), NonZeroU32::new(height).unwrap(), pixels).unwrap()
+        };
+        // White, a green strip from 10% and the art from 12%.
+        let banner = |_, y: u32| if y < 60 { 250 } else if y < 72 { 120 } else { 10 };
+        for (width, height) in [(424, 600), (900, 600)] {
+            let got = banner_of(&cover(width, height, &banner));
+            assert!((0.12..0.13).contains(&got), "{width}x{height}: {got}");
+        }
+        // A line that stops half way across is part of the art, as is one
+        // well down the cover.
+        assert_eq!(banner_of(&cover(424, 600, &|x, y| if x < 200 && y < 72 { 250 } else { 10 })), 0.0);
+        assert_eq!(banner_of(&cover(424, 600, &|_, y| if y < 150 { 250 } else { 10 })), 0.0);
+        assert_eq!(banner_of(&cover(600, 600, &banner)), 0.0, "not shaped like a cover");
+    }
+
+    #[test]
     fn shrinking_averages_the_pixels_covered() {
         let pixels = (0..900u32 * 600).map(|at| Rgba8::new((at % 251) as u8, (at / 900 % 241) as u8, (at * 7 % 256) as u8, 255)).collect();
         let image = Image::new(NonZeroU32::new(900).unwrap(), NonZeroU32::new(600).unwrap(), pixels).unwrap();
@@ -1035,6 +1145,11 @@ mod tests {
         assert!(small.full.is_none());
         assert_eq!(small.smaller.iter().map(size).collect::<Vec<_>>(), [(452, 300), (228, 152)]);
         assert_eq!(read_saved(&saved, (1000, time), true, LIMIT).unwrap().full.as_ref().map(size), Some((900, 600)));
+        // The banner found is kept with it.
+        let mut marked = levels(Image::new(NonZeroU32::new(900).unwrap(), NonZeroU32::new(600).unwrap(), vec![Rgba8::new(9, 9, 9, 255); 900 * 600]).unwrap());
+        marked.banner = 0.125;
+        Saving::new(saved.clone(), folder.join("source"), (1000, None), &marked).unwrap().write();
+        assert!((read_saved(&saved, (1000, time), false, LIMIT).unwrap().banner - 0.125).abs() < 0.001);
         assert!(read_saved(&saved, (1001, time), true, LIMIT).is_none());
         let _ = fs::remove_dir_all(folder);
     }

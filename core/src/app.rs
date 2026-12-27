@@ -11,6 +11,7 @@ use xbox360_draw::draw::{DrawList, TextureId};
 use xbox360_draw::texture::TextureStore;
 
 use crate::anim::Smooth;
+use crate::archive;
 use crate::art::{Art, Picture};
 use crate::assets::{Assets, Icon};
 use crate::canvas::Canvas;
@@ -28,6 +29,7 @@ use crate::keyboard::{Keyboard, Typed};
 use crate::library::{self, Category, DISC_VOLUME, Game, Scanner};
 use crate::page::{self, Page};
 use crate::picker::{self, Picker, Press};
+use crate::store::{Ask, Event, Field, Store};
 use crate::updates::{self, Held, Offer, Places};
 use crate::avatar::Actor;
 use crate::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Volume};
@@ -134,6 +136,11 @@ pub enum Action {
     DeleteUpdate(String),
     ToggleFtp,
     FtpPassword,
+    /// The screen for getting games.
+    OpenStore,
+    StoreSignOut,
+    /// The drive games are downloaded to, this many on.
+    StepStoreDrive(isize),
     /// The drive updates are downloaded to, this many on.
     StepUpdateDrive(isize),
     /// Downloads the update at this position among those offered.
@@ -175,6 +182,8 @@ pub enum Overlay {
     Page(Page),
     Keyboard(Naming),
     Covers(Picker),
+    /// Getting games from the Internet Archive: what it shows is in the model.
+    Store,
 }
 
 /// A game being given a name.
@@ -189,6 +198,10 @@ pub enum Typing {
     /// A new name for the game these settings name.
     Name(String),
     FtpPassword,
+    /// What is looked for in the games to get.
+    StoreSearch,
+    StoreEmail,
+    StorePassword,
 }
 
 /// What is known of one title's updates, while they are being looked at.
@@ -289,6 +302,8 @@ pub struct Model {
     pub download: Option<Download>,
     /// Something that has to finish before anything else is done.
     pub busy: Option<String>,
+    /// The games to get, and the downloads of them.
+    pub store: Store,
 }
 
 impl Model {
@@ -354,6 +369,7 @@ impl Model {
                 item(Icon::Disc, &self.play_disc_label(), "", Action::PlayDisc),
                 item(Icon::Eject, tray, "", Action::ToggleTray),
                 item(Icon::Folder, "File Manager", "", Action::Files(None)),
+                item(Icon::Network, "Get Games", "Internet Archive", Action::OpenStore),
                 item(Icon::Gear, "Settings", "", Action::Menu(MenuKind::Settings)),
                 item(Icon::Info, "System Information", "", Action::SystemInfo),
                 item(Icon::Power, "Power", "", Action::Menu(MenuKind::Power)),
@@ -488,6 +504,19 @@ impl Model {
         items
     }
 
+    /// Where games can be downloaded to: the drives the console reads content
+    /// from.
+    pub fn store_drives(&self) -> Vec<&str> {
+        self.volumes.iter().map(|v| v.name.as_str()).filter(|&name| name != "Dashboard folder").collect()
+    }
+
+    /// The one they go to: what was picked if it is there, or else the hard
+    /// drive.
+    pub fn store_volume(&self) -> Option<&Volume> {
+        let by_name = |name: &str| self.volumes.iter().find(|v| v.name == name && v.name != "Dashboard folder");
+        by_name(&self.config.store_drive).or_else(|| by_name("Hard drive")).or_else(|| self.volumes.iter().find(|v| v.name != "Dashboard folder"))
+    }
+
     /// Where updates can be downloaded to.
     pub fn update_drives(&self) -> Vec<&str> {
         // The folder of games beside the dashboard is no drive of its own.
@@ -533,6 +562,11 @@ impl Model {
     }
 }
 
+/// " (3.2 MB/s)" for a file got in that time.
+fn size_per_second(bytes: u64, seconds: u64) -> String {
+    if seconds == 0 { String::new() } else { format!(" ({}/s)", theme::size_text(bytes / seconds)) }
+}
+
 /// What the screen needs after an update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Redraw {
@@ -550,6 +584,12 @@ struct Loading {
     last: Instant,
     longest: Duration,
     before: usize,
+}
+
+/// Where the threads that fetch a game go: a loader's processor and the
+/// downloads', so that decrypting is shared between two.
+fn download_places(platform: &impl Platform) -> [fn(); 2] {
+    [platform.loaders()[0], platform.worker()]
 }
 
 pub struct App<P: Platform> {
@@ -644,6 +684,7 @@ impl<P: Platform> App<P> {
             ftp_at: None,
             download: None,
             busy: None,
+            store: Store::new(archive::load_account(&home), archive::installed(&home)),
             saving: 0,
             on_usb: platform.on_usb(),
         };
@@ -1143,6 +1184,149 @@ impl<P: Platform> App<P> {
         self.save();
     }
 
+    /// Opens the screen for getting games.
+    fn open_store(&mut self) {
+        self.model.overlays.retain(|o| !matches!(o, Overlay::Menu { .. }));
+        let (home, online, worker) = (self.platform.home_dir(), self.platform.online(), self.platform.worker());
+        self.model.store.open(&home, online, worker);
+        self.model.overlays.push(Overlay::Store);
+    }
+
+    fn step_store_drive(&mut self, by: isize) {
+        let drives = self.model.store_drives();
+        let Some(current) = self.model.store_volume().map(|v| v.name.clone()) else {
+            self.model.show("There is no drive to put games on");
+            return;
+        };
+        let at = drives.iter().position(|&d| d == current).unwrap_or(0);
+        let next = drives[(at as isize + by).rem_euclid(drives.len().max(1) as isize) as usize].to_string();
+        self.model.config.store_drive = next;
+        self.save();
+    }
+
+    /// What a button does on the screen for getting games. True when it did
+    /// something.
+    fn store_press(&mut self, button: Button) -> bool {
+        match self.model.store.press(button) {
+            Ask::Nothing => return false,
+            Ask::Moved => {}
+            Ask::Close => drop(self.model.overlays.pop()),
+            Ask::Download(title) => self.store_download(title),
+            Ask::NextDrive => self.step_store_drive(1),
+            Ask::Search => {
+                let naming = Naming { keys: Keyboard::exact(&self.model.store.query), of: Typing::StoreSearch };
+                self.model.overlays.push(Overlay::Keyboard(naming));
+            }
+            Ask::Type(field) => {
+                let Some(form) = &self.model.store.form else { return false };
+                let (keys, of) = match field {
+                    Field::Email => (Keyboard::exact(&form.email), Typing::StoreEmail),
+                    Field::Password => (Keyboard::secret(&form.password), Typing::StorePassword),
+                };
+                self.model.overlays.push(Overlay::Keyboard(Naming { keys, of }));
+            }
+            Ask::SignIn => self.model.store.submit(self.platform.worker()),
+            Ask::Account => {
+                if self.model.store.account.is_some() {
+                    let question = "Sign out of the Internet Archive?".to_string();
+                    self.model.overlays.push(Overlay::Menu { kind: MenuKind::Confirm { question, action: Box::new(Action::StoreSignOut) }, selected: 0 });
+                } else {
+                    self.model.store.show_form(None);
+                }
+            }
+            Ask::StopAll => {
+                self.model.store.stop_all();
+                self.model.show("Stopping the downloads");
+            }
+        }
+        true
+    }
+
+    /// Puts a game on the list of downloads, asking for the sign-in first if
+    /// it is needed.
+    fn store_download(&mut self, title: archive::Title) {
+        let model = &mut self.model;
+        if model.store.is_installed(&title) {
+            model.show("That is already on this console");
+            return;
+        }
+        if model.store.is_queued(&title) {
+            model.show("That is already on its way");
+            return;
+        }
+        if model.store.account.is_none() {
+            model.store.show_form(Some(title));
+            return;
+        }
+        let Some(volume) = model.store_volume() else {
+            model.show("There is no drive to put it on");
+            return;
+        };
+        if volume.total > 0 && volume.free < title.space_needed() {
+            let message = format!("{} has {} free: {} are needed", volume.name, theme::size_text(volume.free), theme::size_text(title.space_needed()));
+            model.show(message);
+            return;
+        }
+        let (root, drive) = (volume.root.clone(), volume.name.clone());
+        let name = title.name.clone();
+        model.store.enqueue(title, root, drive);
+        let later = model.store.active.is_some();
+        model.store.start_next(download_places(&self.platform));
+        self.model.show(if later { format!("{name} is added to the list") } else { format!("Getting {name}") });
+    }
+
+    /// Takes in what the threads getting games have said. True when the
+    /// screen is to change.
+    fn take_store(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(trace) = crate::http::take_trace() {
+            for line in trace.lines() {
+                self.platform.note(line);
+            }
+        }
+        for event in self.model.store.poll() {
+            changed = true;
+            let home = self.platform.home_dir();
+            match event {
+                Event::Progress => {}
+                Event::Listed(took) => self.platform.note(&format!("archive: list of {} titles in {took} ms", self.model.store.titles.len())),
+                Event::SignedIn(account) => {
+                    if let Err(error) = archive::save_account(&home, &account) {
+                        self.platform.note(&format!("archive: sign-in not kept: {error}"));
+                    }
+                    self.platform.note("archive: signed in");
+                    let pending = self.model.store.form.take().and_then(|form| form.pending);
+                    self.model.show(format!("Signed in as {}", account.name));
+                    if let Some(title) = pending {
+                        self.store_download(title);
+                    }
+                }
+                Event::Done(title, Ok(path), seconds) => {
+                    let speed = size_per_second(title.size, seconds);
+                    self.platform.note(&format!("archive: {} installed at {} in {seconds} s{speed}", title.file, path.display()));
+                    archive::mark_installed(&home, &title.file);
+                    self.model.store.installed.push(title.file);
+                    self.model.show(format!("{} is installed", title.name));
+                    self.model.store.start_next(download_places(&self.platform));
+                    // The games are looked for again once all are here.
+                    if self.model.store.active.is_none() {
+                        self.rescan();
+                    }
+                }
+                Event::Done(title, Err(why), _) => {
+                    self.platform.note(&format!("archive: {} not got: {why}", title.file));
+                    if why == archive::STOPPED {
+                        self.model.show("Stopped");
+                    } else {
+                        self.model.show(format!("{} could not be got", title.name));
+                    }
+                    self.model.store.start_next(download_places(&self.platform));
+                }
+            }
+        }
+        changed
+    }
+
     fn show_updates(&mut self, index: usize) {
         let Some(game) = self.model.games.get(index) else { return };
         let Some(title_id) = page::published(game) else { return };
@@ -1416,6 +1600,13 @@ impl<P: Platform> App<P> {
                 self.set_tray(open);
             }
             Action::Menu(kind) => model.overlays.push(Overlay::Menu { kind, selected: 0 }),
+            Action::OpenStore => self.open_store(),
+            Action::StoreSignOut => {
+                archive::forget_account(&self.platform.home_dir());
+                model.store.sign_out();
+                model.show("Signed out");
+            }
+            Action::StepStoreDrive(by) => self.step_store_drive(by),
             Action::Details(index) => {
                 if index < model.games.len() {
                     // The 2D list has no case to fly from.
@@ -1626,6 +1817,7 @@ impl<P: Platform> App<P> {
             Some(Overlay::Page(page)) => (page.at, None),
             Some(Overlay::Keyboard(naming)) => (naming.keys.row * 16 + naming.keys.column, None),
             Some(Overlay::Covers(picker)) => (picker.at, None),
+            Some(Overlay::Store) => (model.store.at, None),
             _ => (0, None),
         };
         Place { overlays: model.overlays.len(), selected, folder, channel, inside, card }
@@ -1655,10 +1847,31 @@ impl<P: Platform> App<P> {
                     match of {
                         Typing::Name(game) => self.rename(&game, &text),
                         Typing::FtpPassword => self.set_ftp_password(&text),
+                        Typing::StoreSearch => {
+                            let store = &mut self.model.store;
+                            store.query = text.trim().to_string();
+                            (store.at, store.first) = (0, 0);
+                            store.refilter();
+                        }
+                        Typing::StoreEmail => {
+                            self.model.store.set_field(Field::Email, &text);
+                            // On to the password, as it is what is wanted next.
+                            if self.model.store.form.as_ref().is_some_and(|form| form.password.is_empty()) {
+                                let naming = Naming { keys: Keyboard::secret(""), of: Typing::StorePassword };
+                                self.model.overlays.push(Overlay::Keyboard(naming));
+                            }
+                        }
+                        Typing::StorePassword => {
+                            self.model.store.set_field(Field::Password, &text);
+                            self.model.store.submit(self.platform.worker());
+                        }
                     }
                 }
             }
             return true;
+        }
+        if matches!(self.model.overlays.last(), Some(Overlay::Store)) {
+            return self.store_press(button);
         }
         if let Some(Overlay::Covers(picker)) = self.model.overlays.last_mut() {
             match picker.press(button) {
@@ -1730,7 +1943,7 @@ impl<P: Platform> App<P> {
             Some(Overlay::Files(manager)) => manager.press(button),
             Some(Overlay::SystemInfo) => matches!(button, Button::A | Button::B | Button::Start).then_some(Action::Back),
             // Both are seen to above.
-            Some(Overlay::Page(_) | Overlay::Keyboard(_) | Overlay::Covers(_)) => None,
+            Some(Overlay::Page(_) | Overlay::Keyboard(_) | Overlay::Covers(_) | Overlay::Store) => None,
             Some(Overlay::Copy(job)) => {
                 if button == Button::B {
                     job.cancel();
@@ -1811,6 +2024,9 @@ impl<P: Platform> App<P> {
             redraw = Redraw::Yes;
         }
         if self.take_covers(store) {
+            redraw = Redraw::Yes;
+        }
+        if self.take_store() {
             redraw = Redraw::Yes;
         }
         self.time_loading();

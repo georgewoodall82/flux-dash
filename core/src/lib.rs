@@ -1,6 +1,7 @@
 //! Flux, a dashboard for the Xbox 360: everything but the console itself.
 
 pub mod anim;
+pub mod archive;
 pub mod app;
 pub mod art;
 pub mod assets;
@@ -13,7 +14,9 @@ pub mod covers;
 pub mod details;
 pub mod keyboard;
 pub mod page;
+pub mod parallel;
 pub mod picker;
+pub mod store;
 pub mod updates;
 pub mod disc;
 pub mod drive;

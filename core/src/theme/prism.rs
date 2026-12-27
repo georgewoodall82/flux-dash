@@ -2,6 +2,8 @@
 //! it in large type, the covers run along the foot, and the whole interface
 //! takes its colour from the cover.
 
+use xbox360_draw::draw::TextureId;
+
 use crate::anim::Smooth;
 use crate::app::{Action, Filter, HEIGHT, Model, WIDTH};
 use crate::art::{Art, Picture};
@@ -23,10 +25,10 @@ const BIG: f32 = 200.0;
 const SMALL: f32 = 164.0;
 const GAP: f32 = 16.0;
 const FOOT: f32 = 664.0;
-/// The share of a cover's height that the console's banner takes at the top.
-/// It is cut off.
-const BANNER: f32 = 0.14;
-/// Width of a cover for its height, without the banner.
+/// About the share of a cover's height that its banner takes at the top. It is
+/// cut off, where the picture has one.
+const BANNER: f32 = 0.125;
+/// Width of a card for its height: a cover's without the banner.
 const SHAPE: f32 = 1.0 / (theme::CASE_HEIGHT * (1.0 - BANNER));
 /// Rows of the list, and how many are shown.
 const ROW: f32 = 58.0;
@@ -292,24 +294,54 @@ fn whole_case(rect: Rect) -> Rect {
     Rect::new(rect.x, rect.bottom() - height, rect.w, height)
 }
 
+/// A picture this much narrower than its card, or more, has no banner to lose
+/// and is shown whole.
+const WHOLE: f32 = 0.92;
+
+/// The part of a picture from `left` across and `banner` down to show on a card
+/// of `shape`, and the share of the card's width it takes: all of the card,
+/// trimmed evenly to fit, unless it is much too narrow for that.
+fn framing(picture: [f32; 2], left: f32, banner: f32, shape: f32) -> ([f32; 4], f32) {
+    let [width, height] = picture;
+    let fit = width * (1.0 - left) / (height * (1.0 - banner)) / shape;
+    if fit < WHOLE {
+        return ([left, banner, 1.0, 1.0], fit);
+    }
+    // What is over, off each side.
+    let across = (1.0 - left) * (1.0 - 1.0 / fit.max(1.0)) / 2.0;
+    let down = (1.0 - banner) * (1.0 - fit.min(1.0)) / 2.0;
+    ([left + across, banner + down, 1.0 - across, 1.0 - down], 1.0)
+}
+
+/// `picture`'s front, which starts `left` across it, on the card in `rect`.
+fn card(canvas: &mut Canvas, picture: Picture, texture: TextureId, left: f32, rect: Rect, radius: f32) {
+    let (uv, share) = framing([picture.width, picture.height], left, picture.banner, rect.w / rect.h);
+    if share >= 1.0 {
+        canvas.rounded_image(rect, radius, texture, uv, Color::WHITE);
+        return;
+    }
+    // Over a dim copy of itself, stretched to fill the card.
+    let soft = picture.sized(picture.width * 0.25, picture.height * 0.25);
+    canvas.rounded_image(rect, radius, soft, uv, Color::rgb(0x505050));
+    let art = Rect::centered(rect.cx(), rect.cy(), rect.w * share, rect.h);
+    if art.x - rect.x >= radius {
+        canvas.image_part(art, texture, uv, Color::WHITE, Color::WHITE);
+    } else {
+        canvas.rounded_image(art, radius, texture, uv, Color::WHITE);
+    }
+}
+
 /// The front of a game's cover in `rect`, its corners rounded.
 fn front(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, radius: f32) {
     // The whole picture is taller than what is shown of it.
     let (width, height) = (rect.w * canvas.scale(), rect.h / (1.0 - BANNER) * canvas.scale());
     let across = width / (1.0 - WRAP_SPINE[1]);
     let picture = art.get(index, game, across, height);
-    // Games with a banner lose it; other covers are trimmed evenly to match.
-    let (top, foot) = match game.category {
-        Category::Xbox360 | Category::Originals => (BANNER, 1.0),
-        _ => (BANNER / 2.0, 1.0 - BANNER / 2.0),
-    };
     if let Some(picture) = picture {
-        if picture.width / picture.height < 0.95 {
-            canvas.rounded_image(rect, radius, picture.sized(width, height), [0.0, top, 1.0, foot], Color::WHITE);
-            return;
-        }
-        if theme::is_wrap(picture) {
-            canvas.rounded_image(rect, radius, picture.sized(across, height), [WRAP_SPINE[1], top, 1.0, foot], Color::WHITE);
+        let wrap = theme::is_wrap(picture);
+        if wrap || picture.width / picture.height < 0.95 {
+            let (left, across) = if wrap { (WRAP_SPINE[1], across) } else { (0.0, width) };
+            card(canvas, picture, picture.sized(across, height), left, rect, radius);
             return;
         }
     }
@@ -722,4 +754,25 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
     canvas.opacity = outer;
     actions(canvas, model, index, x, foot);
     footer(canvas, model, cursor, games.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_front_fills_its_card_unless_it_would_lose_much() {
+        // A store front with its banner off is the card's shape, about.
+        let (uv, share) = framing([219.0, 300.0], 0.0, 0.127, SHAPE);
+        assert_eq!(share, 1.0);
+        assert!(uv[0] < 0.02 && uv[2] > 0.98 && (uv[1] - 0.127).abs() < 0.02 && uv[3] > 0.98, "{uv:?}");
+        // A wrap's front is a little tall, and loses the same top and bottom.
+        let (uv, share) = framing([900.0, 600.0], WRAP_SPINE[1], 0.127, SHAPE);
+        assert_eq!((uv[0], uv[2], share), (WRAP_SPINE[1], 1.0, 1.0));
+        assert!((uv[1] - 0.127 - (1.0 - uv[3])).abs() < 0.001, "{uv:?}");
+        // Without a banner it is all there, narrower than the card.
+        let (uv, share) = framing([219.0, 300.0], 0.0, 0.0, SHAPE);
+        assert_eq!(uv, [0.0, 0.0, 1.0, 1.0]);
+        assert!((0.85..0.92).contains(&share), "{share}");
+    }
 }

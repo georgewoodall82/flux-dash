@@ -8,5 +8,7 @@ rust_library(
     deps = [
         "xbox360//src/crates/xbox360-draw:xbox360-draw",
         "xbox360//src/crates/xbox360-image:xbox360-image",
+        "xbox360//src/crates/xbox360-tls:xbox360-tls",
+        "xbox360//src/crates/xbox360-zip:xbox360-zip",
     ],
 )

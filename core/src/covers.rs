@@ -134,6 +134,7 @@ fn string(text: &str) -> Option<(String, &str)> {
 }
 
 /// The fields of each object in a JSON list of flat objects, values as text.
+/// Objects and lists inside others are read too, each object by itself.
 pub(crate) fn objects(mut text: &str) -> Vec<Vec<(String, String)>> {
     let mut list = Vec::new();
     let mut fields = Vec::new();
@@ -142,10 +143,15 @@ pub(crate) fn objects(mut text: &str) -> Vec<Vec<(String, String)>> {
     while let Some(c) = text.chars().next() {
         text = &text[c.len_utf8()..];
         match c {
-            '{' => fields = Vec::new(),
+            '{' => {
+                fields = Vec::new();
+                key = None;
+                value_next = false;
+            }
             '}' => list.push(std::mem::take(&mut fields)),
             ':' => value_next = true,
-            ',' => value_next = false,
+            // A list or object as a value starts what is inside it, not a value.
+            ',' | '[' | ']' => value_next = false,
             '"' => {
                 let Some((found, rest)) = string(text) else { break };
                 text = rest;
@@ -252,11 +258,20 @@ pub(crate) fn remove(dir: &Path, stem: &str) {
     }
 }
 
+/// Where the store keeps a title's front. Indie games, whose ids start 5855,
+/// have theirs somewhere of their own.
+fn front_address(store: &str, title_id: u32) -> String {
+    if title_id >> 16 == 0x5855 {
+        format!("{store}/content/xna/assets/{title_id:08X}_World/xboxboxart.jpg")
+    } else {
+        format!("{store}/content/images/66acd000-77fe-1000-9115-d802{title_id:08x}/1033/boxartlg.jpg")
+    }
+}
+
 /// Microsoft's picture of the front, which is small. `None` when the store has
 /// none.
 fn store_front(sources: &Sources, title_id: u32) -> Result<Option<Vec<u8>>, String> {
-    let front = format!("{}/content/images/66acd000-77fe-1000-9115-d802{title_id:08x}/1033/boxartlg.jpg", sources.store);
-    match http::get(&front, LIMIT) {
+    match http::get(&front_address(&sources.store, title_id), LIMIT) {
         Ok(picture) if picture.status == 200 && picture_type(&picture.body).is_some() => Ok(Some(picture.body)),
         Ok(picture) if picture.status >= 500 => Err(format!("the store gave status {}", picture.status)),
         Ok(_) => Ok(None),
@@ -590,6 +605,12 @@ mod tests {
             }
         });
         base
+    }
+
+    #[test]
+    fn indie_games_have_their_box_art_elsewhere() {
+        assert_eq!(front_address("http://s", 0x5855_0ea6), "http://s/content/xna/assets/58550EA6_World/xboxboxart.jpg");
+        assert!(front_address("http://s", 0x5454_07e8).ends_with("d802545407e8/1033/boxartlg.jpg"));
     }
 
     #[test]

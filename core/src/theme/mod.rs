@@ -7,6 +7,7 @@ pub mod page;
 pub mod shelf;
 pub mod blades;
 pub mod prism;
+pub mod store;
 
 use crate::keyboard;
 use crate::app::{Action, MenuKind, Naming, Typing, HEIGHT, Model, Overlay, WIDTH};
@@ -106,7 +107,7 @@ const LAP: f32 = 0.6;
 const ROUND: usize = 4;
 const EDGE_RIM: f32 = 1.8 / 135.0;
 /// Where the spine lies across a full wrap; the front is right of it.
-const WRAP_SPINE: [f32; 2] = [0.4767, 0.53];
+pub(crate) const WRAP_SPINE: [f32; 2] = [0.4767, 0.53];
 /// The width of a blank case's front whose name is at the font's own size.
 const NAMED_AT: f32 = 220.0;
 /// The height of the band across the top of a blank case.
@@ -505,6 +506,10 @@ pub enum Key {
     X,
     Y,
     Start,
+    /// The small button on the left of the controller's middle.
+    Back,
+    /// The right bumper alone.
+    Rb,
     Bumpers,
     UpDown,
 }
@@ -518,8 +523,9 @@ pub fn legend(canvas: &mut Canvas, x: f32, y: f32, colour: Color, hints: &[(Key,
             Key::B => ("B", 0xc8321e),
             Key::X => ("X", 0x1464c8),
             Key::Y => ("Y", 0xe0a40c),
-            Key::Start => ("", 0x6c737b),
+            Key::Start | Key::Back => ("", 0x6c737b),
             Key::Bumpers => ("LB RB", 0x6c737b),
+            Key::Rb => ("RB", 0x6c737b),
             Key::UpDown => ("", 0x6c737b),
         };
         let fill = Color::rgb(fill);
@@ -532,6 +538,10 @@ pub fn legend(canvas: &mut Canvas, x: f32, y: f32, colour: Color, hints: &[(Key,
                     canvas.rect(Rect::new(badge.cx() - 6.0, y + line - 1.0, 12.0, 2.0), Color::WHITE);
                 }
             }
+            Key::Back => {
+                canvas.round_frame(Rect::new(badge.cx() - 7.0, y - 4.0, 9.0, 8.0), 2.0, 1.5, Color::WHITE);
+                canvas.round_frame(Rect::new(badge.cx() - 3.0, y - 7.0, 9.0, 8.0), 2.0, 1.5, Color::WHITE);
+            }
             Key::UpDown => {
                 canvas.polygon(&[[badge.cx(), y - 8.0], [badge.cx() + 5.0, y - 2.0], [badge.cx() - 5.0, y - 2.0]], Color::WHITE);
                 canvas.polygon(&[[badge.cx() - 5.0, y + 2.0], [badge.cx() + 5.0, y + 2.0], [badge.cx(), y + 8.0]], Color::WHITE);
@@ -543,7 +553,7 @@ pub fn legend(canvas: &mut Canvas, x: f32, y: f32, colour: Color, hints: &[(Key,
     }
 }
 
-fn size_text(bytes: u64) -> String {
+pub fn size_text(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -917,12 +927,16 @@ fn keyboard_window(canvas: &mut Canvas, model: &Model, naming: &Naming) {
     let title = match naming.of {
         Typing::Name(_) => "Rename",
         Typing::FtpPassword => "FTP password",
+        Typing::StoreSearch => "Search games",
+        Typing::StoreEmail => "Internet Archive email",
+        Typing::StorePassword => "Internet Archive password",
     };
     window(canvas, rect, title, palette, skin);
     let field = Rect::new(rect.x + 30.0, rect.y + 82.0, rect.w - 60.0, 48.0);
     canvas.round_rect(field, 8.0, skin.well);
     // The end of a long name is what is being typed.
-    let mut shown = naming.keys.text.as_str();
+    let typed = naming.keys.shown();
+    let mut shown = typed.as_str();
     while canvas.measure(Face::Body, shown) > field.w - 40.0 {
         let mut rest = shown.chars();
         rest.next();
@@ -948,12 +962,20 @@ fn keyboard_window(canvas: &mut Canvas, model: &Model, naming: &Naming) {
             key(canvas, at, naming.keys.row == line && naming.keys.column == column, &letter.to_string());
         }
     }
+    let words = keyboard::WORDS.len() as f32;
+    let across = (rect.w - 60.0 + 6.0) / words;
     for (column, word) in keyboard::WORDS.iter().enumerate() {
-        let at = Rect::new(rect.x + 30.0 + column as f32 * 176.5, top + keyboard::ROWS.len() as f32 * 56.0, 170.0, 48.0);
+        let at = Rect::new(rect.x + 30.0 + column as f32 * across, top + keyboard::ROWS.len() as f32 * 56.0, across - 6.0, 48.0);
         let chosen = naming.keys.row == keyboard::ROWS.len() && naming.keys.column == column;
-        key(canvas, at, chosen || (column == 0 && naming.keys.shift), word);
+        // The key that swaps letters and marks says what it brings.
+        let label = if column == 1 && naming.keys.marks { "Letters" } else { word };
+        key(canvas, at, chosen || (column == 0 && naming.keys.shift) || (column == 1 && naming.keys.marks), label);
     }
-    legend(canvas, rect.x + 30.0, rect.bottom() - 30.0, skin.ink, &[(Key::A, "Type"), (Key::X, "Delete"), (Key::Y, "Space"), (Key::Start, "Done"), (Key::B, "Cancel")]);
+    let mut hints = vec![(Key::A, "Type"), (Key::X, "Delete"), (Key::Y, "Space"), (Key::Start, "Done"), (Key::B, "Cancel")];
+    if naming.keys.hidden {
+        hints.insert(3, (Key::Rb, if naming.keys.reveal { "Hide" } else { "Show" }));
+    }
+    legend(canvas, rect.x + 30.0, rect.bottom() - 30.0, skin.ink, &hints);
 }
 
 /// The covers there are for a game, as pictures of their fronts.
@@ -1041,11 +1063,13 @@ pub fn draw_overlays(canvas: &mut Canvas, art: &mut Art, model: &Model) {
             Overlay::Copy(job) => copy_window(canvas, model, job),
             Overlay::Keyboard(naming) => keyboard_window(canvas, model, naming),
             Overlay::Covers(picker) => cover_window(canvas, art, model, picker),
+            Overlay::Store => store::draw(canvas, model),
             // Drawn with the art it needs, before the windows over it.
             Overlay::Page(_) => {}
         }
     }
     update_download(canvas, model);
+    store::card(canvas, model);
     if let Some(doing) = &model.busy {
         dim(canvas);
         let palette = colours(model);

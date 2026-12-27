@@ -1,5 +1,7 @@
 //! Just enough of the console's file formats to name a game.
 
+use std::io::{Read, Seek, SeekFrom};
+
 /// Bytes of a file's start that [`xex_title_id`] and [`xbe_header`] need.
 pub const HEADER_BYTES: usize = 0x1_0000;
 /// Bytes of a content package's start that [`package_header`] needs.
@@ -85,6 +87,80 @@ pub mod content_type {
     pub const GAMES_ON_DEMAND: u32 = 0x0000_7000;
     pub const ARCADE: u32 = 0x000d_0000;
     pub const INDIE: u32 = 0x0200_0000;
+    /// Downloadable content; and, under [`super::INDIE_TITLE`], how Xbox
+    /// Live Indie Games are kept.
+    pub const MARKETPLACE: u32 = 0x0000_0002;
+}
+
+/// The title that Indie games are content of.
+pub const INDIE_TITLE: u32 = 0x584e_07d2;
+
+/// The file name of the package at `path`, if it is where the console keeps
+/// Indie games: `...\584E07D2\00000002\<name>`.
+pub fn indie_package(path: &str) -> Option<&str> {
+    let mut parts = path.rsplit(['\\', '/']);
+    let (name, kind, title) = (parts.next()?, parts.next()?, parts.next()?);
+    (!name.is_empty() && kind == "00000002" && title.eq_ignore_ascii_case("584E07D2")).then_some(name)
+}
+
+/// The title id an Indie game has of its own, read from the `GameInfo.bin`
+/// inside its package: the header gives all of them [`INDIE_TITLE`]. It is what
+/// its box art is known by.
+pub fn indie_title_id(package: &mut (impl Read + Seek)) -> Option<u32> {
+    let mut header = [0; 0x381];
+    package.seek(SeekFrom::Start(0)).ok()?;
+    package.read_exact(&mut header).ok()?;
+    let base = u64::from(be32(&header, 0x340)?).next_multiple_of(0x1000);
+    // The package's blocks have a table of hashes before each 170. What is
+    // wanted is at the start, before the second.
+    let mut block = |number: u32| -> Option<[u8; 0x1000]> {
+        let mut block = [0; 0x1000];
+        (number < 170).then_some(())?;
+        package.seek(SeekFrom::Start(base + (u64::from(number) + 1) * 0x1000)).ok()?;
+        package.read_exact(&mut block).ok()?;
+        Some(block)
+    };
+    // The list of files: how many blocks, and the first.
+    let count = u32::from(u16::from_le_bytes([header[0x37c], header[0x37d]])).min(16);
+    let first = u32::from_le_bytes([header[0x37e], header[0x37f], header[0x380], 0]);
+    for number in first..first.saturating_add(count) {
+        for entry in block(number)?.chunks_exact(64) {
+            let name = entry.get(..usize::from(entry[40] & 0x3f))?;
+            // In the root folder.
+            if !name.eq_ignore_ascii_case(b"GameInfo.bin") || entry[50..52] != [0xff, 0xff] {
+                continue;
+            }
+            let start = u32::from_le_bytes([entry[47], entry[48], entry[49], 0]);
+            let size = be32(entry, 52)? as usize;
+            let info = block(start)?;
+            return common_title_id(&info[..size.min(info.len())]);
+        }
+    }
+    None
+}
+
+/// The title id in a `GameInfo.bin`: the `COMM` part, of parts that are each a
+/// name, a length and that many bytes.
+fn common_title_id(mut info: &[u8]) -> Option<u32> {
+    loop {
+        let length = be32(info, 4)? as usize;
+        if info.get(..4)? == b"COMM" {
+            return be32(info, 8).filter(|&id| id != 0);
+        }
+        info = info.get(length.checked_add(8)?..)?;
+    }
+}
+
+/// What the console's Indie game launcher, `Xna_TitleLauncher.xex`, is told:
+/// the package's file name and the device it is on. `None` for a name too long
+/// for it.
+pub fn indie_launch_data(name: &str, device: u32) -> Option<[u8; 52]> {
+    let mut data = [0; 52];
+    data[..4].copy_from_slice(&0xcafe_babe_u32.to_be_bytes());
+    // Its end is marked by a zero byte.
+    (name.len() < 0x2c && name.is_ascii()).then(|| data[4..4 + name.len()].copy_from_slice(name.as_bytes()))?;
+    data[48..].copy_from_slice(&device.to_be_bytes());
+    Some(data)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -122,6 +198,48 @@ pub fn package_header(bytes: &[u8]) -> Option<PackageHeader> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// An Indie game's package as far as is read of it: the header, one block
+    /// listing the files and one holding `GameInfo.bin`.
+    pub(crate) fn indie(title: &str, id: u32) -> Vec<u8> {
+        let mut bytes = package(title, content_type::MARKETPLACE, INDIE_TITLE);
+        bytes.resize(0xe000, 0);
+        bytes[0x340..0x344].copy_from_slice(&0xad0e_u32.to_be_bytes());
+        bytes[0x37c] = 1;
+        let mut info = b"EXEC\0\0\0\x03abcCOMM\0\0\0\x04".to_vec();
+        info.extend(id.to_be_bytes());
+        let entry = &mut bytes[0xc000..0xc040];
+        entry[..12].copy_from_slice(b"GameInfo.bin");
+        entry[40] = 0x40 | 12;
+        entry[47] = 1;
+        entry[50..52].copy_from_slice(&[0xff, 0xff]);
+        entry[52..56].copy_from_slice(&(info.len() as u32).to_be_bytes());
+        bytes[0xd000..0xd000 + info.len()].copy_from_slice(&info);
+        bytes
+    }
+
+    #[test]
+    fn reads_the_id_an_indie_game_has_of_its_own() {
+        let id = |bytes: Vec<u8>| indie_title_id(&mut std::io::Cursor::new(bytes));
+        assert_eq!(id(indie("Climb", 0x5855_0ea6)), Some(0x5855_0ea6));
+        // Cut short, or with nothing in it.
+        assert_eq!(id(indie("Climb", 0x5855_0ea6)[..0xc800].to_vec()), None);
+        assert_eq!(id(package("Climb", content_type::MARKETPLACE, INDIE_TITLE)), None);
+    }
+
+    #[test]
+    fn knows_an_indie_game_and_how_to_ask_for_it() {
+        let path = r"\Device\Harddisk0\Partition1\Content\0000000000000000\584E07D2\00000002\601E4C";
+        assert_eq!(indie_package(path), Some("601E4C"));
+        assert_eq!(indie_package("/d/Content/0000000000000000/584e07d2/00000002/AB"), Some("AB"));
+        // Other games' downloadable content is not one.
+        assert_eq!(indie_package(r"d\Content\0000000000000000\545408B8\00000002\AB"), None);
+        let data = indie_launch_data("601E4C", 1).unwrap();
+        assert_eq!(&data[..11], b"\xca\xfe\xba\xbe601E4C\0");
+        assert_eq!(&data[48..], [0, 0, 0, 1]);
+        assert!(indie_launch_data(&"A".repeat(43), 1).is_some());
+        assert!(indie_launch_data(&"A".repeat(44), 1).is_none());
+    }
 
     pub(crate) fn xex(title_id: u32) -> Vec<u8> {
         let mut bytes = vec![0; 0x60];

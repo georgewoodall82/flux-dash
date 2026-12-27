@@ -167,6 +167,8 @@ pub struct Config {
     /// Where title updates are downloaded to: a drive's name, or
     /// [`BESIDE_FLUX`]. Empty until one is picked.
     pub update_drive: String,
+    /// The drive games are downloaded to, by name.
+    pub store_drive: String,
     /// Whether the FTP server runs, the password it asks for, and its port.
     pub ftp: bool,
     pub ftp_password: String,
@@ -198,6 +200,7 @@ impl Default for Config {
             hidden: Vec::new(),
             names: Vec::new(),
             update_drive: String::new(),
+            store_drive: String::new(),
             ftp: false,
             ftp_password: ftp::PASSWORD.to_string(),
             ftp_port: ftp::PORT,
@@ -241,6 +244,7 @@ impl Config {
                 "favourite" if !value.is_empty() => config.favourites.push(value.to_string()),
                 "recent" if !value.is_empty() && config.recent.len() < RECENT_LIMIT => config.recent.push(value.to_string()),
                 "update_drive" => config.update_drive = value.to_string(),
+                "store_drive" => config.store_drive = value.to_string(),
                 "ftp" => config.ftp = value == "1",
                 "ftp_password" if !value.is_empty() => config.ftp_password = value.to_string(),
                 "ftp_port" => config.ftp_port = value.parse().unwrap_or(ftp::PORT),
@@ -291,6 +295,9 @@ impl Config {
         line("ftp_password", &self.ftp_password);
         if self.ftp_port != ftp::PORT {
             line("ftp_port", &self.ftp_port.to_string());
+        }
+        if !self.store_drive.is_empty() {
+            line("store_drive", &self.store_drive);
         }
         if !self.update_drive.is_empty() {
             line("update_drive", &self.update_drive);

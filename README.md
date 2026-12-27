@@ -182,7 +182,9 @@ choosing a colour under Appearance paints every blade with it.
 
 Flux's own theme. The chosen game's picture from the store fills the screen,
 with its maker, name, rating, genre, year and description over it and the covers
-along the foot, trimmed of the Xbox 360 banner. The whole interface takes its colour from the cover, menus and
+along the foot, every one the same shape. Flux finds the banner across the top of
+a cover in the picture itself and trims it off; a cover with none is shown whole.
+The whole interface takes its colour from the cover, menus and
 game pages included; choosing a colour under Appearance fixes it instead. A game
 with no picture gets its cover, large, in its own light.
 
@@ -258,6 +260,47 @@ A chosen folder is searched five levels down, both for folders holding
 `default.xex` or `default.xbe` and for packages (Games on Demand, games installed from disc, Arcade). A
 folder named like one of the usual ones, such as `Emulators`, is sorted the
 same way. `boot.log` lists what was found.
+
+## Getting games
+
+Start, then **Get Games**, lists the Xbox 360 digital collection kept on the
+Internet Archive (`microsoft_xbox360_digital_part1`): games, Arcade titles,
+Indie games and add-ons. The Archive keeps these behind an account, so Flux asks
+you to sign in the first time you download something.
+
+| | |
+| --- | --- |
+| A | Download the chosen title (asks you to sign in first if need be) |
+| X | Choose which drive games are saved to; each press moves to the next |
+| Y | Search by name |
+| LB / RB | Change section: Games, Arcade, Indie, Add-ons, Everything |
+| Start | Sign in, or sign out |
+| Back | Stop the download and clear what waits |
+| B | Close |
+
+A download is fetched over sixteen connections at once, as download managers do.
+It shows a bar with how much has come, how fast and how long is left.
+Several can wait in a line, and the bar stays in the corner when you leave the
+screen. A download that stops half way carries on from where it got to the next
+time. When it is down, the zip is unpacked and its package is put in the
+`Content` folder of the chosen drive, ready for the game list. Titles already
+installed are marked, and Flux checks there is room (the zip plus its unpacked
+copy) before it starts.
+
+Indie games are listed with the Arcade games. The console starts them with its
+own Indie launcher, and only from the hard drive, so download them there. If one
+will not start, turn on `contpatch` and `fakelive` in DashLaunch.
+
+Signing in uses the on-screen keyboard, which has a **Marks** key for symbols
+and shows the password as dots (RB shows it). The email and password are sent
+once, over HTTPS, to the Archive. **The password is never saved.** Only the
+Archive's session cookies are kept, in `archive-account.txt` beside `flux.xex`;
+delete the file or choose Sign out to forget them.
+
+The Archive is reached over HTTPS, which checks its certificate against the
+console's clock: if the date on the console is wrong, the sign-in fails and
+says so. The list of titles is kept in `archive-list.json` and refreshed weekly.
+`boot.log` records each sign-in, list and download, with how long it took.
 
 ## Controls
 

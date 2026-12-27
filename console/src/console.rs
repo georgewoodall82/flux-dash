@@ -6,6 +6,7 @@ use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use flux_core::formats;
 use flux_core::sound::{Pcm, Sound};
 use flux_core::input::PadState;
 use flux_core::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Temperatures, Volume};
@@ -90,6 +91,9 @@ const DRIVES: [(&str, &str); 5] = [
     ("Memory unit", r"\Device\Mu0\"),
 ];
 const DISC: &str = r"\Device\Cdrom0\";
+/// The console's own program for starting Indie games, which comes with the
+/// dashboard. The second name is the one DashLaunch reaches it by.
+const INDIE_LAUNCHERS: [&str; 2] = [r"\Device\Harddisk0\SystemExtPartition\32000100\Xna_TitleLauncher.xex", r"\sep\32000100\Xna_TitleLauncher.xex"];
 /// How long the console may take to end the title for a package's game.
 const PACKAGE_WAIT: Duration = Duration::from_secs(30);
 /// Where the dashboard was started from.
@@ -99,6 +103,8 @@ const HOME: &str = r"game:\";
 pub enum Leave {
     Title(CString),
     Package(CString),
+    /// An Indie game: the launcher, and what it is told.
+    Indie(CString, [u8; 52]),
     Dashboard,
     Restart,
     PowerOff,
@@ -109,6 +115,7 @@ impl Leave {
         match self {
             Self::Title(path) => xbox360::title::launch(&path),
             Self::Package(path) => start_package(&path),
+            Self::Indie(launcher, data) => start_indie(&launcher, &data),
             Self::Dashboard => xbox360::title::return_to_dashboard(),
             Self::Restart => xbox360::console::return_to_firmware(FirmwareRequest::Reboot),
             Self::PowerOff => xbox360::console::return_to_firmware(FirmwareRequest::PowerDown),
@@ -131,6 +138,45 @@ fn start_package(path: &CStr) -> ! {
         BootLog::append().line("the game did not start");
     }
     xbox360::title::return_to_dashboard()
+}
+
+fn start_indie(launcher: &CStr, data: &[u8]) -> ! {
+    if let Err(error) = xbox360::xam::system::set_launch_data(data) {
+        BootLog::append().line(&format!("the Indie launcher could not be told what to start: {error}"));
+        xbox360::title::return_to_dashboard();
+    }
+    BootLog::append().line("asking the console to start the Indie game");
+    xbox360::title::launch(launcher)
+}
+
+/// The id XAM knows the hard drive by.
+fn hard_drive_device() -> Option<u32> {
+    const HARD_DRIVE: u32 = 1;
+    (1..=16).find(|&id| {
+        // `XCONTENT_DEVICE_DATA`: the id, then the kind of device.
+        let mut data = [0u8; 80];
+        // SAFETY: the buffer has the size of the record.
+        let status = unsafe { xam::XamContentGetDeviceData(id, data.as_mut_ptr()) };
+        status.result().is_ok() && data[4..8] == HARD_DRIVE.to_be_bytes()
+    })
+}
+
+/// How to start the Indie game in the package named `name`, at `path`.
+fn indie(path: &str, name: &str) -> Result<Leave, String> {
+    if !path.starts_with(r"\Device\Harddisk0\") {
+        return Err("Indie games only start from the hard drive".into());
+    }
+    let mut log = BootLog::append();
+    let launcher = INDIE_LAUNCHERS.iter().find(|&&launcher| {
+        let there = Path::new(launcher).is_file();
+        log.line(&format!("Indie launcher at {launcher}: {there}"));
+        there
+    });
+    let launcher = launcher.ok_or("This console has no Indie game launcher")?;
+    let device = hard_drive_device();
+    log.line(&format!("hard drive device id: {device:?}"));
+    let data = device.and_then(|device| formats::indie_launch_data(name, device)).ok_or("The console would not say which drive the game is on")?;
+    Ok(Leave::Indie(loader_path(launcher)?, data))
 }
 
 /// The first connected controller.
@@ -177,7 +223,7 @@ fn c_path(text: &str) -> Result<CString, String> {
 fn loader_path(text: &str) -> Result<CString, String> {
     const LINK: &[u8] = b"\\??\\flux-run:";
     match text.rsplit_once('\\') {
-        Some((folder, file)) if text.starts_with(r"\Device\") => {
+        Some((folder, file)) if text.starts_with(r"\Device\") || text.starts_with(r"\sep\") => {
             // Left over from an earlier attempt that did not start.
             let _ = xbox360::title::unmap_drive(LINK);
             xbox360::title::map_drive(LINK, folder.as_bytes()).map_err(|e| format!("The drive would not map: {e}"))?;
@@ -243,6 +289,10 @@ impl Platform for Console {
         }
         let text = path.to_str().ok_or("The path cannot be used to start a game")?;
         BootLog::append().line(&format!("starting {kind:?} {text}"));
+        if let (LaunchKind::Package, Some(name)) = (kind, formats::indie_package(text)) {
+            self.leave = Some(indie(text, name)?);
+            return Ok(());
+        }
         self.leave = Some(match kind {
             LaunchKind::Xex | LaunchKind::Xbe => Leave::Title(loader_path(text)?),
             LaunchKind::Package => Leave::Package(c_path(text)?),

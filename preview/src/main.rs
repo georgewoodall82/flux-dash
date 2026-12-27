@@ -182,6 +182,11 @@ fn main() {
         std::fs::write(root.join("home").join("flux.ini"), settings.into_encoded_bytes()).expect("settings");
     }
 
+    // The archive's list, where the screen for getting games finds what it
+    // saved last time.
+    if let Some(list) = std::env::var_os("FLUX_PREVIEW_ARCHIVE") {
+        std::fs::copy(list, root.join("home").join("archive-list.json")).expect("the archive's list");
+    }
     let mut renderer = SoftwareRenderer::new();
     let app = App::new(Host { root, avatar: None }, &mut renderer);
     let size = NonZeroU32::new(WIDTH * HEIGHT).expect("pixels").get() as usize;
@@ -256,6 +261,48 @@ fn main() {
         preview.shot("covers-again");
         preview.press(&[pad::X]);
         preview.shot("covers-usual");
+        return;
+    }
+    // `FLUX_PREVIEW_ONLY=store`, with `FLUX_PREVIEW_ARCHIVE` the item's metadata
+    // as the archive gives it, pictures the screen for getting games.
+    if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "store") {
+        preview.settle();
+        // Start, down to "Get Games", open it.
+        preview.press(&[pad::START]);
+        preview.shot("store-menu");
+        preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::A]);
+        preview.shot("store-list");
+        preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN]);
+        preview.shot("store-scrolled");
+        preview.press(&[pad::RB]);
+        preview.shot("store-arcade");
+        // Searching.
+        preview.press(&[pad::Y]);
+        preview.shot("store-search-keys");
+        preview.press(&[pad::A, pad::START]);
+        preview.shot("store-searched");
+        // A download asks for the sign-in.
+        preview.press(&[pad::A]);
+        preview.shot("store-signin");
+        preview.press(&[pad::A]);
+        preview.shot("store-email");
+        preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::A, pad::START]);
+        preview.press(&[pad::A, pad::RIGHT, pad::A]);
+        preview.shot("store-password");
+        preview.press(&[pad::RB]);
+        preview.shot("store-password-shown");
+        preview.press(&[pad::B, pad::B]);
+        // A download under way.
+        let title = preview.app.model.store.chosen().cloned().expect("a title");
+        preview.app.model.store.pretend(title, "Hard drive", flux_core::store::Phase::Downloading, 0.42, 4.1e6);
+        preview.shot("store-downloading");
+        preview.app.model.store.trouble = Some(("Abyss Odyssey".to_string(), "The archive is busy: try again in a minute".to_string()));
+        preview.app.model.store.active = None;
+        preview.shot("store-trouble");
+        let title = preview.app.model.store.chosen().cloned().expect("a title");
+        preview.app.model.store.pretend(title, "Hard drive", flux_core::store::Phase::Unpacking, 0.8, 0.0);
+        preview.press(&[pad::B]);
+        preview.shot("store-card");
         return;
     }
     // `FLUX_PREVIEW_ONLY=page` presses the buttons in `FLUX_PREVIEW_KEYS` to

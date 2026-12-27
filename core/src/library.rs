@@ -258,15 +258,23 @@ impl Scanner {
         let Some(header) = read_start(path, formats::PACKAGE_BYTES).as_deref().and_then(formats::package_header) else {
             return;
         };
+        let indie = header.content_type == content_type::MARKETPLACE && header.title_id == formats::INDIE_TITLE;
         let found = match header.content_type {
             content_type::GAMES_ON_DEMAND | content_type::INSTALLED_GAME => Category::Xbox360,
             content_type::ARCADE | content_type::INDIE => Category::Arcade,
             content_type::XBOX_ORIGINAL => Category::Originals,
+            content_type::MARKETPLACE if indie => Category::Arcade,
             _ => return,
         };
         let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let name = if header.title.is_empty() { file } else { header.title };
-        let title_id = Some(header.title_id);
+        // Indie games all share one title id in their headers, which would give
+        // them all one cover and one set of details. Each has its own inside.
+        let title_id = if indie {
+            std::fs::File::open(path).ok().and_then(|mut package| formats::indie_title_id(&mut package))
+        } else {
+            Some(header.title_id)
+        };
         let cover = self.shared_cover(&name, title_id);
         self.add(Game {
             name,
@@ -283,7 +291,8 @@ impl Scanner {
     /// `Content\0000000000000000\<title id>\<content type>\<package>`.
     fn content(&mut self, volume: &Volume) {
         let root = volume.root.join("Content").join("0000000000000000");
-        for (_, title, is_dir) in list(&root).unwrap_or_default() {
+        for (title_name, title, is_dir) in list(&root).unwrap_or_default() {
+            let indie = u32::from_str_radix(&title_name, 16).is_ok_and(|id| id == formats::INDIE_TITLE);
             if !is_dir {
                 continue;
             }
@@ -296,7 +305,7 @@ impl Scanner {
                             | content_type::ARCADE
                             | content_type::INDIE
                             | content_type::XBOX_ORIGINAL
-                    )
+                    ) || (indie && kind == content_type::MARKETPLACE)
                 });
                 if !is_dir || !wanted {
                     continue;
@@ -401,6 +410,7 @@ mod tests {
         write(&root, "Homebrew/Tools/Gamma/Default.xex", &xex(0));
         write(&root, "Content/0000000000000000/00000009/000D0000/ABCDEF", &package("Delta", content_type::ARCADE, 9));
         write(&root, "Content/0000000000000000/00000009/00000002/DLC", &package("Extra", 2, 9));
+        write(&root, "Content/0000000000000000/584E07D2/00000002/601E4C", &crate::formats::tests::indie("Zed Indie", 0x5855_0ea6));
         write(&root, "Content/0000000000000000/0000000A/00004000/FEDCBA", &package("Epsilon", content_type::INSTALLED_GAME, 10));
         write(&root, "Emulators/readme.txt", b"nothing here");
 
@@ -418,8 +428,10 @@ mod tests {
                 ("Delta", Category::Arcade),
                 ("Epsilon", Category::Xbox360),
                 ("Gamma", Category::Homebrew),
+                ("Zed Indie", Category::Arcade),
             ]
         );
+        assert_eq!(games[5].title_id, Some(0x5855_0ea6));
         assert!(games[0].cover.is_some());
         fs::remove_dir_all(root).unwrap();
     }

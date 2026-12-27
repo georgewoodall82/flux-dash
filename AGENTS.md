@@ -37,7 +37,9 @@ In `core/src/`:
 | `canvas.rs` | Shapes, images and text on a draw list |
 | `art.rs`, `case_art.rs`, `card_art.rs` | Cover loading and caching, case and card pictures |
 | `library.rs`, `formats.rs`, `disc.rs` | Finding and naming games, the disc drive |
-| `covers.rs`, `details.rs`, `http.rs` | Downloading art and game details |
+| `covers.rs`, `details.rs`, `http.rs` | Downloading art and game details. `http.rs` also does HTTPS (TLS from the fork's `xbox360-tls`), forms, cookies and streamed bodies |
+| `archive.rs`, `store.rs`, `theme/store.rs` | Get Games: the Internet Archive's list, sign-in, download, unzip (`xbox360-zip`) and install; the screen's state; its drawing |
+| `parallel.rs` | One file over several connections, written in order, so a `.part` is always the start of the file |
 | `drive.rs` | The one thread that writes what is downloaded, and reading it from memory meanwhile |
 | `picker.rs` | Choosing a game's cover from XboxUnity's |
 | `updates.rs` | Title updates |
@@ -125,6 +127,49 @@ the CPU driver.
 - Outgoing connections work, to the PC's network address. Setting a socket
   timeout fails, so `http.rs` gives up there; to try a download, ignore those
   two errors in a throwaway build.
+
+## HTTPS and Get Games
+
+- TLS is `xbox360-tls` in the fork: rustls with the pure-Rust RustCrypto
+  provider (no `ring`, which needs assembly) and Mozilla's roots. Certificate
+  dates are checked against the console clock, so a wrong date fails sign-in.
+  A 650 KB list took about 10 s over TLS in Xenia; speed on the console itself
+  has not been measured. Measure it before trusting large downloads.
+- After changing a dependency in `xenon-forge/Cargo.toml` or a crate there, run
+  `export PATH=$PATH:$HOME/.cargo/bin; cd xenon-forge && reindeer buckify`
+  (installed with `cargo install --git https://github.com/facebookincubator/reindeer reindeer --locked`).
+  It rewrites `third-party/rust/BUCK`. The `xbox360` reindeer platform keeps
+  `cfg(target_arch)` dependencies such as `cpufeatures` off the console.
+- The console's default receive buffer is 16 KB a connection, which held a
+  download to about 115 KB/s (FTP on the home network is not limited by it).
+  The fork's std now asks for 256 KB on every TCP socket, but the console
+  offered 64 KB (seen with `ss -tin` on the PC while connected to Flux's FTP
+  server). `xbox360-tls` offers ChaCha20 first: decrypting took under a fifth
+  of one thread at 2.8 MB/s. Eight connections reached that, each held by its
+  window, so there are now sixteen.
+- While a download runs, `boot.log` says every 10 s how fast it is going, how
+  long decrypting and writing took, and how many slow parts were asked for a
+  second time. Read that before changing anything for speed.
+- `parallel.rs` holds up to 24 chunks of 1 MB in memory. Stopping loses those
+  not yet written in order.
+- The Archive's password is sent once to `xauthn` and never stored; only the
+  `logged-in-user` and `logged-in-sig` cookies are. The cookie goes only to
+  archive.org and its subdomains and only over TLS, redirects included.
+  Never put a real account in a test, a log or a commit.
+- Downloaded games are never committed. The real sign-in and a real download
+  have not been tried by anyone but the user.
+
+## Indie games
+
+- They are content type `00000002` under title `584E07D2`, and hold managed code
+  in a `584E07D1` folder, not a `default.xex`. Flux starts one as DashLaunch
+  does: `XamLoaderSetLaunchData` with the package's file name and the hard
+  drive's device id, then `Xna_TitleLauncher.xex` from the system extended
+  partition. Not yet tried on the console.
+- Their headers all say `584E07D2`. Each has its own title id (`5855....`) in
+  `GameInfo.bin` inside the package, which is what Flux gives the game. Box art
+  is at `download.xbox.com/content/xna/assets/<ID>_World/xboxboxart.jpg`;
+  XboxUnity has none under these ids.
 
 ## The console
 
