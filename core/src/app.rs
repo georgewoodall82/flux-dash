@@ -343,7 +343,11 @@ impl Model {
             keys.iter().filter_map(|key| self.games.iter().position(|g| &g.key() == key)).collect()
         };
         let mut games: Vec<usize> = match filter {
-            Filter::All => (0..self.games.len()).collect(),
+            // Prism and Coverflow keep homebrew and emulators to their own lists.
+            Filter::All => {
+                let apart = matches!(self.config.theme, ThemeKind::Prism | ThemeKind::Coverflow);
+                (0..self.games.len()).filter(|&i| !apart || !matches!(self.games[i].category, Category::Homebrew | Category::Emulators)).collect()
+            }
             Filter::Favourites => (0..self.games.len()).filter(|&i| self.config.is_favourite(&self.games[i].key())).collect(),
             Filter::Recent => by_key(&self.config.recent),
             Filter::Category(category) => (0..self.games.len()).filter(|&i| self.games[i].category == category).collect(),

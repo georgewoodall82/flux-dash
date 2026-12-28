@@ -211,6 +211,9 @@ with no picture gets its cover, large, in its own light.
 "Game list", under Appearance, switches between **Posters** and **List**. In the
 list, up and down move and left and right change library.
 
+Here and in Coverflow, All leaves out homebrew and emulators, which have
+their own libraries.
+
 The pictures need **Download game art** to have been on. Each is made ready for
 the screen once and kept in the `Cache` folder.
 
