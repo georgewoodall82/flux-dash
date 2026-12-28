@@ -7,7 +7,10 @@ edition = "2024"
 path = "src/lib.rs"
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+xbox360-7z = { path = "../xenon-forge/src/crates/xbox360-7z" }
 xbox360-draw = { path = "../xenon-forge/src/crates/xbox360-draw" }
+xbox360-god = { path = "../xenon-forge/src/crates/xbox360-god" }
 xbox360-image = { path = "../xenon-forge/src/crates/xbox360-image" }
 xbox360-tls = { path = "../xenon-forge/src/crates/xbox360-tls" }
 xbox360-zip = { path = "../xenon-forge/src/crates/xbox360-zip" }

@@ -162,6 +162,17 @@ pub fn cover_of(home: &Path, game: &Game) -> Option<PathBuf> {
     scanner.chosen_cover(game).or_else(own).or_else(|| scanner.shared_cover(&game.name, game.title_id))
 }
 
+/// The program of a homebrew folder called `name` with no `default.xex`: its
+/// only one, or else the one named as the folder is.
+fn program_of(name: &str, entries: &[(String, PathBuf, bool)]) -> Option<PathBuf> {
+    let plain = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let mut programs = entries.iter().filter(|(file, _, is_dir)| !is_dir && file.to_ascii_lowercase().ends_with(".xex"));
+    let first = programs.next()?;
+    let Some(second) = programs.next() else { return Some(first.1.clone()) };
+    let wanted = plain(name);
+    [first, second].into_iter().chain(programs).find(|(file, ..)| plain(stem(file)) == wanted).map(|entry| entry.1.clone())
+}
+
 /// A cover in a game's own folder, which holds `entries`.
 fn own_cover(entries: &[(String, PathBuf, bool)]) -> Option<PathBuf> {
     ["cover.jpg", "cover.png", "folder.jpg", "folder.png"].iter().find_map(|file| find(entries, file)).map(|e| e.1.clone())
@@ -224,6 +235,7 @@ impl Scanner {
             .map(|e| (e.1.clone(), LaunchKind::Xex))
             .or_else(|| find(&entries, "default.xbe").map(|e| (e.1.clone(), LaunchKind::Xbe)));
         let Some((path, kind)) = executable else {
+            let before = self.games.len();
             for (child, path, is_dir) in &entries {
                 if *is_dir {
                     // `<package>.data` holds a package's contents, never a game.
@@ -233,6 +245,15 @@ impl Scanner {
                 } else if packages && !child.contains('.') && is_package(path) {
                     self.package(volume, path, category);
                 }
+            }
+            // Homebrew is not always called `default.xex`.
+            if self.games.len() == before
+                && let Some(category) = category.filter(|c| matches!(c, Category::Homebrew | Category::Emulators))
+                && let Some(path) = program_of(name, &entries)
+            {
+                let header = read_start(&path, formats::HEADER_BYTES).unwrap_or_default();
+                let cover = own_cover(&entries).or_else(|| self.shared_cover(name, None));
+                self.add(Game { name: name.to_string(), path, kind: LaunchKind::Xex, category, title_id: formats::xex_title_id(&header), cover, thumbnail: None, volume: volume.name.clone() });
             }
             return;
         };
@@ -434,6 +455,21 @@ mod tests {
         assert_eq!(games[5].title_id, Some(0x5855_0ea6));
         assert!(games[0].cover.is_some());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn takes_homebrew_by_another_name_than_default() {
+        let root = std::env::temp_dir().join(format!("flux-library-named-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for path in ["Apps/XeXMenu/XeXMenu.xex", "Apps/XeXMenu/readme.txt", "Emulators/RetroArch-360/RetroArch360.xex", "Emulators/RetroArch-360/other.xex", "Homebrew/Two/a.xex", "Homebrew/Two/b.xex", "Games/Loose/thing.xex", "Homebrew/Nested/Inside/run.xex"] {
+            write(&root, path, b"XEX2");
+        }
+        let volume = Volume { name: "Hard drive".into(), root: root.clone(), total: 0, free: 0 };
+        let mut scanner = Scanner::new(&root);
+        scanner.volume(&volume, &[]);
+        let names: Vec<_> = scanner.finish().into_iter().map(|g| g.name).collect();
+        assert_eq!(names, ["Inside", "RetroArch-360", "XeXMenu"]);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -6,7 +6,10 @@ rust_library(
     edition = "2024",
     visibility = ["PUBLIC"],
     deps = [
+        "xbox360//third-party/rust:flate2",
+        "xbox360//src/crates/xbox360-7z:xbox360-7z",
         "xbox360//src/crates/xbox360-draw:xbox360-draw",
+        "xbox360//src/crates/xbox360-god:xbox360-god",
         "xbox360//src/crates/xbox360-image:xbox360-image",
         "xbox360//src/crates/xbox360-tls:xbox360-tls",
         "xbox360//src/crates/xbox360-zip:xbox360-zip",

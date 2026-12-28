@@ -261,31 +261,82 @@ A chosen folder is searched five levels down, both for folders holding
 folder named like one of the usual ones, such as `Emulators`, is sorted the
 same way. `boot.log` lists what was found.
 
-## Getting games
+## Marketplace
 
-Start, then **Get Games**, lists the Xbox 360 digital collection kept on the
-Internet Archive (`microsoft_xbox360_digital_part1`): games, Arcade titles,
-Indie games and add-ons. The Archive keeps these behind an account, so Flux asks
-you to sign in the first time you download something.
+Start, then **Marketplace**, offers three pages. B goes back from a page to the
+three.
+
+| Page | What is on it | From |
+| --- | --- | --- |
+| Xbox 360 Games | Discs, Arcade and Indie games | The Internet Archive |
+| DLC | Add-ons and title updates | The Internet Archive |
+| Homebrew | Emulators, apps, homebrew games, dashboards and plugins | [ConsoleMods.org](https://consolemods.org) |
+
+The screen fills the television, dark in your theme's colour. The list is on the
+left, more about the chosen title on the right, and the download under way along
+the bottom.
+
+### Games and DLC
+
+These are two Xbox 360 collections kept on the Internet Archive: the digital one
+(`microsoft_xbox360_digital_part1` to `part7`: Arcade titles, Indie games, some
+eleven thousand add-ons and title updates, and more) and some three thousand
+disc images (`microsoft_xbox360_a_part1` and so on, by letter). The list is part
+of Flux, so it opens without fetching anything. The Archive keeps these behind
+an account, so Flux asks you to sign in the first time you download something.
+
+Add-ons and title updates go into the `Content` folder, where the game finds
+them. For an add-on to unlock, DashLaunch's `contpatch` may need to be on.
+
+Nothing is downloaded until you say so. Choosing a title first shows what it
+takes: how big the download is, how much it leaves on the drive, how much must
+be free while it installs, and a bar of the drive with all of that on it. X
+there picks another drive. If there is not room, it says how much more is
+needed.
 
 | | |
 | --- | --- |
-| A | Download the chosen title (asks you to sign in first if need be) |
+| A | See what the chosen title takes, then A again to download it |
 | X | Choose which drive games are saved to; each press moves to the next |
 | Y | Search by name |
-| LB / RB | Change section: Games, Arcade, Indie, Add-ons, Everything |
+| D-pad left / right, LB / RB | Change section |
+| LT / RT | Jump up or down the list a screenful; held, it gathers speed |
 | Start | Sign in, or sign out |
-| Back | Stop the download and clear what waits |
-| B | Close |
+| Back | Stop the download and clear what waits, after asking; what it had got is deleted |
+| B | Back to the three pages, and from there close |
 
-A download is fetched over sixteen connections at once, as download managers do.
+A download is fetched over thirty-two connections at once, as download managers do.
 It shows a bar with how much has come, how fast and how long is left.
 Several can wait in a line, and the bar stays in the corner when you leave the
-screen. A download that stops half way carries on from where it got to the next
-time. When it is down, the zip is unpacked and its package is put in the
-`Content` folder of the chosen drive, ready for the game list. Titles already
-installed are marked, and Flux checks there is room (the zip plus its unpacked
-copy) before it starts.
+screen. A download cut off half way, by the network or the power, carries on
+from where it got to the next time. When it is down, the zip is unpacked and its package is put in the
+`Content` folder of the chosen drive, ready for the game list. Titles installed
+from here are marked for as long as they are still on the console, so a game you
+delete can be downloaded again. There must be room for the zip and its unpacked
+copy at once, and for what other downloads in line are still to take.
+
+### Disc images
+
+For a disc, left and right there choose how to install it:
+
+- **Games on Demand** (the one to choose): the image is turned into the kind of
+  package the console installs itself, trimmed of the padding at its end, and
+  put in the `Content` folder. It is converted as it is unpacked, so the image
+  is never written out first.
+- **Folder**: the disc's files go into `Games/<name>`, with its
+  `default.xex`. It needs writing twice, so it takes longer. A disc with file
+  names longer than 42 characters cannot be extracted.
+
+A disc is 6 to 8 GB to download and about as much installed, and Flux wants room
+for both at once (about 15 GB free, or 17 GB for a folder). The download is kept in 1 GB pieces, since
+the console's drives cannot hold a file of 4 GB. If the power goes while it is
+converting, the download is kept and it starts converting again. Each release of
+a game is listed by its region, and each disc of a game that has several is
+downloaded by itself.
+
+The conversion is that of
+[iso2god-next](https://github.com/georgewoodall82/iso2god-next), and gives the
+same files.
 
 Indie games are listed with the Arcade games. The console starts them with its
 own Indie launcher, and only from the hard drive, so download them there. If one
@@ -299,8 +350,31 @@ delete the file or choose Sign out to forget them.
 
 The Archive is reached over HTTPS, which checks its certificate against the
 console's clock: if the date on the console is wrong, the sign-in fails and
-says so. The list of titles is kept in `archive-list.json` and refreshed weekly.
-`boot.log` records each sign-in, list and download, with how long it took.
+says so. `boot.log` records each sign-in and download, and how long the list took
+to open.
+
+### Homebrew
+
+The lists are those of the Aurora script "Homebrew Store", by Derf, Cheato and
+Eduardo Henrique. They are fetched afresh each time you open the page, so what
+is new shows at once, and anything installed from here whose list now names
+another version is marked **Update** and gathered under an **Updates** section.
+No account is needed.
+
+Choosing an entry shows what it is and where it will go: `Apps`, `Homebrew`,
+`Emulators`, `Games` or `Content`, on the drive you pick with X. What the lists
+keep for a USB drive is only offered one. It is downloaded, unpacked from its
+`.7z` files to one side and then moved into place, so an update leaves your
+settings and saves beside the program, and one that fails or is stopped leaves
+what you had. Aurora's own scripts and plugins folders, and the backwards
+compatibility partition, have no place in Flux, so those entries are left out.
+
+A folder in `Apps`, `Homebrew` or `Emulators` with no `default.xex` is listed
+by its only `.xex`, or by the one named like the folder.
+
+ConsoleMods puts a browser check in front of its files. Flux says it is Flux,
+and adds the words the Homebrew Store's authors were given to let a console
+through (`Xbox Live Client`); it says so to no other site.
 
 ## Controls
 

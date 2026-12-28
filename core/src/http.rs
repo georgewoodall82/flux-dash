@@ -220,7 +220,11 @@ fn ask(link: &mut Link, url: &str, call: &Call) -> io::Result<()> {
     let (secure, host, _, path) = split(url).ok_or_else(|| bad("not an http address"))?;
     let method = if call.form.is_some() { "POST" } else { "GET" };
     let connection = if call.keep { "keep-alive" } else { "close" };
-    let mut message = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: flux-dash\r\nAccept: */*\r\nConnection: {connection}\r\n");
+    // ConsoleMods puts a browser check in front of its files, and lets past it
+    // the programs on a console that say what its Homebrew Store asks them to.
+    let console = host == "consolemods.org" || host.ends_with(".consolemods.org");
+    let agent = if console { "flux-dash (Xbox360; Xbox Live Client)" } else { "flux-dash" };
+    let mut message = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {agent}\r\nAccept: */*\r\nConnection: {connection}\r\n");
     if let Some(cookie) = call.credentials.and_then(|credentials| credentials.for_host(host, secure)) {
         message.push_str(&format!("Cookie: {cookie}\r\n"));
     }

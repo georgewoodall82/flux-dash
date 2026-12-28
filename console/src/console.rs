@@ -396,7 +396,8 @@ impl Platform for Console {
     fn loaders(&self) -> [fn(); 2] {
         // One beside the downloads and one beside the avatar, which both
         // spend most of their time waiting. The downloads are on the other
-        // hardware thread of the first one's core.
+        // hardware thread of the first one's core. The second also takes the
+        // writing of a disc being converted, away from its unpacking.
         [|| move_to(WORKER_MASK), || move_to(SECOND_LOADER_MASK)]
     }
 

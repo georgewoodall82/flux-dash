@@ -511,6 +511,7 @@ pub enum Key {
     /// The right bumper alone.
     Rb,
     Bumpers,
+    Triggers,
     UpDown,
 }
 
@@ -525,6 +526,7 @@ pub fn legend(canvas: &mut Canvas, x: f32, y: f32, colour: Color, hints: &[(Key,
             Key::Y => ("Y", 0xe0a40c),
             Key::Start | Key::Back => ("", 0x6c737b),
             Key::Bumpers => ("LB RB", 0x6c737b),
+            Key::Triggers => ("LT RT", 0x6c737b),
             Key::Rb => ("RB", 0x6c737b),
             Key::UpDown => ("", 0x6c737b),
         };
@@ -591,7 +593,9 @@ const LIGHT: Skin = Skin { ink: Color::rgb(0x2b3138), dim: Color::rgb(0x6d757f),
 const DARK: Skin = Skin { ink: Color::rgb(0xf2f4f8), dim: Color::rgb(0x9aa1ad), well: Color::rgb(0x262a33), dark: true };
 
 fn skin(model: &Model) -> Skin {
-    if model.config.theme == ThemeKind::Prism { DARK } else { LIGHT }
+    // Get Games is dark under every theme, and so is what opens over it.
+    let store = model.overlays.iter().any(|o| matches!(o, Overlay::Store));
+    if store || model.config.theme == ThemeKind::Prism { DARK } else { LIGHT }
 }
 
 /// The frame of a dialog: shadow, body and title band.
@@ -927,7 +931,7 @@ fn keyboard_window(canvas: &mut Canvas, model: &Model, naming: &Naming) {
     let title = match naming.of {
         Typing::Name(_) => "Rename",
         Typing::FtpPassword => "FTP password",
-        Typing::StoreSearch => "Search games",
+        Typing::StoreSearch => "Search",
         Typing::StoreEmail => "Internet Archive email",
         Typing::StorePassword => "Internet Archive password",
     };
@@ -1051,7 +1055,7 @@ pub fn draw_overlays(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         if !top && matches!(overlay, Overlay::Menu { .. }) {
             continue;
         }
-        if !matches!(overlay, Overlay::Page(_)) {
+        if !matches!(overlay, Overlay::Page(_) | Overlay::Store) {
             dim(canvas);
         }
         match overlay {
@@ -1068,7 +1072,10 @@ pub fn draw_overlays(canvas: &mut Canvas, art: &mut Art, model: &Model) {
             Overlay::Page(_) => {}
         }
     }
-    update_download(canvas, model);
+    let in_store = model.overlays.iter().any(|o| matches!(o, Overlay::Store));
+    if !in_store {
+        update_download(canvas, model);
+    }
     store::card(canvas, model);
     if let Some(doing) = &model.busy {
         dim(canvas);
@@ -1081,7 +1088,8 @@ pub fn draw_overlays(canvas: &mut Canvas, art: &mut Art, model: &Model) {
     }
     if let Some((message, left)) = &model.toast {
         let width = canvas.measure(Face::Body, message) + 90.0;
-        let rect = Rect::centered(WIDTH / 2.0, 610.0, width, 48.0);
+        // Above the download under way on Get Games.
+        let rect = Rect::centered(WIDTH / 2.0, if in_store { 566.0 } else { 610.0 }, width, 48.0);
         canvas.opacity = (left * 3.0).min(1.0);
         canvas.shadow(rect.offset(0.0, 6.0), 24.0, 18.0, 0.45);
         canvas.round_rect(rect, 24.0, Color::rgb(0x262b31).alpha(0.96));

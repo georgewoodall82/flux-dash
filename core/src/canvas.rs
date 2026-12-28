@@ -938,6 +938,17 @@ impl<'a> Canvas<'a> {
         pen - x
     }
 
+    /// One letter with the middle of its shape at (`cx`, `cy`), for a badge
+    /// round it: a line of text is centred by its box, which sits a letter low.
+    pub fn letter(&mut self, cx: f32, cy: f32, face: Face, color: Color, letter: char) {
+        let font = self.assets.face(face);
+        let scale = self.assets.scale(face) * self.text_scale;
+        let glyph = font.glyph(letter);
+        let x = cx - (glyph.xoff as f32 + glyph.w as f32 / 2.0) * scale;
+        let y = cy - (font.ascent as f32 + glyph.yoff as f32 + glyph.h as f32 / 2.0) * scale;
+        self.text(x, y, face, color, letter.encode_utf8(&mut [0; 4]));
+    }
+
     pub fn text_center(&mut self, cx: f32, y: f32, face: Face, color: Color, text: &str) {
         let width = self.measure(face, text);
         let x = cx - width / 2.0;

@@ -1,5 +1,5 @@
-//! Games from the Internet Archive: what an item holds, signing in to it, and
-//! fetching one of its files. A file is downloaded to the drive, unpacked, and
+//! Games from the Internet Archive: what its collection holds, signing in to
+//! it, and fetching one of its files. A file is downloaded to the drive, unpacked, and
 //! put where the console looks for its content.
 //!
 //! The archive wants HTTPS (`xbox360-tls`) and, for these files, an account.
@@ -7,30 +7,37 @@
 //! with the cookies the site gives a browser. Only they are kept, so that the
 //! password never is.
 
-use std::fs::{self, File, OpenOptions};
+use std::borrow::Cow;
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::covers::objects;
+use crate::homebrew;
 use crate::http::{self, Credentials};
+use crate::iso;
+use crate::pieces::{self, Pieces};
 use crate::library::read_start;
 use crate::parallel;
 
 pub const SITE: &str = "archive.org";
-/// The item whose files are offered.
-pub const ITEM: &str = "microsoft_xbox360_digital_part1";
-const LIST_LIMIT: usize = 8 << 20;
-const LIST_PATIENCE: Duration = Duration::from_secs(180);
-/// How long the list that was saved is trusted.
-const LIST_FRESH: Duration = Duration::from_secs(7 * 24 * 3600);
+/// The collection is split into items: this and the item's own ending.
+const ITEM: &str = "microsoft_xbox360_";
+/// How the items of the digital games end: this and a number. The others hold
+/// disc images, by letter.
+const DIGITAL: &str = "digital_part";
+/// The most that comes out of a disc image, a dual layer disc's.
+const DISC_BYTES: u64 = 8_800_000_000;
+/// What every item holds, baked in by `tools/gen_games.py`: the collection is
+/// of a dead console's games, so it does not change.
+const CATALOGUE: &[u8] = include_bytes!("../assets/games.bin");
 const LOGIN_URL: &str = "https://archive.org/services/xauthn/?op=login";
 /// Where, on the drive, what is being downloaded waits.
-const SCRATCH: &str = "Flux Downloads";
-const LIST_FILE: &str = "archive-list.json";
+pub(crate) const SCRATCH: &str = "Flux Downloads";
 const ACCOUNT_FILE: &str = "archive-account.txt";
 const INSTALLED_FILE: &str = "archive-installed.txt";
 /// The stack a thread doing TLS needs: the cryptography keeps big numbers.
@@ -43,10 +50,20 @@ pub enum Kind {
     Indie,
     /// A game from a disc, in the form the console installs.
     Disc,
+    /// A disc as it was, to be converted or unpacked.
+    Image,
     App,
     AddOn,
     Update,
     Other,
+    /// The kinds the homebrew store holds, besides apps.
+    Homebrew,
+    Emulator,
+    Dashboard,
+    /// A package for the console's own content folders.
+    Live,
+    /// Plugins and what else goes to a place of its own.
+    Extra,
 }
 
 impl Kind {
@@ -55,10 +72,16 @@ impl Kind {
             Self::Arcade => "Arcade",
             Self::Indie => "Indie",
             Self::Disc => "Game on Demand",
+            Self::Image => "Disc",
             Self::App => "App",
             Self::AddOn => "Add-on",
             Self::Update => "Update",
             Self::Other => "Game",
+            Self::Homebrew => "Homebrew",
+            Self::Emulator => "Emulator",
+            Self::Dashboard => "Dashboard",
+            Self::Live => "LIVE",
+            Self::Extra => "Other",
         }
     }
 }
@@ -66,68 +89,149 @@ impl Kind {
 /// A part of the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
-    Games,
+    /// Every game, which is all but what adds to one.
+    All,
+    Discs,
     Arcade,
     Indie,
     AddOns,
-    Everything,
+    Updates,
 }
 
 impl Section {
-    pub const ALL: [Self; 5] = [Self::Games, Self::Arcade, Self::Indie, Self::AddOns, Self::Everything];
-
     pub fn name(self) -> &'static str {
         match self {
-            Self::Games => "Games",
+            Self::All => "All",
+            Self::Discs => "Discs",
             Self::Arcade => "Arcade",
             Self::Indie => "Indie",
             Self::AddOns => "Add-ons",
-            Self::Everything => "Everything",
+            Self::Updates => "Title updates",
         }
     }
 
     pub fn holds(self, kind: Kind) -> bool {
         match self {
-            Self::Games => !matches!(kind, Kind::AddOn | Kind::Update),
+            Self::All => !matches!(kind, Kind::AddOn | Kind::Update),
+            Self::Discs => kind == Kind::Image,
             Self::Arcade => kind == Kind::Arcade,
             Self::Indie => kind == Kind::Indie,
-            Self::AddOns => matches!(kind, Kind::AddOn | Kind::Update),
-            Self::Everything => true,
+            Self::AddOns => kind == Kind::AddOn,
+            Self::Updates => kind == Kind::Update,
         }
-    }
-
-    /// The one `by` along, round the ends.
-    pub fn step(self, by: isize) -> Self {
-        let at = Self::ALL.iter().position(|&s| s == self).unwrap_or(0) as isize;
-        Self::ALL[(at + by).rem_euclid(Self::ALL.len() as isize) as usize]
     }
 }
 
-/// One file the item holds.
+/// What a download takes of a drive, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    /// What comes over the network.
+    pub download: u64,
+    /// What stays once it is installed.
+    pub installed: u64,
+    /// The most held at once on the way.
+    pub peak: u64,
+}
+
+/// One file the collection holds.
+///
+/// Its words are borrowed from the list where they can be: the console's
+/// memory is not for so many little pieces, and Xenia runs out of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Title {
     /// Its name on the archive.
-    pub file: String,
+    pub file: Cow<'static, str>,
     /// What it is called, without the tags.
-    pub name: String,
+    pub name: Cow<'static, str>,
     pub kind: Kind,
+    /// Which item of the collection holds it: what follows [`ITEM`].
+    pub item: Cow<'static, str>,
     /// The bytes it weighs.
     pub size: u64,
     /// The game an add-on is for, if the file's name says.
     pub game: Option<u32>,
+    /// What the homebrew store says of it, when it is one of its packages
+    /// and not the Archive's.
+    pub brew: Option<Arc<homebrew::Package>>,
 }
 
 impl Title {
     /// Whether every word of `query` is in the name.
     pub fn matches(&self, query: &str) -> bool {
-        let name = self.name.to_lowercase();
-        query.split_whitespace().all(|word| name.contains(&word.to_lowercase()))
+        if query.is_empty() {
+            return true;
+        }
+        query.split_whitespace().all(|word| {
+            // Without making a lower case copy of every name.
+            let mut starts = self.name.char_indices().map(|(at, _)| &self.name[at..]);
+            starts.any(|rest| {
+                let mut rest = rest.chars().flat_map(char::to_lowercase);
+                word.chars().flat_map(char::to_lowercase).all(|letter| rest.next() == Some(letter))
+            })
+        })
     }
 
-    /// What the console and the drive must have free to take it: the zip and
-    /// what comes out of it, side by side for a while.
-    pub fn space_needed(&self) -> u64 {
-        self.size.saturating_mul(2) + (64 << 20)
+    /// What taking it asks of a drive, `extract` being a disc image going to a
+    /// folder. What a disc comes to is not known before it is here, so the most
+    /// it could is given.
+    pub fn space(&self, extract: bool) -> Space {
+        if self.brew.is_some() {
+            // The archive and what comes out of it, which is more, side by
+            // side. Few lists say a size at all.
+            return Space { download: self.size, installed: self.size.saturating_mul(2), peak: self.size.saturating_mul(3) + (64 << 20) };
+        }
+        let image = self.kind == Kind::Image;
+        let installed = if image { DISC_BYTES } else { self.size };
+        // The zip and what comes out of it are side by side for a while. For a
+        // folder, what is written out to take the files from stays until all
+        // of them are copied, when the zip has gone.
+        let beside = if image && extract { self.size.max(installed) } else { self.size };
+        Space { download: self.size, installed, peak: installed.saturating_add(beside) + (64 << 20) }
+    }
+
+    /// Deletes what a download of it has on the drive at `root` so far.
+    fn discard(&self, root: &Path) {
+        let scratch = root.join(SCRATCH);
+        let stem = short_name(&self.file);
+        self.zip_pieces(&scratch).remove();
+        if self.kind == Kind::Image {
+            iso::forget(&scratch, &stem);
+            let _ = fs::remove_dir_all(scratch.join(format!("{stem}.god")));
+        } else {
+            let _ = fs::remove_file(scratch.join(format!("{stem}.zip")));
+            let _ = fs::remove_file(scratch.join(format!("{stem}.unpacked")));
+        }
+    }
+
+    /// The bytes of an earlier attempt still on the drive at `root`.
+    pub fn on_drive(&self, root: &Path) -> u64 {
+        if let Some(package) = &self.brew {
+            return homebrew::on_drive(package, root);
+        }
+        let scratch = root.join(SCRATCH);
+        let zip = self.zip_pieces(&scratch).length();
+        if self.kind == Kind::Image { zip + iso::written(&scratch, &short_name(&self.file)) } else { zip }
+    }
+
+    /// The name without what the tags added, for the installed game.
+    pub fn plain_name(&self) -> String {
+        if self.kind != Kind::Image {
+            return self.name.to_string();
+        }
+        // A disc image's tags are all in the one pair of brackets at its end.
+        let Some((base, tags)) = self.name.rsplit_once(" (") else { return self.name.to_string() };
+        let disc = tags.trim_end_matches(')').split(", ").find(|tag| tag.starts_with("Disc "));
+        disc.map_or_else(|| base.to_string(), |disc| format!("{base} ({disc})"))
+    }
+
+    /// Where its download waits: a disc image is bigger than the drive holds
+    /// in one file.
+    fn zip_pieces(&self, scratch: &Path) -> Pieces {
+        let stem = short_name(&self.file);
+        match self.kind {
+            Kind::Image => Pieces::new(scratch.join(format!("{stem}.zip")), pieces::PIECE),
+            _ => Pieces::whole(scratch.join(format!("{stem}.part"))),
+        }
     }
 }
 
@@ -136,17 +240,56 @@ fn is_id(tag: &str) -> bool {
 }
 
 /// A name with its article put first again: "Zombie Game, The".
-fn article_first(base: &str) -> String {
-    for article in ["The", "A", "An"] {
-        if let Some(rest) = base.strip_suffix(&format!(", {article}")) {
-            return format!("{article} {rest}");
+fn article_first(base: &str) -> Cow<'_, str> {
+    for (article, ending) in [("The", ", The"), ("A", ", A"), ("An", ", An")] {
+        if let Some(rest) = base.strip_suffix(ending) {
+            return format!("{article} {rest}").into();
         }
     }
-    base.to_string()
+    base.into()
+}
+
+/// What a file's name says of it: what it is called, its kind, and the game an
+/// add-on is for.
+type Described<'a> = (Cow<'a, str>, Kind, Option<u32>);
+
+/// `name`, borrowed from `file` if that starts with it.
+fn kept(file: &'static str, name: Cow<'_, str>) -> Cow<'static, str> {
+    match file.get(..name.len()) {
+        Some(start) if start == name => start.into(),
+        _ => name.into_owned().into(),
+    }
 }
 
 /// What a file's name says it is: `Name, The (World) (584109C6) (Addon).zip`.
-fn describe(file: &str) -> Option<Title> {
+/// A list of languages, such as `En,Fr,Zh-Hant`.
+fn is_languages(tag: &str) -> bool {
+    tag.split(',').all(|part| part.split('-').next().is_some_and(|code| code.len() == 2 && code.starts_with(|c: char| c.is_ascii_uppercase()) && code.ends_with(|c: char| c.is_ascii_lowercase())))
+}
+
+/// A disc image's name, which says which release of the game it is: its region
+/// matters, its languages hardly.
+fn describe_image(file: &str) -> Option<Described<'_>> {
+    let mut base = file.strip_suffix(".zip").unwrap_or(file).trim();
+    let mut tags = Vec::new();
+    while base.ends_with(')') {
+        let Some(open) = base.rfind(" (") else { break };
+        tags.push(&base[open + 2..base.len() - 1]);
+        base = base[..open].trim_end();
+    }
+    tags.reverse();
+    if base.is_empty() {
+        return None;
+    }
+    tags.retain(|tag| !is_languages(tag));
+    let mut name = article_first(base);
+    if !tags.is_empty() {
+        name = format!("{name} ({})", tags.join(", ")).into();
+    }
+    Some((name, Kind::Image, None))
+}
+
+fn describe(file: &str) -> Option<Described<'_>> {
     let mut base = file.strip_suffix(".zip")?.trim();
     let mut tags = Vec::new();
     while base.ends_with(')') {
@@ -180,31 +323,54 @@ fn describe(file: &str) -> Option<Title> {
     let extra: Vec<&str> = tags.iter().copied().filter(|t| !is_id(t) && !regions.contains(t) && !kinds.iter().any(|k| k.eq_ignore_ascii_case(t))).collect();
     let mut name = article_first(base);
     if !extra.is_empty() {
-        name = format!("{name} ({})", extra.join(", "));
+        name = format!("{name} ({})", extra.join(", ")).into();
     }
-    Some(Title { file: file.to_string(), name, kind, size: 0, game: tags.iter().find(|t| is_id(t)).and_then(|t| u32::from_str_radix(t, 16).ok()) })
+    Some((name, kind, tags.iter().find(|t| is_id(t)).and_then(|t| u32::from_str_radix(t, 16).ok())))
 }
 
 /// Letters first as people sort them: no regard for case, and none for
 /// the marks a name starts with.
-fn sort_key(name: &str) -> String {
-    name.trim_start_matches(|c: char| !c.is_alphanumeric()).to_lowercase()
+fn sort_key(name: &str) -> impl Iterator<Item = char> + '_ {
+    name.trim_start_matches(|c: char| !c.is_alphanumeric()).chars().flat_map(char::to_lowercase)
 }
 
-/// The zip files in an item's metadata, by name.
-pub fn titles(json: &str) -> Vec<Title> {
-    let mut found: Vec<Title> = objects(json)
-        .into_iter()
-        .filter_map(|fields| {
-            let field = |name: &str| fields.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
-            let mut title = describe(field("name")?)?;
-            title.size = field("size")?.parse().ok()?;
-            (title.size > 0).then_some(title)
-        })
-        .collect();
-    found.sort_by_cached_key(|title| (sort_key(&title.name), title.file.clone()));
-    found.dedup_by(|a, b| a.file == b.file);
+/// The files a list names, one a line as its part, size and name, in the order
+/// to show them.
+fn titles(list: &'static str) -> Vec<Title> {
+    let mut found = Vec::with_capacity(list.lines().count());
+    found.extend(list.lines().filter_map(|line| {
+        let mut fields = line.splitn(3, '\t');
+        let (item, size, file) = (fields.next()?, fields.next()?.parse().ok()?, fields.next()?);
+        let (name, kind, game) = if item.starts_with(DIGITAL) { describe(file)? } else { describe_image(file)? };
+        Some(Title { file: file.into(), name: kept(file, name), kind, item: item.into(), size, game, brew: None })
+    }));
+    found.sort_unstable_by(|a, b| sort_key(&a.name).cmp(sort_key(&b.name)).then_with(|| a.file.cmp(&b.file)));
     found
+}
+
+/// Every file of every part. Unpacking and sorting so many takes the console a
+/// moment, so it is not for the drawing loop.
+pub fn catalogue() -> Vec<Title> {
+    static LIST: OnceLock<String> = OnceLock::new();
+    titles(LIST.get_or_init(|| {
+        let mut list = String::new();
+        // It is part of the program: one that does not unpack is a broken
+        // build, which the tests would have caught.
+        let _ = flate2::read::DeflateDecoder::new(CATALOGUE).read_to_string(&mut list);
+        list
+    }))
+}
+
+/// Reads the list on a thread of its own.
+pub fn catalogue_later(worker: fn()) -> Option<Receiver<Vec<Title>>> {
+    let (send, answer) = mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            worker();
+            let _ = send.send(catalogue());
+        })
+        .ok()?;
+    Some(answer)
 }
 
 /// Says in plain words why a request failed.
@@ -298,54 +464,47 @@ pub fn forget_account(home: &Path) {
     let _ = fs::remove_file(home.join(ACCOUNT_FILE));
 }
 
-/// The titles saved last time, and whether they are fresh.
-pub fn cached(home: &Path) -> Option<(Vec<Title>, bool)> {
-    let path = home.join(LIST_FILE);
-    let list = titles(&fs::read_to_string(&path).ok()?);
-    let fresh = fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|at| SystemTime::now().duration_since(at).ok()).is_some_and(|age| age < LIST_FRESH);
-    (!list.is_empty()).then_some((list, fresh))
+/// A name as it is compared: its letters and figures alone, since a package
+/// says "Minecraft: Xbox 360 Edition" where its file has a dash.
+fn plain(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// Asks the archive for the list, and keeps it for next time.
-pub fn fetch_list(home: &Path) -> Result<Vec<Title>, String> {
-    let url = format!("https://{SITE}/metadata/{ITEM}");
-    let answer = http::get_within(&url, LIST_LIMIT, LIST_PATIENCE).map_err(|error| explain(&error))?;
-    if answer.status != 200 {
-        return Err(format!("archive.org said {}", answer.status));
-    }
-    let text = String::from_utf8_lossy(&answer.body);
-    let list = titles(&text);
-    if list.is_empty() {
-        return Err("The list had nothing in it".to_string());
-    }
-    let _ = fs::write(home.join(LIST_FILE), text.as_bytes());
-    Ok(list)
+/// The files installed from here that are still on the console: where each was
+/// put, or among `games`, the names in the game list, if it has been moved.
+/// Each line of the record is a file's name, a tab and where it went; older
+/// ones have the name alone.
+pub fn installed(home: &Path, games: &[String]) -> Vec<String> {
+    let games: Vec<String> = games.iter().map(|name| plain(name)).collect();
+    fs::read_to_string(home.join(INSTALLED_FILE))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (file, path) = line.split_once('\t').map_or((line, None), |(file, path)| (file, Some(path)));
+            let there = path.is_some_and(|path| Path::new(path).exists()) || describe(file).is_some_and(|(name, ..)| games.contains(&plain(&name)));
+            there.then(|| file.to_string())
+        })
+        .collect()
 }
 
-/// Fetches the list on a thread of its own.
-pub fn fetch_list_later(home: PathBuf, worker: fn()) -> Option<Receiver<Result<Vec<Title>, String>>> {
+/// Looks on a thread of its own, as a drive can take its time.
+pub fn installed_later(home: PathBuf, games: Vec<String>, worker: fn()) -> Option<Receiver<Vec<String>>> {
     let (send, answer) = mpsc::channel();
     std::thread::Builder::new()
-        .stack_size(STACK)
         .spawn(move || {
             worker();
-            let _ = send.send(fetch_list(&home));
+            let _ = send.send(installed(&home, &games));
         })
         .ok()?;
     Some(answer)
 }
 
-/// The files that were installed from here before.
-pub fn installed(home: &Path) -> Vec<String> {
-    fs::read_to_string(home.join(INSTALLED_FILE)).unwrap_or_default().lines().map(str::to_string).collect()
-}
-
-pub fn mark_installed(home: &Path, file: &str) {
-    let mut list = installed(home);
-    if !list.iter().any(|known| known == file) {
-        list.push(file.to_string());
-        let _ = fs::write(home.join(INSTALLED_FILE), list.join("\n"));
-    }
+pub fn mark_installed(home: &Path, file: &str, at: &Path) {
+    let record = fs::read_to_string(home.join(INSTALLED_FILE)).unwrap_or_default();
+    let mut lines: Vec<&str> = record.lines().filter(|line| line.split('\t').next() != Some(file)).collect();
+    let line = format!("{file}\t{}", at.display());
+    lines.push(&line);
+    let _ = fs::write(home.join(INSTALLED_FILE), lines.join("\n"));
 }
 
 /// How a download is going.
@@ -353,6 +512,10 @@ pub fn mark_installed(home: &Path, file: &str) {
 pub enum Progress {
     Downloading { done: u64, total: u64 },
     Unpacking { done: u64, total: u64 },
+    /// A disc image being turned into a package as it is unpacked.
+    Converting { done: u64, total: u64 },
+    /// A disc's files being copied into its folder.
+    Extracting { done: u64, total: u64 },
     /// Where the file was put, or why it was not. A download that stopped
     /// part way is carried on from there next time.
     Finished(Result<PathBuf, String>),
@@ -367,7 +530,7 @@ fn io_text(error: io::Error) -> String {
 
 /// A name for a file on the drive: the console's drives are FAT, and names
 /// here can be long and have odd marks.
-fn short_name(text: &str) -> String {
+pub(crate) fn short_name(text: &str) -> String {
     let hash = text.bytes().fold(0x811c_9dc5u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
     format!("{hash:08X}")
 }
@@ -425,8 +588,9 @@ fn place(unpacked: &Path, name: &str, root: &Path) -> Result<PathBuf, String> {
 pub const STOPPED: &str = "Stopped";
 
 /// Several connections at once, each asking for a chunk at a time: a server
-/// holds one connection to a speed.
-const PLAN: parallel::Plan = parallel::Plan { connections: 16, chunk: 1 << 20, window: 24, patience: Duration::from_secs(3) };
+/// holds one connection to a speed, to as little as 50 KB/s, so there are many
+/// and their chunks are small enough not to take long at that.
+const PLAN: parallel::Plan = parallel::Plan { connections: 32, chunk: 512 << 10, window: 48, patience: Duration::from_secs(3) };
 /// How often the screen is told how much has come. By time, not by the share
 /// of the file: a share of a big game takes long enough for the speed shown to
 /// fall between one and the next.
@@ -443,17 +607,17 @@ fn refusal(status: u16) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn download(origin: &str, title: &Title, credentials: &Credentials, part: &Path, plan: parallel::Plan, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<(), String> {
-    let url = format!("{origin}/download/{ITEM}/{}", http::encode(&title.file));
-    let mut have = fs::metadata(part).map_or(0, |m| m.len());
+fn download(origin: &str, title: &Title, credentials: &Credentials, pieces: &Pieces, plan: parallel::Plan, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<(), String> {
+    let url = format!("{origin}/download/{ITEM}{}/{}", title.item, http::encode(&title.file));
+    let mut have = pieces.length();
     if have > title.size {
-        let _ = fs::remove_file(part);
+        pieces.remove();
         have = 0;
     }
     let total = title.size;
     // What is left of a small file goes over one connection.
     if total - have > plan.chunk {
-        let mut file = OpenOptions::new().create(true).append(true).open(part).map_err(io_text)?;
+        let mut file = pieces.append();
         let _ = send.send(Progress::Downloading { done: have, total });
         let (mut told, mut when) = (have, Instant::now());
         let fetched = parallel::fetch(&url, credentials, have, total, plan, places, stop, &mut |chunk| file.write_all(chunk), &mut |done| {
@@ -465,15 +629,15 @@ fn download(origin: &str, title: &Title, credentials: &Credentials, part: &Path,
             true
         });
         match fetched {
-            Ok(()) => return file.sync_all().map_err(io_text),
+            Ok(()) => return file.sync().map_err(io_text),
             Err(failure) => {
-                let _ = file.sync_all();
+                let _ = file.sync();
                 match failure {
                     parallel::Failure::Stopped => return Err(STOPPED.to_string()),
                     parallel::Failure::Refused(status) => return Err(refusal(status)),
                     parallel::Failure::Network(error) => return Err(explain(&error)),
                     parallel::Failure::Write(error) => return Err(io_text(error)),
-                    parallel::Failure::Unranged => have = fs::metadata(part).map_or(0, |m| m.len()),
+                    parallel::Failure::Unranged => have = pieces.length(),
                 }
             }
         }
@@ -486,7 +650,10 @@ fn download(origin: &str, title: &Title, credentials: &Credentials, part: &Path,
     if !body.resumed {
         have = 0;
     }
-    let mut file = if have == 0 { File::create(part) } else { OpenOptions::new().append(true).open(part) }.map_err(io_text)?;
+    if have == 0 {
+        pieces.remove();
+    }
+    let mut file = pieces.append();
     let mut done = have;
     let mut when = Instant::now();
     let _ = send.send(Progress::Downloading { done, total });
@@ -508,7 +675,7 @@ fn download(origin: &str, title: &Title, credentials: &Credentials, part: &Path,
             }
         }
     }
-    file.sync_all().map_err(io_text)?;
+    file.sync().map_err(io_text)?;
     if done != total {
         return Err("The download stopped short: try again to carry on".to_string());
     }
@@ -548,14 +715,40 @@ fn unpack(zip: &Path, root: &Path, scratch: &Path, stem: &str, stop: &AtomicBool
     placed.ok_or_else(|| "The zip held no files".to_string())
 }
 
-fn run(origin: &str, title: &Title, root: &Path, credentials: &Credentials, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
+/// Gets `title` onto the drive at `root`. What fails is kept, to carry on
+/// from; what was stopped is deleted.
+#[allow(clippy::too_many_arguments)]
+fn run(origin: &str, title: &Title, root: &Path, extract: bool, credentials: &Credentials, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
+    let result = attempt(origin, title, root, extract, credentials, places, stop, send);
+    if stop.load(Ordering::Relaxed) && result.is_err() {
+        title.discard(root);
+        return Err(STOPPED.to_string());
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attempt(origin: &str, title: &Title, root: &Path, extract: bool, credentials: &Credentials, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
     let scratch = root.join(SCRATCH);
     fs::create_dir_all(&scratch).map_err(io_text)?;
     let stem = short_name(&title.file);
-    let (part, zip) = (scratch.join(format!("{stem}.part")), scratch.join(format!("{stem}.zip")));
+    let pieces = title.zip_pieces(&scratch);
+    if title.kind == Kind::Image {
+        // What an attempt at a folder left behind is in a package's way.
+        if !extract {
+            iso::forget(&scratch, &stem);
+        }
+        // Written out for a folder already, the zip is not needed again.
+        let unpacked = extract && iso::unpacked(&scratch, &stem);
+        if !unpacked && pieces.length() != title.size {
+            download(origin, title, credentials, &pieces, PLAN, connections(places), stop, send)?;
+        }
+        return install_image(title, root, &scratch, &stem, &pieces, extract, places, stop, send);
+    }
+    let zip = scratch.join(format!("{stem}.zip"));
     if !zip.is_file() {
-        download(origin, title, credentials, &part, PLAN, places, stop, send)?;
-        fs::rename(&part, &zip).map_err(io_text)?;
+        download(origin, title, credentials, &pieces, PLAN, connections(places), stop, send)?;
+        fs::rename(scratch.join(format!("{stem}.part")), &zip).map_err(io_text)?;
     }
     let _ = send.send(Progress::Unpacking { done: 0, total: title.size });
     let placed = unpack(&zip, root, &scratch, &stem, stop, send)?;
@@ -563,16 +756,40 @@ fn run(origin: &str, title: &Title, root: &Path, credentials: &Credentials, plac
     Ok(placed)
 }
 
+/// The places the connections' threads go, of those there are for a download.
+fn connections(places: &[fn()]) -> &[fn()] {
+    &places[..places.len().min(2)]
+}
+
+/// Makes a game of the downloaded disc image, and lets the download go.
+#[allow(clippy::too_many_arguments)]
+fn install_image(title: &Title, root: &Path, scratch: &Path, stem: &str, zip: &Pieces, extract: bool, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
+    let name = title.plain_name();
+    let job = iso::Job { zip, root, scratch, stem, name: &name, stop, place: places.get(2).copied() };
+    let placed = if extract {
+        iso::to_folder(
+            &job,
+            &mut |done, total| drop(send.send(Progress::Unpacking { done, total })),
+            &mut |done, total| drop(send.send(Progress::Extracting { done, total })),
+        )?
+    } else {
+        iso::to_package(&job, true, &mut |done, total| drop(send.send(Progress::Converting { done, total })))?
+    };
+    zip.remove();
+    Ok(placed)
+}
+
 /// Downloads `title` to `root`, a drive, on a thread of its own, saying how it
-/// goes. Setting `stop` ends it. The thread, and each connection's, first runs
-/// one of `places`, which puts it on a processor.
-pub fn start(title: Title, root: PathBuf, credentials: Credentials, places: [fn(); 2], stop: Arc<AtomicBool>) -> Option<Receiver<Progress>> {
+/// goes. Setting `stop` ends it and deletes what it has. The thread, and each
+/// connection's, first runs one of the first two `places`, which puts it on a
+/// processor; the thread writing a converted disc runs the third.
+pub fn start(title: Title, root: PathBuf, extract: bool, credentials: Credentials, places: [fn(); 3], stop: Arc<AtomicBool>) -> Option<Receiver<Progress>> {
     let (send, progress) = mpsc::channel();
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(move || {
             places[0]();
-            let result = run(&format!("https://{SITE}"), &title, &root, &credentials, &places, &stop, &send);
+            let result = run(&format!("https://{SITE}"), &title, &root, extract, &credentials, &places, &stop, &send);
             let _ = send.send(Progress::Finished(result));
         })
         .ok()?;
@@ -583,26 +800,24 @@ pub fn start(title: Title, root: PathBuf, credentials: Credentials, places: [fn(
 mod tests {
     use super::*;
 
-    const LIST: &str = r#"{"files":[
-        {"name":"$1 Zombie Game, The (World) (XBLIG).zip","size":"48048592","format":"ZIP"},
-        {"name":"'Splosion Man (World) (XBLA).zip","size":"351476363"},
-        {"name":"Angry Panda Gold (World) (444D07FF) (Addon).zip","size":"287829"},
-        {"name":"Bad Wolf (World) (XBLIG).zip","size":"0"},
-        {"name":"Bad Wolf (World) (Alt 2) (XBLA).zip","size":"900"},
-        {"name":"__ia_thumb.jpg","size":"5"},
-        {"name":"Zeta Update (World) (Title Update).zip","size":"70"}
-    ],"metadata":{"title":"Part 1"}}"#;
+    const LIST: &str = "digital_part1\t48048592\t$1 Zombie Game, The (World) (XBLIG).zip
+digital_part1\t351476363\t'Splosion Man (World) (XBLA).zip
+digital_part6\t287829\tAngry Panda Gold (World) (444D07FF) (Addon).zip
+digital_part2\t900\tBad Wolf (World) (Alt 2) (XBLA).zip
+digital_part2\t5\t__ia_thumb.jpg
+digital_part7\t70\tZeta Update (World) (Title Update).zip
+";
 
     #[test]
     fn reads_the_list_and_what_each_file_is() {
         let list = titles(LIST);
-        let seen: Vec<_> = list.iter().map(|t| (t.name.as_str(), t.kind)).collect();
+        let seen: Vec<_> = list.iter().map(|t| (t.name.as_ref(), t.kind, t.item.strip_prefix(DIGITAL).unwrap())).collect();
         let wanted = [
-            ("Angry Panda Gold", Kind::AddOn),
-            ("Bad Wolf (Alt 2)", Kind::Arcade),
-            ("'Splosion Man", Kind::Arcade),
-            ("The $1 Zombie Game", Kind::Indie),
-            ("Zeta Update", Kind::Update),
+            ("Angry Panda Gold", Kind::AddOn, "6"),
+            ("Bad Wolf (Alt 2)", Kind::Arcade, "2"),
+            ("'Splosion Man", Kind::Arcade, "1"),
+            ("The $1 Zombie Game", Kind::Indie, "1"),
+            ("Zeta Update", Kind::Update, "7"),
         ];
         assert_eq!(seen, wanted);
         assert_eq!(list[0].game, Some(0x444D_07FF));
@@ -610,13 +825,36 @@ mod tests {
     }
 
     #[test]
+    fn the_baked_list_holds_all_seven_parts_and_the_discs() {
+        let list = catalogue();
+        assert!(list.len() > 17_000, "{}", list.len());
+        for part in 1..=7 {
+            assert!(list.iter().any(|title| title.item == format!("digital_part{part}")), "part {part}");
+        }
+        let discs = list.iter().filter(|title| title.kind == Kind::Image).count();
+        assert!(discs > 3_300, "{discs}");
+    }
+
+    #[test]
+    fn a_disc_is_named_for_its_release() {
+        let list = titles("a_part1\t7\tAlone - The Dark, The (USA, Europe) (En,Fr,De) (Disc 2) (Rev 1).zip\nl\t9\tLeft 4 Dead 2 (World) (En,Ja,Zh-Hant)\n");
+        let names: Vec<_> = list.iter().map(|t| (t.name.as_ref(), t.plain_name())).collect();
+        assert_eq!(names, [("Left 4 Dead 2 (World)", "Left 4 Dead 2".to_string()), ("The Alone - The Dark (USA, Europe, Disc 2, Rev 1)", "The Alone - The Dark (Disc 2)".to_string())]);
+        assert!(list.iter().all(|t| t.kind == Kind::Image && Section::Discs.holds(t.kind) && Section::All.holds(t.kind)));
+        assert_eq!(list[1].item, "a_part1");
+        // A folder takes more on the way than a package does.
+        let (package, folder) = (list[1].space(false), list[1].space(true));
+        assert!(package.peak > 8_800_000_000 && package.installed == 8_800_000_000);
+        assert!(folder.peak > 2 * 8_800_000_000);
+    }
+
+    #[test]
     fn sections_and_search() {
         let list = titles(LIST);
         let count = |section: Section| list.iter().filter(|t| section.holds(t.kind)).count();
-        assert_eq!((count(Section::Games), count(Section::Arcade), count(Section::Indie), count(Section::AddOns), count(Section::Everything)), (3, 2, 1, 2, 5));
+        assert_eq!((count(Section::All), count(Section::Arcade), count(Section::Indie), count(Section::AddOns), count(Section::Updates)), (3, 2, 1, 1, 1));
         assert!(list.iter().any(|t| t.matches("zombie GAME")));
         assert!(!list.iter().any(|t| t.matches("zombie plant")));
-        assert_eq!(Section::Games.step(-1), Section::Everything);
     }
 
     #[test]
@@ -645,10 +883,29 @@ mod tests {
         assert_eq!(load_account(&home), Some(account));
         forget_account(&home);
         assert_eq!(load_account(&home), None);
-        mark_installed(&home, "A.zip");
-        mark_installed(&home, "A.zip");
-        mark_installed(&home, "B.zip");
-        assert_eq!(installed(&home), ["A.zip", "B.zip"]);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_game_deleted_is_no_longer_marked_installed() {
+        let home = std::env::temp_dir().join(format!("flux-archive-installed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let (a, b) = (home.join("a"), home.join("b"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let (first, second) = ("First (World) (XBLA).zip", "Second - The Sequel (World) (XBLA).zip");
+        mark_installed(&home, first, &a);
+        mark_installed(&home, first, &a);
+        mark_installed(&home, second, &b);
+        assert_eq!(installed(&home, &[]), [first, second]);
+        fs::remove_file(&b).unwrap();
+        assert_eq!(installed(&home, &[]), [first]);
+        // Moved, or recorded without a place: its name in the game list will do.
+        assert_eq!(installed(&home, &["Second: The Sequel".to_string()]), [first, second]);
+        fs::write(home.join(INSTALLED_FILE), second).unwrap();
+        assert!(installed(&home, &[]).is_empty());
+        assert_eq!(installed(&home, &["second the sequel".to_string()]), [second]);
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -806,25 +1063,26 @@ mod tests {
         let body: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         // It honours only a range with no end, as a resume sends.
         let (origin, asked) = serve(body.clone());
-        let title = Title { file: "Big (World) (XBLA).zip".into(), name: "Big".into(), kind: Kind::Arcade, size: body.len() as u64, game: None };
+        let title = Title { file: "Big (World) (XBLA).zip".into(), name: "Big".into(), kind: Kind::Arcade, item: "digital_part1".into(), size: body.len() as u64, game: None, brew: None };
         let part = dir.join("big.part");
+        let pieces = Pieces::whole(part.clone());
         let (send, _progress) = mpsc::channel();
         let plan = parallel::Plan { connections: 2, chunk: 10_000, window: 4, patience: Duration::from_secs(3) };
-        download(&origin, &title, &Credentials::default(), &part, plan, &[], &AtomicBool::new(false), &send).unwrap();
+        download(&origin, &title, &Credentials::default(), &pieces, plan, &[], &AtomicBool::new(false), &send).unwrap();
         assert_eq!(fs::read(&part).unwrap(), body);
         assert_eq!(asked.lock().unwrap().last().unwrap(), "None");
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn downloads_unpacks_installs_and_carries_on_after_a_stop() {
+    fn downloads_unpacks_installs_and_carries_on_where_it_left_off() {
         let root = std::env::temp_dir().join(format!("flux-archive-run-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mut data = package(0x4D53_07E6, 0x000D_0000);
         data.extend((0..300_000u32).map(|i| (i * 7 % 251) as u8));
         let zip = zip_of(b"A5B3C1D2", &data);
         let (origin, asked) = serve(zip.clone());
-        let title = Title { file: "Some Game (World) (XBLA).zip".into(), name: "Some Game".into(), kind: Kind::Arcade, size: zip.len() as u64, game: None };
+        let title = Title { file: "Some Game (World) (XBLA).zip".into(), name: "Some Game".into(), kind: Kind::Arcade, item: "digital_part1".into(), size: zip.len() as u64, game: None, brew: None };
         let none = Credentials::default();
 
         // A download cut off half way left its part behind.
@@ -835,7 +1093,7 @@ mod tests {
 
         let (send, progress) = mpsc::channel();
         let stop = AtomicBool::new(false);
-        let placed = run(&origin, &title, &root, &none, &[], &stop, &send).unwrap();
+        let placed = run(&origin, &title, &root, false, &none, &[], &stop, &send).unwrap();
         assert_eq!(placed, root.join("Content/0000000000000000/4D5307E6/000D0000/A5B3C1D2"));
         assert_eq!(fs::read(&placed).unwrap(), data);
         // It asked only for the rest, and nothing is left behind.
@@ -869,15 +1127,62 @@ mod tests {
             });
             (address, ())
         };
-        let placed = run(&plain, &title, &root, &none, &[], &stop, &send).unwrap();
+        let placed = run(&plain, &title, &root, false, &none, &[], &stop, &send).unwrap();
         assert_eq!(fs::read(&placed).unwrap(), data);
 
-        // A stopped download keeps what it has to be carried on.
+        // A stopped download leaves nothing behind.
         let _ = fs::remove_dir_all(root.join("Content"));
+        fs::write(&part, &zip[..50_000]).unwrap();
         stop.store(true, Ordering::Relaxed);
         let (send, _progress) = mpsc::channel();
-        assert_eq!(run(&origin, &title, &root, &none, &[], &stop, &send).unwrap_err(), STOPPED);
+        assert_eq!(run(&origin, &title, &root, false, &none, &[], &stop, &send).unwrap_err(), STOPPED);
         assert!(!root.join("Content").exists());
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stopping_a_disc_deletes_all_it_had() {
+        let root = std::env::temp_dir().join(format!("flux-archive-stop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let title = Title { file: "Big Disc (USA).zip".into(), name: "Big Disc (USA)".into(), kind: Kind::Image, item: "s_part1".into(), size: 3 << 30, game: None, brew: None };
+        let scratch = root.join(SCRATCH);
+        let stem = short_name(&title.file);
+        fs::create_dir_all(scratch.join(format!("{stem}.god"))).unwrap();
+        // Pieces of the download, what was written out, and parts converted.
+        for name in [".zip.00", ".zip.01", ".vol.00", ".vol-done", ".god/Data0000"] {
+            fs::write(scratch.join(format!("{stem}{name}")), b"half").unwrap();
+        }
+        let (send, _progress) = mpsc::channel();
+        let stop = AtomicBool::new(true);
+        // No server is there: it is stopped before one is needed, or fails.
+        assert_eq!(run("http://127.0.0.1:9", &title, &root, false, &Credentials::default(), &[], &stop, &send).unwrap_err(), STOPPED);
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn downloads_a_disc_in_pieces_and_extracts_it() {
+        let root = std::env::temp_dir().join(format!("flux-archive-disc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (partition, contents) = crate::iso::tests::disc(200_000);
+        let zip = zip_of(b"Game.iso", &partition);
+        let (origin, asked) = serve(zip.clone());
+        let title = Title { file: "Some Disc (USA).zip".into(), name: "Some Disc (USA)".into(), kind: Kind::Image, item: "s_part1".into(), size: zip.len() as u64, game: None, brew: None };
+        // A download cut off part way left its first piece behind.
+        let scratch = root.join(SCRATCH);
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join(format!("{}.zip.00", short_name(&title.file))), &zip[..90_000]).unwrap();
+        assert_eq!(title.on_drive(&root), 90_000);
+
+        let (send, progress) = mpsc::channel();
+        let placed = run(&origin, &title, &root, true, &Credentials::default(), &[], &AtomicBool::new(false), &send).unwrap();
+        assert_eq!(placed, root.join("Games/Some Disc/default.xex"));
+        assert!(fs::read(root.join("Games/Some Disc/data/big.bin")).unwrap() == contents);
+        assert_eq!(*asked.lock().unwrap(), ["Some(90000)"]);
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+        drop(send);
+        assert!(progress.try_iter().any(|p| matches!(p, Progress::Extracting { done, total } if done == total)));
         let _ = fs::remove_dir_all(&root);
     }
 }

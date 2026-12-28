@@ -38,9 +38,13 @@ In `core/src/`:
 | `art.rs`, `case_art.rs`, `card_art.rs` | Cover loading and caching, case and card pictures |
 | `library.rs`, `formats.rs`, `disc.rs` | Finding and naming games, the disc drive |
 | `covers.rs`, `details.rs`, `http.rs` | Downloading art and game details. `http.rs` also does HTTPS (TLS from the fork's `xbox360-tls`), forms, cookies and streamed bodies |
-| `archive.rs`, `store.rs`, `theme/store.rs` | Get Games: the Internet Archive's list, sign-in, download, unzip (`xbox360-zip`) and install; the screen's state; its drawing |
+| `archive.rs` | The Internet Archive's list, sign-in, download, unzip (`xbox360-zip`) and install |
+| `homebrew.rs` | ConsoleMods' homebrew lists, install (`xbox360-7z`) and updates |
+| `store.rs`, `theme/store.rs` | The Marketplace (hub, Games, DLC, Homebrew): its state and its drawing |
 | `parallel.rs` | One file over several connections, written in order, so a `.part` is always the start of the file |
 | `drive.rs` | The one thread that writes what is downloaded, and reading it from memory meanwhile |
+| `iso.rs` | Installing a downloaded disc image as Games on Demand or a folder (`xbox360-god`) |
+| `pieces.rs` | A file kept in pieces, for those too big for a FAT drive |
 | `picker.rs` | Choosing a game's cover from XboxUnity's |
 | `updates.rs` | Title updates |
 | `ftp.rs` | The FTP server |
@@ -120,6 +124,10 @@ the CPU driver.
   been wrong on hardware while looking right here.
 - It has no avatar system and no internet, and cannot start a game from a
   folder.
+- Its kernel pool, where all of Rust's memory comes from, gives each allocation
+  a page or more. Tens of thousands of small ones hang it ("BaseHeap::Alloc
+  failed" in its log), which is why `archive::Title` borrows its words from the
+  baked list.
 - Its sockets reach the PC, so the FTP server can be tested at `127.0.0.1`. Set
   `ftp_port` above 1023. It has no real drives, so nothing is shared.
 - A socket with nothing to read can report "os error 0" instead of
@@ -128,13 +136,24 @@ the CPU driver.
   timeout fails, so `http.rs` gives up there; to try a download, ignore those
   two errors in a throwaway build.
 
-## HTTPS and Get Games
+## HTTPS and the Marketplace
 
 - TLS is `xbox360-tls` in the fork: rustls with the pure-Rust RustCrypto
   provider (no `ring`, which needs assembly) and Mozilla's roots. Certificate
   dates are checked against the console clock, so a wrong date fails sign-in.
-  A 650 KB list took about 10 s over TLS in Xenia; speed on the console itself
-  has not been measured. Measure it before trusting large downloads.
+  A 650 KB list took about 10 s over TLS in Xenia, one reason the list is now
+  baked in.
+- `core/assets/games.bin` is what the digital parts 1 to 7 and the 38 disc image
+  items hold, made by `python3 tools/gen_games.py` from the Archive's metadata
+  (no sign-in needed). Run it again only if the collection changes. `Title::item`
+  names the item a file is downloaded from.
+- A disc image's zip is over 4 GiB, so it waits in 1 GiB pieces. For Games on
+  Demand it is converted as it is unpacked: `xbox360_god::Locator` finds the game
+  partition in the stream and `PackageWriter` writes it; the title id and trim
+  are read back from the parts. Its output matches iso2god-next byte for byte,
+  but the icon is Xbox Live's (the one inside `default.xex` needs decrypting).
+- What the disc zips hold has not been seen by anyone but the user: an `.iso`
+  is expected, and the biggest file is taken.
 - After changing a dependency in `xenon-forge/Cargo.toml` or a crate there, run
   `export PATH=$PATH:$HOME/.cargo/bin; cd xenon-forge && reindeer buckify`
   (installed with `cargo install --git https://github.com/facebookincubator/reindeer reindeer --locked`).
@@ -146,11 +165,24 @@ the CPU driver.
   offered 64 KB (seen with `ss -tin` on the PC while connected to Flux's FTP
   server). `xbox360-tls` offers ChaCha20 first: decrypting took under a fifth
   of one thread at 2.8 MB/s. Eight connections reached that, each held by its
-  window, so there are now sixteen.
+  window, so there were then sixteen (now 32, below).
+- The Archive's `ia*.us` servers (parts 2, 3 and 5) take AES-256 whenever it is
+  offered, which cost four times as much to decrypt, so it is not. Each part is
+  on its own server and their speeds differ: `boot.log` names the cipher.
+- Part 5's servers gave about 50 KB/s a connection, to the console and to the
+  PC alike, and eight connections eight times that. So there are now 32, and the
+  fork's std allows 64 stream sockets (`cfgSockMaxStreamSockets`). The "over N
+  connections" in `boot.log` shows how many the console really opened.
 - While a download runs, `boot.log` says every 10 s how fast it is going, how
   long decrypting and writing took, and how many slow parts were asked for a
   second time. Read that before changing anything for speed.
-- `parallel.rs` holds up to 24 chunks of 1 MB in memory. Stopping loses those
+- Converting a disc ran at 10 to 13 MB/s on the console with unpacking and
+  writing on the two threads of one core. The writing thread is now on another,
+  and `boot.log` says every 10 s where each thread's time went; not yet
+  measured since.
+- Stopping deletes all a download has on the drive. A download that fails, or
+  is cut off by the power, is kept to carry on from.
+- `parallel.rs` holds up to 48 chunks of 512 KiB in memory. Stopping loses those
   not yet written in order.
 - The Archive's password is sent once to `xauthn` and never stored; only the
   `logged-in-user` and `logged-in-sig` cookies are. The cookie goes only to
@@ -158,6 +190,16 @@ the CPU driver.
   Never put a real account in a test, a log or a commit.
 - Downloaded games are never committed. The real sign-in and a real download
   have not been tried by anyone but the user.
+
+- Homebrew comes from the lists the Aurora "Homebrew Store" script reads.
+  `consolemods.org` answers other programs with a Cloudflare challenge; a
+  User-Agent holding `Xbox Live Client` is let through, which its owner told
+  the Store's author to use (said in `EduDicaseGameplay/HomebrewStoreXEX`,
+  `http_client.cpp`). The user chose to identify Flux that way, still naming
+  itself; `http.rs` does so for that site alone. ConsoleMods has not been told.
+- To try installing in Xenia, point `homebrew::REPOSITORY` at an `http.server`
+  on the PC and let `store_drives` take the "Dashboard folder", in a throwaway
+  build. Xenia does not list what was moved until it is restarted.
 
 ## Indie games
 
@@ -188,6 +230,10 @@ the CPU driver.
 - XboxUnity's API answers 503 to requests that overlap: ask it through
   `covers::ask_unity`. Its picture files can be fetched side by side.
 - Drives are FAT: names are at most 42 characters.
+- Renaming reads one byte past the new name's length and calls the name
+  invalid if a `\` is there. The fork's std puts a NUL after names; anything
+  that passes the kernel a name of its own must too. Xenia does not move files
+  between folders, so it cannot show this.
 - Change the copy (resolve) step or other GPU state only with a way to confirm
   it on the console. Check register values against a primary source.
 - Measure frame rate from one flip to the next, not by loop time.

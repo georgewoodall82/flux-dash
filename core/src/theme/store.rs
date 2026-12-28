@@ -1,24 +1,70 @@
-//! The screen for getting games, and the card that shows a download while
-//! something else is on the screen.
+//! The Marketplace: its hub and pages, what it asks before a download, and the
+//! card that shows one while something else is on the screen.
+//!
+//! It fills the screen and is dark under every theme, in the theme's colour.
 
-use super::{Key, Palette, Skin, bar, card_place, colours, legend, row, size_text, skin, window};
-use crate::app::{Model, Overlay};
-use crate::archive::{Kind, Section};
+use super::{Key, Palette, bar, card_place, colours, legend, size_text, wrap};
+use crate::app::{HEIGHT, Model, Overlay, WIDTH};
+use crate::archive::{Kind, Title};
+use crate::homebrew::Package;
 use crate::assets::{Face, Icon};
 use crate::canvas::{Canvas, Color, Rect};
-use crate::store::{self, Active, Form, Listing, Phase};
+use crate::store::{self, Active, Form, Listing, Page, Phase, Room};
 
+const INK: Color = Color::rgb(0xf3f5f8);
+const DIM: Color = Color::rgb(0x8f98a8);
+const PANEL: u32 = 0x1a1f29;
+const RAISED: u32 = 0x252b37;
 const GREEN: u32 = 0x5ba313;
-const RED: u32 = 0xc8321e;
+const GOOD: u32 = 0x8fd93f;
+const AMBER: u32 = 0xf2b33d;
+const RED: u32 = 0xff6b5a;
+
+/// The edges everything keeps to, inside what a television may cut off.
+const LEFT: f32 = 64.0;
+const RIGHT: f32 = 1216.0;
+const LIST_TOP: f32 = 162.0;
+const LIST_WIDTH: f32 = 750.0;
+const ROW: f32 = 62.0;
 
 fn icon_of(kind: Kind) -> Icon {
     match kind {
         Kind::Arcade => Icon::Arcade,
-        Kind::Disc => Icon::Disc,
+        Kind::Disc | Kind::Image => Icon::Disc,
         Kind::App => Icon::Grid,
         Kind::AddOn => Icon::File,
         Kind::Update => Icon::Refresh,
         Kind::Indie | Kind::Other => Icon::Gamepad,
+        Kind::Homebrew => Icon::Homebrew,
+        Kind::Emulator => Icon::Emulator,
+        Kind::Dashboard => Icon::Home,
+        Kind::Live => Icon::Person,
+        Kind::Extra => Icon::Gear,
+    }
+}
+
+/// The colour a kind of title is told apart by.
+fn tint(kind: Kind) -> Color {
+    Color::rgb(match kind {
+        Kind::Arcade => 0xf28c1b,
+        Kind::Indie => 0x8a63d2,
+        Kind::Disc | Kind::Image => 0x67ab1c,
+        Kind::App => 0x1a9e96,
+        Kind::AddOn | Kind::Update => 0x3b82c4,
+        Kind::Other => 0x6c7686,
+        Kind::Homebrew => 0xc2496b,
+        Kind::Emulator => 0x8a63d2,
+        Kind::Dashboard => 0x2f6fd0,
+        Kind::Live => 0x67ab1c,
+        Kind::Extra => 0x6c7686,
+    })
+}
+
+/// A name, and what the brackets at its end said of it.
+fn split_name(name: &str) -> (&str, Option<&str>) {
+    match name.strip_suffix(')').and_then(|rest| rest.rsplit_once(" (")) {
+        Some((base, tags)) if !base.is_empty() => (base, Some(tags)),
+        _ => (name, None),
     }
 }
 
@@ -27,14 +73,372 @@ fn clock(seconds: u32) -> String {
     if seconds >= 3600 { format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60) } else { format!("{}:{:02}", seconds / 60, seconds % 60) }
 }
 
+/// "about 35 minutes", "about 2 hours 10 minutes".
+fn roughly(seconds: u64) -> String {
+    let minutes = seconds.div_ceil(60);
+    let plural = |count: u64, thing: &str| super::counted(count as usize, thing);
+    match (minutes / 60, minutes % 60) {
+        (0, 0 | 1) => "about a minute".to_string(),
+        (0, minutes) => format!("about {minutes} minutes"),
+        (hours, 0) => format!("about {}", plural(hours, "hour")),
+        (hours, minutes) => format!("about {} {}", plural(hours, "hour"), plural(minutes, "minute")),
+    }
+}
+
 /// A small label on a rounded background, ending at `right`, and how far left
 /// it reaches.
 fn pill(canvas: &mut Canvas, right: f32, middle: f32, colour: Color, text: &str) -> f32 {
     let width = canvas.measure(Face::Label, text) + 20.0;
     let at = Rect::new(right - width, middle - 12.0, width, 24.0);
     canvas.round_rect(at, 12.0, colour);
-    canvas.text_center(at.cx(), at.y + 3.0, Face::Label, Color::WHITE, text);
+    canvas.text_center(at.cx(), at.y + 1.0, Face::Label, Color::WHITE, text);
     at.x
+}
+
+/// A controller's button: its letter in the middle of a disc.
+fn button_badge(canvas: &mut Canvas, cx: f32, cy: f32, radius: f32, letter: char, disc: Color, ink: Color) {
+    canvas.circle(cx, cy, radius, disc);
+    canvas.letter(cx, cy, Face::Label, ink, letter);
+}
+
+/// A rounded square in the kind's colour with its sign.
+fn badge(canvas: &mut Canvas, at: Rect, kind: Kind) {
+    let colour = tint(kind);
+    canvas.round_gradient(at, at.w * 0.24, colour.mix(Color::WHITE, 0.18), colour.mix(Color::BLACK, 0.22));
+    canvas.icon(icon_of(kind), at.cx(), at.cy(), at.w * 0.62, Color::WHITE);
+}
+
+/// A case standing for a title, which has no picture before it is here.
+fn case(canvas: &mut Canvas, at: Rect, kind: Kind) {
+    let colour = tint(kind);
+    canvas.shadow(at.offset(0.0, at.h * 0.05), 8.0, at.h * 0.12, 0.55);
+    canvas.round_gradient(at, 7.0, colour.mix(Color::BLACK, 0.45), colour.mix(Color::BLACK, 0.80));
+    canvas.glow(at.cx(), at.y + at.h * 0.58, at.w * 1.1, at.h * 0.8, colour.alpha(0.40));
+    let band = Rect::new(at.x, at.y, at.w, at.h * 0.14);
+    canvas.smooth_corners(band, [7.0, 7.0, 0.0, 0.0], colour.mix(Color::WHITE, 0.20), colour.mix(Color::BLACK, 0.08));
+    let words = match kind {
+        Kind::Arcade => "ARCADE",
+        Kind::Indie => "INDIE",
+        Kind::App => "APP",
+        Kind::AddOn => "ADD-ON",
+        Kind::Update => "UPDATE",
+        Kind::Disc | Kind::Image | Kind::Other => "XBOX 360",
+        Kind::Homebrew => "HOMEBREW",
+        Kind::Emulator => "EMULATOR",
+        Kind::Dashboard => "DASH",
+        Kind::Live => "LIVE",
+        Kind::Extra => "OTHER",
+    };
+    canvas.text_center(band.cx(), band.cy() - 11.0, Face::Label, Color::WHITE, words);
+    canvas.icon(icon_of(kind), at.cx(), at.y + at.h * 0.57, at.w * 0.52, Color::WHITE.alpha(0.92));
+    canvas.gradient_h(Rect::new(at.x + 2.0, band.bottom(), at.w * 0.07, at.h - band.h - 4.0), Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.0));
+    canvas.round_frame(at, 7.0, 1.2, Color::WHITE.alpha(0.16));
+}
+
+/// The top and foot of what is filled with the theme's colour, under white
+/// words.
+fn filled(palette: Palette) -> [Color; 2] {
+    [palette.base.mix(palette.dark, 0.10), palette.base.mix(palette.dark, 0.55)]
+}
+
+fn background(canvas: &mut Canvas, palette: Palette) {
+    canvas.gradient_v(Rect::new(0.0, 0.0, WIDTH, HEIGHT), Color::rgb(0x141925), Color::rgb(0x090b10));
+    canvas.glow(160.0, 0.0, 1100.0, 520.0, palette.base.alpha(0.22));
+    canvas.glow(1180.0, 720.0, 900.0, 500.0, palette.dark.alpha(0.30));
+}
+
+/// The title of the screen, and on the right whose account and which drive.
+fn header(canvas: &mut Canvas, model: &Model, palette: Palette) {
+    let tile = Rect::new(LEFT, 36.0, 52.0, 52.0);
+    canvas.round_gradient(tile, 14.0, palette.light.mix(palette.base, 0.45), palette.dark);
+    let store = &model.store;
+    let (icon, from) = match store.page {
+        Page::Hub => (Icon::Network, "Games, add-ons and homebrew"),
+        Page::Games => (Icon::Disc, "Internet Archive"),
+        Page::Dlc => (Icon::Star, "Internet Archive"),
+        Page::Homebrew => (Icon::Homebrew, "ConsoleMods.org"),
+    };
+    canvas.icon(icon, tile.cx(), tile.cy(), 32.0, Color::WHITE);
+    canvas.text(LEFT + 68.0, 31.0, Face::Heading, INK, store.page.name());
+    canvas.text(LEFT + 68.0, 66.0, Face::Small, DIM, from);
+
+    // On the right, the account the Archive's want, or how the homebrew
+    // store was left.
+    let account = Rect::new(RIGHT - 232.0, 36.0, 232.0, 52.0);
+    canvas.round_rect(account, 14.0, Color::WHITE.alpha(0.06));
+    let (icon, lit, name, below) = if store.page == Page::Homebrew {
+        let (name, below) = if store.checking() {
+            ("Checking…".to_string(), "For what is new")
+        } else if store.brew_trouble.is_some() {
+            ("Not refreshed".to_string(), if store.brew.is_empty() { "Could not be reached" } else { "Showing the last list" })
+        } else {
+            (super::counted(store.brew.len(), "package"), "Up to date")
+        };
+        (Icon::Refresh, !store.checking() && store.brew_trouble.is_none(), name, below)
+    } else {
+        let signed = store.account.as_ref();
+        (Icon::Person, signed.is_some(), signed.map_or_else(|| "Not signed in".to_string(), |a| a.name.clone()), if signed.is_some() { "Signed in" } else { "Start to sign in" })
+    };
+    let circle = if lit { palette.base } else { Color::rgb(RAISED) };
+    canvas.circle(account.x + 28.0, account.cy(), 17.0, circle);
+    canvas.icon(icon, account.x + 28.0, account.cy(), 21.0, Color::WHITE);
+    let name = canvas.fit(Face::Label, &name, account.w - 66.0);
+    canvas.text(account.x + 54.0, account.y + 5.0, Face::Label, INK, &name);
+    canvas.text(account.x + 54.0, account.y + 27.0, Face::Small, DIM, below);
+
+    let drive = Rect::new(account.x - 312.0, 36.0, 300.0, 52.0);
+    canvas.round_rect(drive, 14.0, Color::WHITE.alpha(0.06));
+    let volume = model.store_volume();
+    let icon = if volume.is_some_and(|v| v.name.starts_with("USB")) { Icon::Usb } else { Icon::Hdd };
+    canvas.icon(icon, drive.x + 28.0, drive.cy(), 26.0, INK);
+    let (name, free) = match volume {
+        Some(v) if v.total > 0 => (v.name.clone(), format!("{} free", size_text(v.free))),
+        Some(v) => (v.name.clone(), String::new()),
+        None => ("No drive".to_string(), String::new()),
+    };
+    canvas.text(drive.x + 54.0, drive.y + 7.0, Face::Label, INK, &name);
+    canvas.text_right(drive.right() - 14.0, drive.y + 7.0, Face::Small, DIM, &free);
+    if let Some(v) = volume.filter(|v| v.total > 0) {
+        let used = 1.0 - v.free as f32 / v.total as f32;
+        bar(canvas, Rect::new(drive.x + 54.0, drive.y + 35.0, drive.w - 68.0, 6.0), used, Color::WHITE.alpha(0.14), palette.base);
+    }
+}
+
+/// The parts of the list, and what is searched for.
+fn tabs(canvas: &mut Canvas, model: &Model, palette: Palette) {
+    let store = &model.store;
+    let mut x = LEFT;
+    let tabs = store.tabs();
+    // The store's many lists sit closer.
+    let padding = if tabs.len() > 6 { 24.0 } else { 34.0 };
+    for (i, tab) in tabs.iter().enumerate() {
+        let name = tab.name();
+        let width = canvas.measure(Face::Body, &name) + padding;
+        let tab = Rect::new(x, 108.0, width, 40.0);
+        if i == store.tab {
+            let [top, foot] = filled(palette);
+            canvas.round_gradient(tab, 20.0, top, foot);
+            canvas.text_center(tab.cx(), tab.y + 5.0, Face::Body, Color::WHITE, &name);
+        } else {
+            canvas.text_center(tab.cx(), tab.y + 5.0, Face::Body, DIM, &name);
+        }
+        x += width + 4.0;
+    }
+
+    let from = (x + 12.0).clamp(RIGHT - 368.0, RIGHT - 220.0);
+    let field = Rect::new(from, 108.0, RIGHT - from, 40.0);
+    canvas.round_rect(field, 20.0, Color::WHITE.alpha(0.08));
+    let at = field.x + 24.0;
+    button_badge(canvas, at, field.cy(), 13.0, 'Y', Color::rgb(0xe0a40c), Color::WHITE);
+    let count = match (store.shown.len(), store.list().len()) {
+        (_, 0) => String::new(),
+        // There is only room for the number beside many tabs.
+        (shown, _) if field.w < 300.0 => shown.to_string(),
+        (shown, _) => super::counted(shown, "title"),
+    };
+    let taken = canvas.measure(Face::Small, &count);
+    canvas.text_right(field.right() - 18.0, field.y + 8.0, Face::Small, DIM, &count);
+    let (words, ink) = if store.query.is_empty() { ("Search", DIM) } else { (store.query.as_str(), INK) };
+    let words = canvas.fit(Face::Body, words, field.w - 80.0 - taken);
+    canvas.text(field.x + 46.0, field.y + 5.0, Face::Body, ink, &words);
+}
+
+/// What the list says in place of titles.
+fn nothing(store: &store::Store) -> Option<(&'static str, String)> {
+    let brew = store.page == Page::Homebrew;
+    match store.listed_as() {
+        Listing::Idle | Listing::Loading if brew => Some(("Asking ConsoleMods…", "The homebrew lists are fetched afresh".to_string())),
+        Listing::Idle | Listing::Loading => Some(("Opening the list…", "Seventeen thousand titles take a moment".to_string())),
+        Listing::Failed if brew => Some(("The store could not be fetched", store.brew_trouble.clone().unwrap_or_else(|| "Go back and come in to try again".to_string()))),
+        Listing::Failed => Some(("The list could not be opened", "Leave and come back to try again".to_string())),
+        _ if store.shown.is_empty() && store.query.is_empty() => Some(("Nothing here", "This part of the list is empty".to_string())),
+        _ if store.shown.is_empty() => Some(("No matches", format!("Nothing here is called \"{}\"", store.query))),
+        _ => None,
+    }
+}
+
+/// How the title stands: installed, on its way, or waiting.
+fn state(store: &store::Store, title: &Title) -> Option<(Color, String)> {
+    let active = store.active.as_ref().filter(|a| a.title.file == title.file);
+    if let Some(active) = active {
+        let text = match active.phase {
+            Phase::Starting | Phase::Downloading => format!("{}%", (active.fraction() * 100.0) as u32),
+            _ => doing(active).to_uppercase(),
+        };
+        Some((Color::rgb(0x2f6fd0), text))
+    } else if store.is_queued(title) {
+        Some((Color::rgb(0x6c737b), "WAITING".to_string()))
+    } else if store.has_update(title) {
+        Some((Color::rgb(0xc98511), "UPDATE".to_string()))
+    } else {
+        store.is_installed(title).then(|| (Color::rgb(GREEN), "INSTALLED".to_string()))
+    }
+}
+
+fn list(canvas: &mut Canvas, model: &Model, palette: Palette) {
+    let store = &model.store;
+    for (place, &index) in store.shown.iter().enumerate().skip(store.first).take(store::ROWS) {
+        let Some(title) = store.list().get(index) else { continue };
+        let line = Rect::new(LEFT, LIST_TOP + (place - store.first) as f32 * ROW, LIST_WIDTH, ROW - 5.0);
+        let chosen = place == store.at;
+        let (ink, quiet) = if chosen {
+            canvas.shadow(line.offset(0.0, 5.0), 12.0, 16.0, 0.45);
+            let [top, foot] = filled(palette);
+            canvas.round_gradient(line, 12.0, top, foot);
+            canvas.round_frame(line, 12.0, 1.5, Color::WHITE.alpha(0.30));
+            (Color::WHITE, Color::WHITE.alpha(0.80))
+        } else {
+            canvas.round_rect(line, 12.0, Color::WHITE.alpha(0.045));
+            (INK, DIM)
+        };
+        badge(canvas, Rect::new(line.x + 10.0, line.y + 8.0, 41.0, 41.0), title.kind);
+        // Few of the store's say how big they are.
+        let size = if title.size > 0 { size_text(title.size) } else { String::new() };
+        canvas.text_right(line.right() - 16.0, line.y + 17.0, Face::Small, quiet, &size);
+        let mut edge = line.right() - 112.0;
+        if let Some((colour, words)) = state(store, title) {
+            edge = pill(canvas, edge, line.cy(), colour, &words) - 12.0;
+        }
+        let (name, tags) = match title.brew {
+            // Its brackets are part of its name, not tags.
+            Some(_) => (title.name.as_ref(), None),
+            None => split_name(&title.name),
+        };
+        let room = edge - (line.x + 64.0);
+        let name = canvas.fit(Face::Body, name, room);
+        canvas.text(line.x + 64.0, line.y + 4.0, Face::Body, ink, &name);
+        let below = match &title.brew {
+            Some(package) => by_line(package),
+            None => tags.map_or_else(|| title.kind.name().to_string(), |tags| format!("{}  ·  {tags}", title.kind.name())),
+        };
+        let below = canvas.fit(Face::Small, &below, room);
+        canvas.text(line.x + 64.0, line.y + 31.0, Face::Small, quiet, &below);
+    }
+    if store.shown.len() > store::ROWS {
+        let track = Rect::new(LEFT + LIST_WIDTH + 8.0, LIST_TOP, 5.0, store::ROWS as f32 * ROW - 5.0);
+        canvas.round_rect(track, 2.5, Color::WHITE.alpha(0.08));
+        let total = store.shown.len() as f32;
+        let height = (track.h * store::ROWS as f32 / total).max(18.0);
+        let down = store.first as f32 / (store.shown.len() - store::ROWS) as f32;
+        canvas.round_rect(Rect::new(track.x, track.y + (track.h - height) * down, track.w, height), 2.5, palette.base);
+    }
+}
+
+/// A line of figures: what it is on the left, how much on the right.
+fn figure(canvas: &mut Canvas, x: f32, right: f32, y: f32, label: &str, value: &str) {
+    canvas.text(x, y, Face::Small, DIM, label);
+    canvas.text_right(right, y, Face::Label, INK, value);
+}
+
+/// What a title comes to once installed, as words.
+fn installed_size(title: &Title, extract: bool) -> String {
+    let size = size_text(title.space(extract).installed);
+    if title.kind == Kind::Image { format!("up to {size}") } else { format!("about {size}") }
+}
+
+/// Beside the list: more of the title chosen.
+fn details(canvas: &mut Canvas, model: &Model, palette: Palette) {
+    let store = &model.store;
+    let Some(title) = store.chosen() else { return };
+    let panel = Rect::new(848.0, LIST_TOP, RIGHT - 848.0, store::ROWS as f32 * ROW - 5.0);
+    canvas.round_rect(panel, 16.0, Color::rgb(PANEL).alpha(0.92));
+    canvas.round_frame(panel, 16.0, 1.2, Color::WHITE.alpha(0.08));
+    let button = Rect::new(panel.x + 20.0, panel.bottom() - 44.0, panel.w - 40.0, 34.0);
+    if let Some(package) = &title.brew {
+        about_package(canvas, panel, title, package);
+        act(canvas, store, title, button, palette);
+        return;
+    }
+    case(canvas, Rect::centered(panel.cx(), panel.y + 108.0, 128.0, 180.0), title.kind);
+
+    let (name, tags) = split_name(&title.name);
+    let lines = wrap(canvas, Face::Body, name, panel.w - 36.0, 2);
+    let mut y = panel.y + 210.0;
+    for line in &lines {
+        canvas.text_center(panel.cx(), y, Face::Body, INK, line);
+        y += 28.0;
+    }
+    let below = canvas.fit(Face::Small, tags.unwrap_or_else(|| title.kind.name()), panel.w - 36.0);
+    canvas.text_center(panel.cx(), y + 1.0, Face::Small, DIM, &below);
+
+    let (x, right) = (panel.x + 20.0, panel.right() - 20.0);
+    canvas.rect(Rect::new(x, panel.y + 298.0, right - x, 1.0), Color::WHITE.alpha(0.10));
+    figure(canvas, x, right, panel.y + 307.0, "Download", &size_text(title.size));
+    figure(canvas, x, right, panel.y + 332.0, "On the drive", &installed_size(title, false));
+    figure(canvas, x, right, panel.y + 357.0, "Free needed", &size_text(title.space(false).peak));
+
+    act(canvas, store, title, button, palette);
+}
+
+/// What the store's lists say of who made a package and which it is.
+fn by_line(package: &Package) -> String {
+    let version = match package.version.as_str() {
+        "" => None,
+        // Some are dates or names, which "v" would sit oddly before.
+        version if version.starts_with(|c: char| c.is_ascii_digit()) => Some(format!("v{version}")),
+        version => Some(version.to_string()),
+    };
+    let author = Some(package.author.clone()).filter(|author| !author.is_empty());
+    version.into_iter().chain(author).collect::<Vec<_>>().join("  ·  ")
+}
+
+/// Where a package goes, as the console writes a folder.
+fn where_to(package: &Package) -> String {
+    let folder = package.parts.first().map(|(_, folder)| folder.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("\\"));
+    folder.filter(|folder| !folder.is_empty()).unwrap_or_else(|| "the top of the drive".to_string())
+}
+
+/// The details panel's words for a package.
+fn about_package(canvas: &mut Canvas, panel: Rect, title: &Title, package: &Package) {
+    badge(canvas, Rect::centered(panel.cx(), panel.y + 58.0, 76.0, 76.0), title.kind);
+    let room = panel.w - 36.0;
+    let mut y = panel.y + 108.0;
+    for line in wrap(canvas, Face::Body, &title.name, room, 2) {
+        canvas.text_center(panel.cx(), y, Face::Body, INK, &line);
+        y += 28.0;
+    }
+    let by = canvas.fit(Face::Small, &by_line(package), room);
+    canvas.text_center(panel.cx(), y + 1.0, Face::Small, DIM, &by);
+    y += 34.0;
+    let (x, right) = (panel.x + 20.0, panel.right() - 20.0);
+    canvas.rect(Rect::new(x, y, right - x, 1.0), Color::WHITE.alpha(0.10));
+    y += 10.0;
+    // As much of what it is as there is room for.
+    let lines = ((panel.bottom() - 82.0 - y) / 22.0).max(0.0) as usize;
+    if lines > 0 {
+        for line in wrap(canvas, Face::Small, &package.about, right - x, lines) {
+            canvas.text(x, y, Face::Small, INK.alpha(0.86), &line);
+            y += 22.0;
+        }
+    }
+    let to = canvas.fit(Face::Small, &format!("To {}", where_to(package)), right - x);
+    canvas.text_center(panel.cx(), panel.bottom() - 72.0, Face::Small, DIM, &to);
+}
+
+/// The panel's button, or how the title stands in place of it.
+fn act(canvas: &mut Canvas, store: &store::Store, title: &Title, button: Rect, palette: Palette) {
+    // What the store holds may be had again, to update or mend it.
+    let again = title.brew.is_some() && !store.is_queued(title);
+    let words = match () {
+        () if store.has_update(title) && again => "Update",
+        () if store.is_installed(title) && again => "Install again",
+        () if title.brew.is_some() => "Install",
+        () => "Download",
+    };
+    match state(store, title).filter(|_| !again) {
+        Some((colour, words)) => {
+            canvas.round_rect(button, 17.0, colour.alpha(0.30));
+            canvas.text_center(button.cx(), button.y + 6.0, Face::Label, INK, &words);
+        }
+        None => {
+            let [top, foot] = filled(palette);
+            canvas.round_gradient(button, 17.0, top, foot);
+            let wide = canvas.measure(Face::Label, words);
+            let left = button.cx() - (wide + 32.0) / 2.0;
+            button_badge(canvas, left + 11.0, button.cy(), 12.0, 'A', Color::WHITE, Color::rgb(GREEN));
+            canvas.text(left + 32.0, button.y + 6.0, Face::Label, Color::WHITE, words);
+        }
+    }
 }
 
 /// What the line about a download says: how much, how fast, how long.
@@ -49,6 +453,7 @@ fn progress_line(active: &Active, waiting: usize) -> String {
     if waiting > 0 {
         parts.push(format!("{waiting} waiting"));
     }
+    parts.push(format!("to {}", active.drive));
     parts.join("  ·  ")
 }
 
@@ -57,193 +462,423 @@ fn doing(active: &Active) -> &'static str {
         Phase::Starting => "Starting",
         Phase::Downloading => "Downloading",
         Phase::Unpacking => "Unpacking",
+        Phase::Converting => "Converting",
+        Phase::Extracting => "Extracting",
     }
 }
 
-fn tabs(canvas: &mut Canvas, model: &Model, rect: Rect, palette: Palette, skin: Skin) {
-    let mut x = rect.x + 22.0;
-    for section in Section::ALL {
-        let name = section.name();
-        let width = canvas.measure(Face::Body, name) + 32.0;
-        let tab = Rect::new(x, rect.y + 78.0, width, 38.0);
-        let chosen = section == model.store.section;
-        let ink = if chosen { row(canvas, tab, true, palette, skin).0 } else { skin.dim };
-        canvas.text_center(tab.cx(), tab.y + 7.0, Face::Body, ink, name);
-        x += width + 6.0;
-    }
-    // Who is signed in.
-    let (icon_ink, words) = match &model.store.account {
-        Some(account) => (skin.ink, account.name.clone()),
-        None => (skin.dim, "Not signed in".to_string()),
-    };
-    let words = canvas.fit(Face::Small, &words, 250.0);
-    let wide = canvas.measure(Face::Small, &words);
-    canvas.text_right(rect.right() - 26.0, rect.y + 87.0, Face::Small, icon_ink, &words);
-    canvas.icon(Icon::Person, rect.right() - 26.0 - wide - 20.0, rect.y + 97.0, 22.0, icon_ink);
-}
-
-fn search_line(canvas: &mut Canvas, model: &Model, rect: Rect, skin: Skin) {
+/// Under the list: the download under way, or what went wrong with the last.
+fn dock(canvas: &mut Canvas, model: &Model, palette: Palette) {
     let store = &model.store;
-    let field = Rect::new(rect.x + 22.0, rect.y + 126.0, 460.0, 38.0);
-    canvas.round_rect(field, 8.0, skin.well);
-    if store.query.is_empty() {
-        canvas.text(field.x + 14.0, field.y + 7.0, Face::Body, skin.dim, "Press Y to search");
-    } else {
-        let shown = canvas.fit(Face::Body, &store.query, field.w - 28.0);
-        canvas.text(field.x + 14.0, field.y + 7.0, Face::Body, skin.ink, &shown);
-    }
-    let count = match (store.shown.len(), store.titles.len()) {
-        (_, 0) => String::new(),
-        (shown, total) if shown == total => format!("{total} titles"),
-        (shown, total) => format!("{shown} of {total}"),
-    };
-    canvas.text_right(rect.right() - 26.0, rect.y + 134.0, Face::Small, skin.dim, &count);
-}
-
-fn list(canvas: &mut Canvas, model: &Model, rect: Rect, palette: Palette, skin: Skin) {
-    let store = &model.store;
-    let top = rect.y + 178.0;
-    let said = match &store.listing {
-        Listing::Idle | Listing::Loading if store.titles.is_empty() => Some("Fetching the list from the Internet Archive…".to_string()),
-        Listing::Failed(why) if store.titles.is_empty() => Some(format!("The list could not be had: {why}")),
-        _ if store.shown.is_empty() && store.query.is_empty() => Some("Nothing in this part of the list".to_string()),
-        _ if store.shown.is_empty() => Some(format!("Nothing is called \"{}\"", store.query)),
-        _ => None,
-    };
-    if let Some(said) = said {
-        let said = canvas.fit(Face::Body, &said, rect.w - 80.0);
-        canvas.text_center(rect.cx(), top + 130.0, Face::Body, skin.dim, &said);
-        return;
-    }
-    for (place, &index) in store.shown.iter().enumerate().skip(store.first).take(store::ROWS) {
-        let Some(title) = store.titles.get(index) else { continue };
-        let line = Rect::new(rect.x + 14.0, top + (place - store.first) as f32 * 42.0, rect.w - 44.0, 40.0);
-        let (ink, ink_dim) = row(canvas, line, place == store.at, palette, skin);
-        canvas.icon(icon_of(title.kind), line.x + 26.0, line.cy(), 24.0, ink);
-        // From the right: the size, then what state it is in.
-        canvas.text_right(line.right() - 16.0, line.y + 9.0, Face::Small, ink_dim, &size_text(title.size));
-        let mut edge = line.right() - 110.0;
-        let active = store.active.as_ref().filter(|a| a.title.file == title.file);
-        if store.is_installed(title) {
-            edge = pill(canvas, edge, line.cy(), Color::rgb(GREEN), "INSTALLED") - 10.0;
-        } else if let Some(active) = active {
-            let text = if active.phase == Phase::Unpacking { "UNPACKING".to_string() } else { format!("{}%", (active.fraction() * 100.0) as u32) };
-            edge = pill(canvas, edge, line.cy(), palette.base, &text) - 10.0;
-        } else if store.is_queued(title) {
-            edge = pill(canvas, edge, line.cy(), Color::rgb(0x6c737b), "WAITING") - 10.0;
-        }
-        let kind = title.kind.name();
-        canvas.text_right(edge, line.y + 9.0, Face::Small, ink_dim, kind);
-        let room = edge - canvas.measure(Face::Small, kind) - 24.0 - (line.x + 54.0);
-        let name = canvas.fit(Face::Body, &title.name, room);
-        canvas.text(line.x + 54.0, line.y + 6.0, Face::Body, ink, &name);
-    }
-    if store.shown.len() > store::ROWS {
-        let track = Rect::new(rect.right() - 20.0, top, 6.0, store::ROWS as f32 * 42.0 - 2.0);
-        canvas.round_rect(track, 3.0, skin.ink.alpha(0.12));
-        let total = store.shown.len() as f32;
-        let thumb = Rect::new(track.x, track.y + track.h * store.first as f32 / total, 6.0, (track.h * store::ROWS as f32 / total).max(14.0));
-        canvas.round_rect(thumb, 3.0, palette.base);
-    }
-}
-
-/// Under the list: the download under way, or where games go.
-fn panel(canvas: &mut Canvas, model: &Model, rect: Rect, palette: Palette, skin: Skin) {
-    let store = &model.store;
-    let area = Rect::new(rect.x + 22.0, rect.y + 530.0, rect.w - 44.0, 74.0);
+    let area = Rect::new(LEFT, 600.0, RIGHT - LEFT, 54.0);
     if let Some(active) = &store.active {
-        canvas.round_rect(area, 10.0, skin.well);
+        canvas.round_rect(area, 14.0, Color::rgb(RAISED).alpha(0.95));
+        badge(canvas, Rect::new(area.x + 9.0, area.y + 8.0, 38.0, 38.0), active.title.kind);
         let percent = format!("{}%", (active.fraction() * 100.0) as u32);
-        let name = canvas.fit(Face::Body, &format!("{} {}", doing(active), active.title.name), area.w - 110.0);
-        canvas.text(area.x + 16.0, area.y + 6.0, Face::Body, skin.ink, &name);
-        canvas.text_right(area.right() - 16.0, area.y + 6.0, Face::Body, skin.ink, &percent);
-        bar(canvas, Rect::new(area.x + 16.0, area.y + 34.0, area.w - 32.0, 8.0), active.fraction(), skin.ink.alpha(0.14), palette.base);
-        let line = canvas.fit(Face::Small, &format!("{}  ·  to {}", progress_line(active, store.waiting()), active.drive), area.w - 32.0);
-        canvas.text(area.x + 16.0, area.y + 46.0, Face::Small, skin.dim, &line);
+        let percent_at = area.right() - 18.0;
+        canvas.text_right(percent_at, area.y + 6.0, Face::Heading, INK, &percent);
+        let line = progress_line(active, store.waiting());
+        let line_at = percent_at - 90.0;
+        canvas.text_right(line_at, area.y + 11.0, Face::Small, DIM, &line);
+        let room = line_at - canvas.measure(Face::Small, &line) - 24.0 - (area.x + 60.0);
+        let name = canvas.fit(Face::Body, &format!("{} {}", doing(active), active.title.name), room);
+        canvas.text(area.x + 60.0, area.y + 7.0, Face::Body, INK, &name);
+        let track = Rect::new(area.x + 60.0, area.y + 40.0, area.w - 78.0, 6.0);
+        bar(canvas, track, active.fraction(), Color::WHITE.alpha(0.14), palette.base);
         return;
     }
     if let Some((name, why)) = &store.trouble {
-        let text = canvas.fit(Face::Small, &format!("{name}: {why}"), area.w - 44.0);
-        canvas.icon(Icon::Info, area.x + 12.0, area.y + 14.0, 20.0, Color::rgb(RED));
-        canvas.text(area.x + 32.0, area.y + 5.0, Face::Small, Color::rgb(RED), &text);
+        canvas.round_rect(area, 14.0, Color::rgb(RED).alpha(0.16));
+        canvas.icon(Icon::Info, area.x + 28.0, area.cy(), 26.0, Color::rgb(RED));
+        let name = canvas.fit(Face::Body, &format!("{name} was not installed"), area.w - 80.0);
+        canvas.text(area.x + 56.0, area.y + 3.0, Face::Body, INK, &name);
+        let why = canvas.fit(Face::Small, why, area.w - 80.0);
+        canvas.text(area.x + 56.0, area.y + 30.0, Face::Small, DIM, &why);
     }
-    let drive = match model.store_volume() {
-        Some(volume) if volume.total > 0 => format!("Games go to {}  ·  {} free of {}", volume.name, size_text(volume.free), size_text(volume.total)),
-        Some(volume) => format!("Games go to {}", volume.name),
-        None => "There is no drive to put games on".to_string(),
-    };
-    canvas.icon(Icon::Hdd, area.x + 12.0, area.y + 44.0, 20.0, skin.dim);
-    canvas.text(area.x + 32.0, area.y + 35.0, Face::Small, skin.dim, &drive);
 }
 
-fn field_line(canvas: &mut Canvas, at: Rect, chosen: bool, label: &str, value: &str, placeholder: &str, palette: Palette, skin: Skin) {
-    canvas.text(at.x, at.y - 24.0, Face::Small, skin.dim, label);
-    if chosen {
-        canvas.round_rect(Rect::new(at.x - 4.0, at.y - 4.0, at.w + 8.0, at.h + 8.0), 11.0, palette.base);
+/// The button that says yes or no in what is asked before a download.
+fn choice(canvas: &mut Canvas, at: Rect, key: (char, u32), words: &str, fill: [Color; 2]) {
+    canvas.round_gradient(at, at.h / 2.0, fill[0], fill[1]);
+    let wide = canvas.measure(Face::Body, words);
+    let left = at.cx() - (wide + 36.0) / 2.0;
+    button_badge(canvas, left + 13.0, at.cy(), 13.0, key.0, Color::WHITE, Color::rgb(key.1));
+    canvas.text(left + 36.0, at.cy() - 15.0, Face::Body, Color::WHITE, words);
+}
+
+/// The drive as a bar: what is on it, what this download adds, what is left.
+fn drive_bar(canvas: &mut Canvas, at: Rect, room: &Room, palette: Palette) {
+    let used = room.total.saturating_sub(room.free);
+    let extra = room.needed().saturating_sub(room.space.installed);
+    let installed = room.needed().min(room.space.installed);
+    let ahead = room.reserved;
+    let mut parts = vec![(used, Color::rgb(0x6b7385), "In use")];
+    if ahead > 0 {
+        parts.push((ahead, Color::rgb(0x454c5c), "Queued"));
     }
-    canvas.round_rect(at, 8.0, skin.well);
-    let (words, ink) = if value.is_empty() { (placeholder.to_string(), skin.dim) } else { (value.to_string(), skin.ink) };
+    let short = room.short() > 0;
+    let mine = if short { Color::rgb(RED) } else { palette.light.mix(palette.base, 0.5) };
+    parts.push((installed, mine, "This download"));
+    parts.push((extra, mine.alpha(0.40), "While installing"));
+    let left = room.total.saturating_sub(used + ahead + room.needed());
+    canvas.round_rect(at, at.h / 2.0, Color::WHITE.alpha(0.10));
+    let scale = at.w / room.total.max(1) as f32;
+    let mut x = at.x;
+    let shown: Vec<f32> = parts.iter().map(|&(bytes, ..)| bytes as f32 * scale).collect();
+    let full: f32 = shown.iter().sum();
+    for (i, (&width, &(bytes, colour, _))) in shown.iter().zip(&parts).enumerate() {
+        let width = width.min(at.right() - x);
+        if bytes == 0 || width < 0.5 {
+            continue;
+        }
+        let first = if i == 0 { at.h / 2.0 } else { 0.0 };
+        let last = if x + width >= at.right() - 1.0 || (i + 1 == shown.len() && full >= at.w - 1.0) { at.h / 2.0 } else { 0.0 };
+        canvas.smooth_corners(Rect::new(x, at.y, width, at.h), [first, last, last, first], colour, colour);
+        x += width;
+    }
+    // What each colour is, and how much of it.
+    let mut x = at.x;
+    let y = at.bottom() + 10.0;
+    let mut key = |canvas: &mut Canvas, colour: Color, words: String| {
+        canvas.circle(x + 5.0, y + 12.0, 5.0, colour);
+        x += 15.0;
+        x += canvas.text(x, y, Face::Small, DIM, &words) + 18.0;
+    };
+    for (bytes, colour, words) in parts {
+        if bytes > 0 {
+            key(canvas, colour, format!("{words} {}", size_text(bytes)));
+        }
+    }
+    key(canvas, Color::WHITE.alpha(0.25), format!("Left {}", size_text(left)));
+}
+
+/// The drive picked, what is free on it, and which button picks another.
+fn drive_line(canvas: &mut Canvas, model: &Model, x: f32, right: f32, y: f32, missing: &str) {
+    let Some(volume) = model.store_volume() else {
+        canvas.text(x, y, Face::Body, Color::rgb(RED), missing);
+        return;
+    };
+    canvas.icon(if volume.name.starts_with("USB") { Icon::Usb } else { Icon::Hdd }, x + 11.0, y + 14.0, 22.0, INK);
+    canvas.text(x + 30.0, y, Face::Body, INK, &volume.name);
+    if volume.total > 0 {
+        let after = canvas.measure(Face::Body, &volume.name);
+        canvas.text(x + 42.0 + after, y + 4.0, Face::Small, DIM, &format!("{} free of {}", size_text(volume.free), size_text(volume.total)));
+    }
+    if model.store_drives().len() > 1 {
+        let wide = canvas.measure(Face::Small, "Change drive");
+        button_badge(canvas, right - wide - 20.0, y + 14.0, 12.0, 'X', Color::rgb(0x1464c8), Color::WHITE);
+        canvas.text_right(right, y + 3.0, Face::Small, DIM, "Change drive");
+    }
+}
+
+/// The card everything asked is asked on.
+fn sheet(canvas: &mut Canvas, height: f32, kind: Kind) -> Rect {
+    canvas.rect(Rect::new(0.0, 0.0, WIDTH, HEIGHT), Color::rgb(0x05060a).alpha(0.74));
+    let card = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, 800.0, height);
+    canvas.shadow(card.offset(0.0, 16.0), 24.0, 48.0, 0.65);
+    canvas.round_gradient(card, 24.0, Color::rgb(0x1d2330), Color::rgb(0x12151d));
+    canvas.round_frame(card, 24.0, 1.5, Color::WHITE.alpha(0.12));
+    canvas.glow(card.x + 120.0, card.y + 40.0, 420.0, 260.0, tint(kind).alpha(0.20));
+    card
+}
+
+/// Yes and no, at the foot of a card.
+fn answers(canvas: &mut Canvas, card: Rect, words: &str, fill: [Color; 2]) {
+    let (x, right) = (card.x + 36.0, card.right() - 36.0);
+    let width = (right - x - 14.0) / 2.0;
+    let at = |i: f32| Rect::new(x + i * (width + 14.0), card.bottom() - 78.0, width, 50.0);
+    choice(canvas, at(0.0), ('A', GREEN), words, fill);
+    choice(canvas, at(1.0), ('B', 0xc8321e), "Cancel", [Color::WHITE.alpha(0.12), Color::WHITE.alpha(0.08)]);
+}
+
+const UNAVAILABLE: [Color; 2] = [Color::rgb(0x3a404c), Color::rgb(0x30353f)];
+
+/// Asks before installing from the store: what it is, and where it goes.
+fn package_offer(canvas: &mut Canvas, model: &Model, offer: &store::Offer, package: &Package, palette: Palette) {
+    let store = &model.store;
+    let title = &offer.title;
+    let card = sheet(canvas, 520.0, title.kind);
+    let (x, right) = (card.x + 36.0, card.right() - 36.0);
+
+    badge(canvas, Rect::new(x, card.y + 34.0, 96.0, 96.0), title.kind);
+    let words = x + 124.0;
+    let mut y = card.y + 34.0;
+    canvas.text(words, y, Face::Label, tint(title.kind).mix(Color::WHITE, 0.35), &package.category.to_uppercase());
+    y += 28.0;
+    for line in wrap(canvas, Face::Heading, &title.name, right - words, 2) {
+        canvas.text(words, y, Face::Heading, INK, &line);
+        y += 36.0;
+    }
+    let by = canvas.fit(Face::Small, &by_line(package), right - words);
+    canvas.text(words, y + 2.0, Face::Small, DIM, &by);
+
+    let about = Rect::new(x, card.y + 176.0, right - x, 140.0);
+    canvas.round_rect(about, 14.0, Color::WHITE.alpha(0.05));
+    for (i, line) in wrap(canvas, Face::Small, &package.about, about.w - 36.0, 5).iter().enumerate() {
+        canvas.text(about.x + 18.0, about.y + 14.0 + i as f32 * 23.0, Face::Small, INK.alpha(0.9), line);
+    }
+
+    let mut y = about.bottom() + 20.0;
+    drive_line(canvas, model, x, right, y, "It only works from a USB drive: plug one in");
+    y += 36.0;
+    let to = format!("Installs to {}", where_to(package));
+    let to = canvas.fit(Face::Small, &to, right - x);
+    canvas.text(x, y, Face::Small, DIM, &to);
+    y += 38.0;
+
+    let volume = model.store_volume();
+    let room = volume.and_then(|volume| store.room(volume));
+    let installed = store.version_installed(title);
+    let (colour, note) = match room {
+        None => (DIM, String::new()),
+        Some(room) if !room.allows() => (Color::rgb(RED), format!("Not enough room: {} more must be free", size_text(room.short()))),
+        _ if store.active.is_some() => (DIM, format!("Waits its turn behind {}", super::counted(1 + store.waiting(), "download"))),
+        _ if store.has_update(title) => (Color::rgb(AMBER), format!("Updates {} to {}; your other files there are kept", installed.unwrap_or_default(), package.version)),
+        _ if offer.there => (Color::rgb(AMBER), "That folder is there already: files of the same name are replaced".to_string()),
+        _ => (DIM, "Downloaded from consolemods.org and unpacked for you".to_string()),
+    };
+    let note = canvas.fit(Face::Small, &note, right - x);
+    canvas.text_center(card.cx(), y, Face::Small, colour, &note);
+
+    let words = if store.active.is_some() {
+        "Add to the list"
+    } else if store.has_update(title) {
+        "Update"
+    } else {
+        "Install"
+    };
+    let fill = if room.is_some_and(|room| room.allows()) { filled(palette) } else { UNAVAILABLE };
+    answers(canvas, card, words, fill);
+}
+
+/// Asks before a download: what it takes, where it goes, and how.
+fn offer(canvas: &mut Canvas, model: &Model, palette: Palette) {
+    let store = &model.store;
+    let Some(offer) = &store.offer else { return };
+    let title = &offer.title;
+    if let Some(package) = &title.brew {
+        package_offer(canvas, model, offer, package, palette);
+        return;
+    }
+    let image = title.kind == Kind::Image;
+    let card = sheet(canvas, if image { 620.0 } else { 528.0 }, title.kind);
+    let (x, right) = (card.x + 36.0, card.right() - 36.0);
+
+    case(canvas, Rect::new(x, card.y + 30.0, 96.0, 135.0), title.kind);
+    let (name, tags) = split_name(&title.name);
+    let words = x + 124.0;
+    let lines = wrap(canvas, Face::Heading, name, right - words, 2);
+    let mut y = card.y + 34.0;
+    canvas.text(words, y, Face::Label, tint(title.kind).mix(Color::WHITE, 0.35), &title.kind.name().to_uppercase());
+    y += 28.0;
+    for line in &lines {
+        canvas.text(words, y, Face::Heading, INK, line);
+        y += 36.0;
+    }
+    if let Some(tags) = tags {
+        let tags = canvas.fit(Face::Small, tags, right - words);
+        canvas.text(words, y + 2.0, Face::Small, DIM, &tags);
+    }
+
+    let mut y = card.y + 186.0;
+    if image {
+        let width = (right - x - 14.0) / 2.0;
+        for (i, (extract, label, about, icon)) in [(false, "Games on Demand", "Starts like a bought game", Icon::Disc), (true, "Folder", "The disc's own files, for mods", Icon::Folder)].into_iter().enumerate() {
+            let at = Rect::new(x + i as f32 * (width + 14.0), y, width, 68.0);
+            let chosen = offer.extract == extract;
+            canvas.round_rect(at, 14.0, if chosen { palette.base.alpha(0.28) } else { Color::WHITE.alpha(0.05) });
+            if chosen {
+                canvas.round_frame(at, 14.0, 2.5, palette.light.mix(palette.base, 0.4));
+            }
+            canvas.icon(icon, at.x + 34.0, at.cy(), 30.0, if chosen { INK } else { DIM });
+            canvas.text(at.x + 64.0, at.y + 8.0, Face::Body, if chosen { INK } else { DIM }, label);
+            canvas.text(at.x + 64.0, at.y + 38.0, Face::Small, DIM, about);
+        }
+        y += 90.0;
+    }
+
+    let volume = model.store_volume();
+    let room = volume.and_then(|volume| store.room(volume));
+    let needed = title.space(offer.extract).peak;
+    let tiles = [("DOWNLOAD", size_text(title.size)), ("STAYS ON THE DRIVE", installed_size(title, offer.extract)), ("FREE NEEDED TO INSTALL", size_text(needed))];
+    let width = (right - x - 24.0) / 3.0;
+    for (i, (label, value)) in tiles.iter().enumerate() {
+        let at = Rect::new(x + i as f32 * (width + 12.0), y, width, 78.0);
+        canvas.round_rect(at, 14.0, Color::WHITE.alpha(0.06));
+        canvas.text(at.x + 16.0, at.y + 10.0, Face::Label, DIM, label);
+        canvas.text(at.x + 16.0, at.y + 34.0, Face::Heading, INK, value);
+    }
+    y += 100.0;
+
+    drive_line(canvas, model, x, right, y, "There is no drive to put it on");
+    y += 40.0;
+    if let Some(room) = room.filter(|room| room.total > 0) {
+        drive_bar(canvas, Rect::new(x, y, right - x, 16.0), &room, palette);
+    }
+    y += 62.0;
+
+    // What there is to know before saying yes.
+    let (colour, note) = match room {
+        // Said already, above.
+        None => (DIM, String::new()),
+        Some(room) if !room.allows() => (Color::rgb(RED), format!("Not enough room: {} more must be free", size_text(room.short()))),
+        Some(room) if room.short() > 0 => (Color::rgb(AMBER), "Room is tight, but what was downloaded before is still here".to_string()),
+        Some(room) if room.have > 0 => (Color::rgb(GOOD), format!("Carries on from before: {} is here already", size_text(room.have.min(title.size)))),
+        _ if store.active.is_some() => (DIM, format!("Waits its turn behind {}", super::counted(1 + store.waiting(), "download"))),
+        _ => match store.pace() {
+            Some(pace) => (DIM, format!("Downloading takes {} at {}/s, as the last one went", roughly((title.size as f32 / pace) as u64), size_text(pace as u64))),
+            None if image => (DIM, "A disc is big: this can take hours, and can be stopped and carried on".to_string()),
+            None => (DIM, "You can leave this screen while it downloads".to_string()),
+        },
+    };
+    let note = canvas.fit(Face::Small, &note, right - x);
+    canvas.text_center(card.cx(), y, Face::Small, colour, &note);
+
+    let signed = store.account.is_some();
+    let words = if !signed { "Sign in to download" } else if store.active.is_some() { "Add to the list" } else { "Download" };
+    let fill = if room.is_some_and(|room| !signed || room.allows()) { filled(palette) } else { UNAVAILABLE };
+    answers(canvas, card, words, fill);
+    if image {
+        canvas.text_right(right, card.y + 164.0, Face::Small, DIM, "Left and right to choose");
+    }
+}
+
+fn field_line(canvas: &mut Canvas, at: Rect, chosen: bool, label: &str, value: &str, placeholder: &str, palette: Palette) {
+    canvas.text(at.x + 4.0, at.y - 26.0, Face::Label, if chosen { INK } else { DIM }, label);
+    canvas.round_rect(at, 12.0, Color::rgb(RAISED));
+    if chosen {
+        canvas.round_frame(at, 12.0, 2.5, palette.light.mix(palette.base, 0.4));
+    }
+    let (words, ink) = if value.is_empty() { (placeholder.to_string(), DIM) } else { (value.to_string(), INK) };
     // The end of what is long shows.
     let mut shown = words.as_str();
-    while canvas.measure(Face::Body, shown) > at.w - 28.0 && !value.is_empty() {
+    while canvas.measure(Face::Body, shown) > at.w - 36.0 && !value.is_empty() {
         let mut rest = shown.chars();
         rest.next();
         shown = rest.as_str();
     }
-    canvas.text(at.x + 14.0, at.y + 9.0, Face::Body, ink, shown);
+    canvas.text(at.x + 18.0, at.y + 9.0, Face::Body, ink, shown);
 }
 
-fn form_view(canvas: &mut Canvas, form: &Form, rect: Rect, palette: Palette, skin: Skin) {
-    let middle = rect.cx();
-    canvas.text_center(middle, rect.y + 92.0, Face::Heading, skin.ink, "Sign in to the Internet Archive");
-    canvas.text_center(middle, rect.y + 132.0, Face::Small, skin.dim, "These games are kept behind an account. Your password is sent once, safely, and is never saved.");
+fn form_view(canvas: &mut Canvas, model: &Model, form: &Form, palette: Palette) {
+    let card = Rect::new(WIDTH / 2.0 - 360.0, 108.0, 720.0, 530.0);
+    canvas.shadow(card.offset(0.0, 14.0), 24.0, 40.0, 0.55);
+    canvas.round_rect(card, 24.0, Color::rgb(PANEL));
+    canvas.round_frame(card, 24.0, 1.5, Color::WHITE.alpha(0.10));
+    let middle = card.cx();
+    canvas.circle(middle, card.y + 58.0, 30.0, palette.base);
+    canvas.icon(Icon::Person, middle, card.y + 58.0, 36.0, Color::WHITE);
+    canvas.text_center(middle, card.y + 98.0, Face::Heading, INK, "Sign in to the Internet Archive");
+    canvas.text_center(middle, card.y + 138.0, Face::Small, DIM, "Its games need an account. Your password is sent once, safely, and is never saved.");
     let width = 560.0;
     let left = middle - width / 2.0;
-    field_line(canvas, Rect::new(left, rect.y + 198.0, width, 44.0), form.at == 0, "Email", &form.email, "Press A to type your email", palette, skin);
+    field_line(canvas, Rect::new(left, card.y + 206.0, width, 48.0), form.at == 0, "Email", &form.email, "Press A to type your email", palette);
     let dots = "\u{2022}".repeat(form.password.chars().count());
-    field_line(canvas, Rect::new(left, rect.y + 288.0, width, 44.0), form.at == 1, "Password", &dots, "Press A to type your password", palette, skin);
-    let button = Rect::new(left, rect.y + 364.0, width, 48.0);
-    if form.at == 2 {
-        let (ink, _) = row(canvas, button, true, palette, skin);
-        canvas.text_center(button.cx(), button.y + 10.0, Face::Body, ink, if form.busy { "Signing in…" } else { "Sign in" });
-    } else {
-        canvas.round_rect(button, 10.0, skin.well);
-        canvas.text_center(button.cx(), button.y + 10.0, Face::Body, if form.busy { skin.dim } else { skin.ink }, if form.busy { "Signing in…" } else { "Sign in" });
-    }
+    field_line(canvas, Rect::new(left, card.y + 298.0, width, 48.0), form.at == 1, "Password", &dots, "Press A to type your password", palette);
+    let button = Rect::new(left, card.y + 376.0, width, 50.0);
+    let fill = if form.at == 2 { filled(palette) } else { [Color::WHITE.alpha(0.11), Color::WHITE.alpha(0.08)] };
+    canvas.round_gradient(button, 25.0, fill[0], fill[1]);
+    canvas.text_center(middle, button.y + 10.0, Face::Body, if form.busy { DIM } else { INK }, if form.busy { "Signing in…" } else { "Sign in" });
     if let Some(error) = &form.error {
-        let error = canvas.fit(Face::Body, error, width + 80.0);
-        canvas.text_center(middle, rect.y + 432.0, Face::Body, Color::rgb(RED), &error);
+        let error = canvas.fit(Face::Body, error, card.w - 40.0);
+        canvas.text_center(middle, card.y + 444.0, Face::Body, Color::rgb(RED), &error);
     } else if form.busy {
-        canvas.text_center(middle, rect.y + 432.0, Face::Small, skin.dim, "This takes a few seconds on the console");
+        canvas.text_center(middle, card.y + 446.0, Face::Small, DIM, "This takes a few seconds on the console");
     }
-    if let Some(title) = &form.pending {
-        let name = canvas.fit(Face::Small, &format!("Then {} is downloaded", title.name), width + 80.0);
-        canvas.text_center(middle, rect.y + 470.0, Face::Small, skin.dim, &name);
+    if let Some(offer) = &model.store.offer {
+        let name = canvas.fit(Face::Small, &format!("Then you can download {}", offer.title.name), card.w - 60.0);
+        canvas.text_center(middle, card.y + 488.0, Face::Small, DIM, &name);
+    }
+}
+
+/// How many of the Archive's list each of its two pages holds.
+fn counts(store: &store::Store) -> (usize, usize) {
+    let added = store.titles.iter().filter(|t| matches!(t.kind, Kind::AddOn | Kind::Update)).count();
+    (store.titles.len() - added, added)
+}
+
+/// The three pages to choose from.
+fn hub(canvas: &mut Canvas, model: &Model, palette: Palette) {
+    let store = &model.store;
+    let (games, added) = counts(store);
+    let counted = |count: usize, thing: &str| if count == 0 { "Opening the list…".to_string() } else { super::counted(count, thing) };
+    let cards = [
+        (Page::Games, Icon::Disc, Kind::Disc, ["Discs, Arcade and Indie games", "from the Internet Archive"], counted(games, "title")),
+        (Page::Dlc, Icon::Star, Kind::AddOn, ["Add-ons and title updates", "for the games you play"], counted(added, "item")),
+        (Page::Homebrew, Icon::Homebrew, Kind::Homebrew, ["Emulators, apps, games and", "dashboards from ConsoleMods"], "Checked for updates".to_string()),
+    ];
+    let width = (RIGHT - LEFT - 2.0 * 36.0) / 3.0;
+    for (i, (page, icon, kind, about, foot)) in cards.into_iter().enumerate() {
+        let chosen = store.hub == i;
+        let mut at = Rect::new(LEFT + i as f32 * (width + 36.0), 140.0, width, 420.0);
+        if chosen {
+            at = at.offset(0.0, -8.0);
+            canvas.shadow(at.offset(0.0, 16.0), 24.0, 40.0, 0.60);
+        }
+        let colour = tint(kind);
+        canvas.round_gradient(at, 24.0, Color::rgb(PANEL).mix(colour, if chosen { 0.34 } else { 0.12 }), Color::rgb(PANEL).mix(Color::BLACK, 0.25));
+        canvas.glow(at.cx(), at.y + 120.0, 300.0, 240.0, colour.alpha(if chosen { 0.42 } else { 0.16 }));
+        let edge = if chosen { palette.light.mix(palette.base, 0.35) } else { Color::WHITE.alpha(0.09) };
+        canvas.round_frame(at, 24.0, if chosen { 3.0 } else { 1.2 }, edge);
+        canvas.circle(at.cx(), at.y + 122.0, 66.0, colour.mix(Color::BLACK, if chosen { 0.05 } else { 0.35 }));
+        canvas.icon(icon, at.cx(), at.y + 122.0, 78.0, Color::WHITE.alpha(if chosen { 1.0 } else { 0.8 }));
+        canvas.text_center(at.cx(), at.y + 222.0, Face::Heading, INK, page.name());
+        for (line, words) in about.iter().enumerate() {
+            canvas.text_center(at.cx(), at.y + 270.0 + line as f32 * 26.0, Face::Small, DIM, words);
+        }
+        let foot = canvas.fit(Face::Small, &foot, at.w - 40.0);
+        canvas.rect(Rect::new(at.x + 40.0, at.bottom() - 62.0, at.w - 80.0, 1.0), Color::WHITE.alpha(0.10));
+        canvas.text_center(at.cx(), at.bottom() - 46.0, Face::Small, if chosen { INK } else { DIM }, &foot);
     }
 }
 
 pub fn draw(canvas: &mut Canvas, model: &Model) {
-    let (palette, skin) = (colours(model), skin(model));
+    let palette = colours(model);
     let store = &model.store;
-    let rect = Rect::new(60.0, 36.0, 1160.0, 648.0);
-    window(canvas, rect, "Get Games", palette, skin);
-    canvas.text_right(rect.right() - 28.0, rect.y + 24.0, Face::Small, Color::WHITE.alpha(0.88), "Internet Archive  ·  Xbox 360 Digital");
+    background(canvas, palette);
+    header(canvas, model, palette);
     if let Some(form) = &store.form {
-        form_view(canvas, form, rect, palette, skin);
+        form_view(canvas, model, form, palette);
         let hints: &[(Key, &str)] = if form.busy { &[] } else { &[(Key::A, "Type"), (Key::Start, "Sign in"), (Key::B, "Cancel")] };
-        legend(canvas, rect.x + 28.0, rect.bottom() - 28.0, skin.ink, hints);
+        legend(canvas, LEFT, 678.0, DIM, hints);
         return;
     }
-    tabs(canvas, model, rect, palette, skin);
-    search_line(canvas, model, rect, skin);
-    list(canvas, model, rect, palette, skin);
-    panel(canvas, model, rect, palette, skin);
-    let mut hints = vec![(Key::A, "Download"), (Key::X, "Drive"), (Key::Y, "Search"), (Key::Bumpers, "Section"), (Key::Start, if store.account.is_some() { "Account" } else { "Sign in" })];
-    if store.active.is_some() || store.waiting() > 0 {
+    let stoppable = store.active.is_some() || store.waiting() > 0;
+    let account = if store.account.is_some() { "Account" } else { "Sign in" };
+    if store.page == Page::Hub {
+        hub(canvas, model, palette);
+        dock(canvas, model, palette);
+        let mut hints = vec![(Key::A, "Open"), (Key::Start, account)];
+        if stoppable {
+            hints.push((Key::Back, "Stop"));
+        }
+        hints.push((Key::B, "Close"));
+        legend(canvas, LEFT, 678.0, DIM, &hints);
+        return;
+    }
+    tabs(canvas, model, palette);
+    if let Some((what, more)) = nothing(store) {
+        let middle = WIDTH / 2.0;
+        canvas.icon(Icon::Gamepad, middle, 290.0, 72.0, Color::WHITE.alpha(0.18));
+        canvas.text_center(middle, 340.0, Face::Heading, INK, what);
+        let more = canvas.fit(Face::Body, &more, 800.0);
+        canvas.text_center(middle, 384.0, Face::Body, DIM, &more);
+    } else {
+        list(canvas, model, palette);
+        details(canvas, model, palette);
+    }
+    dock(canvas, model, palette);
+    let brew = store.page == Page::Homebrew;
+    let mut hints = vec![(Key::A, if brew { "Install" } else { "Download" }), (Key::Y, "Search"), (Key::Bumpers, "Section"), (Key::Triggers, "Jump"), (Key::X, "Drive")];
+    if !brew {
+        hints.push((Key::Start, account));
+    }
+    if stoppable {
         hints.push((Key::Back, "Stop"));
     }
     hints.push((Key::B, "Back"));
-    legend(canvas, rect.x + 28.0, rect.bottom() - 28.0, skin.ink, &hints);
+    legend(canvas, LEFT, 678.0, DIM, &hints);
+    offer(canvas, model, palette);
 }
 
 /// A download shown on the screens it is not otherwise on.
@@ -269,4 +904,18 @@ pub fn card(canvas: &mut Canvas, model: &Model) {
     canvas.text(rect.x + 18.0, rect.y + 9.0, Face::Small, Color::WHITE, &name);
     canvas.text_right(rect.right() - 18.0, rect.y + 9.0, Face::Small, Color::WHITE, &percent);
     bar(canvas, Rect::new(rect.x + 18.0, rect.bottom() - 14.0, rect.w - 36.0, 6.0), active.fraction(), Color::WHITE.alpha(0.18), palette.light);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_for_names_and_times() {
+        assert_eq!(split_name("Halo 3 (USA, Europe)"), ("Halo 3", Some("USA, Europe")));
+        assert_eq!(split_name("Blob"), ("Blob", None));
+        assert_eq!(roughly(30), "about a minute");
+        assert_eq!(roughly(35 * 60), "about 35 minutes");
+        assert_eq!(roughly(2 * 3600 + 10 * 60), "about 2 hours 10 minutes");
+    }
 }
