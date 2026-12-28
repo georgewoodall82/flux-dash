@@ -3,12 +3,12 @@
 //! as the disc's files in a folder. The image is never held or written whole
 //! on its way to a package: it is converted as it is unpacked.
 
-use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 use xbox360_god::{Disc, DiscFile, Locator, PackageWriter};
@@ -21,7 +21,9 @@ use crate::pieces::{self, Pieces};
 const PASSED: usize = 512 << 10;
 /// Chunks that may be on their way.
 const AHEAD: usize = 6;
-const COPY: usize = 256 << 10;
+/// Files are copied, and the game written, this much at a time: a drive that is
+/// read and written in turns spends the less of it moving between the two.
+const COPY: usize = 4 << 20;
 /// Left in a folder until all of a disc is in it, so that another attempt may
 /// write over it.
 const UNFINISHED: &str = "flux-unfinished";
@@ -36,6 +38,232 @@ const ONLY_INSTALLS: u64 = 1 << 30;
 /// What is said of a disc that should add something and holds nothing Flux
 /// can copy itself.
 pub const RUN_ONCE: &str = "Start it once from the game list to add what it holds";
+
+/// What a package starts with, as the files a disc installs do.
+const PACKAGES: [&[u8; 4]; 3] = [b"LIVE", b"PIRS", b"CON "];
+/// A disc's files start on one of these.
+const SECTOR: usize = 0x800;
+/// The most a file of [`Segments`] holds: FAT has none of 4 GiB.
+const MOST: u64 = 0xffff_0000;
+
+/// A partition written to the drive as it comes, with a new file begun wherever
+/// a package starts. Where each file on a disc is cannot be known until all of
+/// it has been by, but what an install disc is for is packages: each is then a
+/// file already, to be moved into place rather than copied.
+struct Segments {
+    folder: PathBuf,
+    /// Where in the partition each file starts.
+    starts: Vec<u64>,
+    file: Option<BufWriter<File>>,
+    /// Bytes written to the files.
+    at: u64,
+    /// The start of a sector, not enough of it yet to tell what it is.
+    held: Vec<u8>,
+    most: u64,
+}
+
+impl Segments {
+    fn new(folder: &Path) -> io::Result<Segments> {
+        fs::create_dir_all(folder)?;
+        Ok(Segments { folder: folder.to_path_buf(), starts: Vec::new(), file: None, at: 0, held: Vec::new(), most: MOST })
+    }
+
+    /// Ends the file being written, so that the next byte starts another.
+    fn cut(&mut self) -> io::Result<()> {
+        if let Some(file) = self.file.take() {
+            file.into_inner().map_err(|error| error.into_error())?;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            if self.starts.last().is_some_and(|start| self.at - start >= self.most) {
+                self.cut()?;
+            }
+            let file = match &mut self.file {
+                Some(file) => file,
+                empty => {
+                    let path = self.folder.join(format!("{:04}", self.starts.len()));
+                    self.starts.push(self.at);
+                    empty.insert(BufWriter::with_capacity(COPY, File::create(path)?))
+                }
+            };
+            let room = self.most - (self.at - self.starts.last().copied().unwrap_or(0));
+            let take = (bytes.len() as u64).min(room) as usize;
+            file.write_all(&bytes[..take])?;
+            self.at += take as u64;
+            bytes = &bytes[take..];
+        }
+        Ok(())
+    }
+
+    /// Writes what is left and gives what was written.
+    fn finish(mut self) -> io::Result<Cut> {
+        let held = std::mem::take(&mut self.held);
+        self.put(&held)?;
+        self.cut()?;
+        Ok(Cut { folder: self.folder, starts: self.starts, length: self.at })
+    }
+}
+
+impl Write for Segments {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let joined;
+        let data = if self.held.is_empty() {
+            bytes
+        } else {
+            let mut held = std::mem::take(&mut self.held);
+            held.extend_from_slice(bytes);
+            joined = held;
+            &joined[..]
+        };
+        // Where the first sector in `data` starts.
+        let mut next = (self.at.next_multiple_of(SECTOR as u64) - self.at) as usize;
+        let mut from = 0;
+        while next + 4 <= data.len() {
+            if PACKAGES.iter().any(|magic| data[next..next + 4] == magic[..]) {
+                self.put(&data[from..next])?;
+                self.cut()?;
+                from = next;
+            }
+            next += SECTOR;
+        }
+        // A sector too little of which is here waits for the rest.
+        let end = next.min(data.len());
+        self.put(&data[from..end])?;
+        self.held = data[end..].to_vec();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), BufWriter::flush)
+    }
+}
+
+/// The files a partition was written to. Reading them gives it back.
+struct Cut {
+    folder: PathBuf,
+    starts: Vec<u64>,
+    length: u64,
+}
+
+impl Cut {
+    fn path(&self, number: usize) -> PathBuf {
+        self.folder.join(format!("{number:04}"))
+    }
+
+    fn end(&self, number: usize) -> u64 {
+        self.starts.get(number + 1).copied().unwrap_or(self.length)
+    }
+
+    /// The file that has all of `file` at its start.
+    fn whole(&self, file: &DiscFile) -> Option<usize> {
+        let number = self.starts.binary_search(&file.offset).ok()?;
+        (file.size > 0 && self.end(number) - file.offset >= file.size).then_some(number)
+    }
+
+    fn read(&self) -> CutReader<'_> {
+        CutReader { cut: self, at: 0, open: None }
+    }
+}
+
+struct CutReader<'a> {
+    cut: &'a Cut,
+    at: u64,
+    open: Option<(usize, File)>,
+}
+
+impl Read for CutReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.at >= self.cut.length || out.is_empty() {
+            return Ok(0);
+        }
+        let number = self.cut.starts.partition_point(|&start| start <= self.at) - 1;
+        if self.open.as_ref().is_none_or(|(open, _)| *open != number) {
+            self.open = Some((number, File::open(self.cut.path(number))?));
+        }
+        let Some((_, file)) = self.open.as_mut() else {
+            return Ok(0);
+        };
+        let take = (out.len() as u64).min(self.cut.end(number) - self.at) as usize;
+        file.seek(SeekFrom::Start(self.at - self.cut.starts[number]))?;
+        let read = file.read(&mut out[..take])?;
+        if read == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "part of the disc is missing"));
+        }
+        self.at += read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for CutReader<'_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+            SeekFrom::End(by) => self.cut.length.checked_add_signed(by),
+        };
+        self.at = at.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a seek to before the start"))?;
+        Ok(self.at)
+    }
+}
+
+/// Puts what an install disc has for the drive's content where it goes. A file
+/// that was cut out whole is shortened to its length and moved there; any other
+/// is copied.
+fn put_in_place(job: &Job, cut: &Cut, content: &[(&DiscFile, PathBuf)], told: Told) -> Result<(), String> {
+    let (mut whole, mut rest, mut moving) = (Vec::new(), Vec::new(), Vec::new());
+    for (file, path) in content {
+        match cut.whole(file) {
+            // Two names for the same bytes: only one can have the file.
+            Some(number) if !moving.contains(&number) => {
+                moving.push(number);
+                whole.push((*file, path.clone()));
+            }
+            _ => rest.push((*file, path.clone())),
+        }
+    }
+    http::remember(&format!("archive: {} content files to move into place, {} to copy", whole.len(), rest.len()));
+    let size = |files: &[(&DiscFile, PathBuf)]| files.iter().map(|(file, _)| file.size).sum::<u64>();
+    let (mut done, total) = (size(&rest), size(&rest) + size(&whole));
+    // Copied first: shortening a file may take what another needs.
+    if !rest.is_empty() {
+        // A lot to copy wants the zip's room. Otherwise it is kept until all
+        // is in place, so that a failure does not mean downloading again.
+        if done >= ONLY_INSTALLS {
+            job.zip.remove();
+        }
+        copy(job, &mut cut.read(), &rest, &mut |copied, _| told(copied, total))?;
+    }
+    // Noted first: stopping part way leaves files that are still the game's.
+    note(job.root, &whole);
+    told(done, total);
+    for ((file, path), number) in whole.iter().zip(moving) {
+        if job.stop.load(Ordering::Relaxed) {
+            return Err(STOPPED.to_string());
+        }
+        let from = cut.path(number);
+        let moved = (|| {
+            if let Some(folder) = path.parent() {
+                fs::create_dir_all(folder)?;
+            }
+            let held = OpenOptions::new().write(true).open(&from)?;
+            held.set_len(file.size)?;
+            held.sync_all()?;
+            drop(held);
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+            fs::rename(&from, path)
+        })();
+        moved.map_err(text)?;
+        done += file.size;
+        told(done, total);
+    }
+    job.zip.remove();
+    Ok(())
+}
 
 /// Where an install put things.
 #[derive(Debug, PartialEq, Eq)]
@@ -70,6 +298,8 @@ pub struct Job<'a> {
     pub stop: &'a AtomicBool,
     /// Puts the writing thread on a processor.
     pub place: Option<fn()>,
+    /// And the thread reading the zip ahead of its unpacking.
+    pub read_place: Option<fn()>,
 }
 
 fn text(error: io::Error) -> String {
@@ -85,6 +315,56 @@ fn text(error: io::Error) -> String {
     }
 }
 
+/// A zip as it comes in, for converting a disc while it is still downloading.
+pub struct Live {
+    chunks: Receiver<Option<Vec<u8>>>,
+    chunk: Vec<u8>,
+    at: usize,
+    /// The end of the zip has been reached.
+    ended: bool,
+    /// All of it is on the drive, so its list of files can be read.
+    fetched: Arc<AtomicBool>,
+}
+
+impl Live {
+    /// `chunks` gives the zip from its first byte, in order, then `None` once
+    /// all of it is on the drive, which `fetched` says as soon as it is so.
+    pub fn new(chunks: Receiver<Option<Vec<u8>>>, fetched: Arc<AtomicBool>) -> Live {
+        Live { chunks, chunk: Vec::new(), at: 0, ended: false, fetched }
+    }
+
+    fn next(&mut self) -> io::Result<()> {
+        match self.chunks.recv() {
+            Ok(Some(chunk)) => self.chunk = chunk,
+            Ok(None) => (self.chunk, self.ended) = (Vec::new(), true),
+            Err(_) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the download ended early")),
+        }
+        self.at = 0;
+        Ok(())
+    }
+}
+
+impl Read for Live {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.at == self.chunk.len() {
+            if self.ended {
+                return Ok(0);
+            }
+            self.next()?;
+        }
+        let take = out.len().min(self.chunk.len() - self.at);
+        out[..take].copy_from_slice(&self.chunk[self.at..self.at + take]);
+        self.at += take;
+        Ok(take)
+    }
+}
+
+/// The disc in the zip: the biggest file it holds.
+fn disc_entry(zip: &Pieces) -> Result<xbox360_zip::Entry, String> {
+    let list = xbox360_zip::entries(&mut zip.read()).map_err(|error| format!("The zip is damaged: {error}"))?;
+    list.into_iter().filter(|entry| !entry.is_dir()).max_by_key(|entry| entry.size).ok_or_else(|| "The zip held no files".to_string())
+}
+
 /// Where the time has gone since last said, in microseconds, to find what
 /// holds a conversion back.
 #[derive(Default)]
@@ -95,6 +375,8 @@ struct Spent {
     /// The writing thread, at work and with nothing to do.
     writing: AtomicU32,
     idle: AtomicU32,
+    /// The zip is being converted as it downloads.
+    live: bool,
 }
 
 fn count(to: &AtomicU32, since: Instant) {
@@ -118,8 +400,9 @@ impl Spent {
             format!("hashing {hashing:.1} s, ")
         });
         format!(
-            "archive: unpacking {:.0} KB/s; in {seconds:.1} s, reading the zip {reading:.1} s, unzipping {:.1} s, waiting for the writer {waiting:.1} s; writer: {}writing {writing:.1} s, idle {idle:.1} s",
+            "archive: unpacking {:.0} KB/s; in {seconds:.1} s, {} {reading:.1} s, unzipping {:.1} s, waiting for the writer {waiting:.1} s; writer: {}writing {writing:.1} s, idle {idle:.1} s",
             bytes as f32 / seconds / 1024.0,
+            if self.live { "waiting for the download" } else { "reading the zip" },
             (seconds - reading - waiting).max(0.0),
             hashing.unwrap_or_default(),
         )
@@ -178,11 +461,10 @@ impl Write for Relay {
 
 /// Unpacks the image in the zip into `out`, which another thread writes.
 /// `hashing` is what `out` counts its hashing in, if it does any.
-fn unpack<W: Write + Send + 'static>(job: &Job, out: W, hashing: Option<Arc<AtomicU32>>, told: Told) -> Result<W, String> {
-    let spent = Arc::new(Spent::default());
-    let mut zip = Timed { inner: job.zip.read(), spent: spent.clone() };
-    let list = xbox360_zip::entries(&mut zip).map_err(|error| format!("The zip is damaged: {error}"))?;
-    let entry = list.iter().filter(|entry| !entry.is_dir()).max_by_key(|entry| entry.size).ok_or("The zip held no files")?;
+fn unpack<W: Write + Send + 'static>(job: &Job, live: Option<Live>, out: W, hashing: Option<Arc<AtomicU32>>, told: Told) -> Result<W, String> {
+    let spent = Arc::new(Spent { live: live.is_some(), ..Spent::default() });
+    // A zip still on its way has no list of its files yet.
+    let entry = if live.is_some() { None } else { Some(disc_entry(job.zip)?) };
 
     let (send, chunks) = mpsc::sync_channel::<Vec<u8>>(AHEAD);
     let place = job.place;
@@ -207,23 +489,51 @@ fn unpack<W: Write + Send + 'static>(job: &Job, out: W, hashing: Option<Arc<Atom
         .map_err(|_| "A thread could not be started")?;
 
     let mut relay = Relay { send, held: Vec::with_capacity(PASSED), spent: spent.clone() };
-    let step = (entry.size / 400).max(1 << 20);
     let mut last = 0;
-    told(0, entry.size);
-    // Finding the file in the zip is not part of the rate.
-    taken(&spent.reading);
     let (mut since, mut noted) = (Instant::now(), 0);
-    let unpacked = xbox360_zip::extract(&mut zip, entry, &mut relay, &mut |done| {
-        if done >= last + step || done == entry.size {
+    // `total` is 0 while it is not yet known.
+    let mut progress = |done: u64, total: u64| {
+        if total > 0 && (done >= last + (total / 400).max(1 << 20) || done == total) {
             last = done;
-            told(done, entry.size);
+            told(done, total);
         }
         if since.elapsed() >= REPORT {
             http::remember(&spent.line(done - noted, since.elapsed().as_secs_f32(), hashing.as_deref()));
             (since, noted) = (Instant::now(), done);
         }
         !job.stop.load(Ordering::Relaxed)
-    })
+    };
+    let unpacked = match (live, &entry) {
+        (Some(mut live), _) => {
+            let fetched = live.fetched.clone();
+            let mut total = 0;
+            let mut zip = Timed { inner: &mut live, spent: spent.clone() };
+            xbox360_zip::follow(&mut zip, &mut relay, &mut |done| {
+                if total == 0 && fetched.load(Ordering::Relaxed) {
+                    total = disc_entry(job.zip).map_or(0, |entry| entry.size);
+                }
+                progress(done, total)
+            })
+            .and_then(|came| {
+                // The rest of the zip is its list, which says what should
+                // have come out.
+                while !live.ended {
+                    live.next()?;
+                }
+                let entry = disc_entry(job.zip).map_err(io::Error::other)?;
+                if !entry.followed_as(came) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "what came out is not what the zip lists"));
+                }
+                Ok(())
+            })
+        }
+        (None, Some(entry)) => {
+            let mut zip = Timed { inner: job.zip.ahead(job.read_place), spent: spent.clone() };
+            progress(0, entry.size);
+            xbox360_zip::extract(&mut zip, entry, &mut relay, &mut |done| progress(done, entry.size))
+        }
+        (None, None) => Err(io::Error::other("there is nothing to unpack")),
+    }
     .and_then(|()| relay.flush());
     // Ends the writer, whose own trouble says more than that it was gone.
     drop(relay);
@@ -288,11 +598,14 @@ fn note(root: &Path, content: &[(&DiscFile, PathBuf)]) {
         let Ok(inside) = path.strip_prefix(&titles) else { continue };
         let mut parts = inside.components();
         let Some(title) = parts.next() else { continue };
-        let list = titles.join(title).join(ADDED);
+        let folder = titles.join(title);
+        let list = folder.join(ADDED);
         let line = parts.map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
         let held = fs::read_to_string(&list).unwrap_or_default();
         if held.lines().all(|other| !other.eq_ignore_ascii_case(&line)) {
+            // It may be noted before anything else of the title is there.
             // Without the list the game still works.
+            let _ = fs::create_dir_all(&folder);
             let _ = fs::write(&list, format!("{held}{line}\n"));
         }
     }
@@ -316,6 +629,9 @@ fn copy<R: Read + Seek>(job: &Job, volume: &mut R, files: &[(&DiscFile, PathBuf)
     let step = (total / 400).max(1 << 20);
     let (mut done, mut last) = (0u64, 0u64);
     let mut piece = vec![0; COPY];
+    http::remember(&format!("archive: copying {} MB of content from the disc", total >> 20));
+    let (mut since, mut noted) = (Instant::now(), 0);
+    let (mut reading, mut writing) = (Duration::ZERO, Duration::ZERO);
     told(0, total);
     for (file, path) in files {
         if let Some(folder) = path.parent() {
@@ -330,13 +646,22 @@ fn copy<R: Read + Seek>(job: &Job, volume: &mut R, files: &[(&DiscFile, PathBuf)
                     return Err(STOPPED.to_string());
                 }
                 let take = left.min(COPY as u64) as usize;
+                let started = Instant::now();
                 volume.read_exact(&mut piece[..take]).map_err(text)?;
+                reading += started.elapsed();
+                let started = Instant::now();
                 out.write_all(&piece[..take]).map_err(text)?;
+                writing += started.elapsed();
                 left -= take as u64;
                 done += take as u64;
                 if done >= last + step || done == total {
                     last = done;
                     told(done, total);
+                }
+                if since.elapsed() >= REPORT {
+                    let seconds = since.elapsed().as_secs_f32();
+                    http::remember(&format!("archive: copying {:.0} KB/s; in {seconds:.1} s, reading {:.1} s, writing {:.1} s", (done - noted) as f32 / seconds / 1024.0, reading.as_secs_f32(), writing.as_secs_f32()));
+                    (since, noted, reading, writing) = (Instant::now(), done, Duration::ZERO, Duration::ZERO);
                 }
             }
             out.sync_all().map_err(text)
@@ -353,18 +678,65 @@ fn copy<R: Read + Seek>(job: &Job, volume: &mut R, files: &[(&DiscFile, PathBuf)
 /// unless that is all it is for, it is converted to a package. Answers with the
 /// path of the package's header, or of the first file installed.
 pub fn to_package(job: &Job, fetch_icon: bool, told: Told, copying: Told) -> Result<Installed, String> {
-    let parts = job.scratch.join(format!("{}.god", job.stem));
-    let _ = fs::remove_dir_all(&parts);
-    let result = package(job, &parts, fetch_icon, told, copying);
-    // Its parts are of no use without the rest, and are very big.
-    let _ = fs::remove_dir_all(&parts);
+    convert(job, None, fetch_icon, told, copying)
+}
+
+/// As [`to_package`], while the zip is still coming, which `live` is given.
+/// It fails if the download does, or if the zip is one that cannot be
+/// followed, when [`to_package`] can do it once all of it is there.
+pub fn to_package_live(job: &Job, live: Live, fetch_icon: bool, told: Told, copying: Told) -> Result<Installed, String> {
+    convert(job, Some(live), fetch_icon, told, copying)
+}
+
+fn convert(job: &Job, live: Option<Live>, fetch_icon: bool, told: Told, copying: Told) -> Result<Installed, String> {
+    let [parts, segments] = working(job.scratch, job.stem);
+    let clear = || {
+        let _ = fs::remove_dir_all(&parts);
+        let _ = fs::remove_dir_all(&segments);
+    };
+    clear();
+    let result = package(job, live, &parts, &segments, fetch_icon, told, copying);
+    // What is left there is of no use without the rest, and is very big.
+    clear();
     result
 }
 
-fn package(job: &Job, parts: &Path, fetch_icon: bool, told: Told, copying: Told) -> Result<Installed, String> {
+/// The folders a package is made in: its parts, and what a disc that installs
+/// is unpacked to.
+pub fn working(scratch: &Path, stem: &str) -> [PathBuf; 2] {
+    ["god", "seg"].map(|kind| scratch.join(format!("{stem}.{kind}")))
+}
+
+/// A disc sold as installing is first taken to be one that only does, and what
+/// it has goes to its place with no copy of the disc made. None if the disc
+/// turns out to be a game as well, or instead: the zip is then still whole, to
+/// be unpacked again the other way.
+fn only_installs(job: &Job, live: Option<Live>, segments: &Path, told: Told, copying: Told) -> Result<Option<Installed>, String> {
+    let done = (|| {
+        let locator = unpack(job, live, Locator::new(Segments::new(segments).map_err(text)?), None, told)?;
+        let cut = locator.finish().and_then(Segments::finish).map_err(text)?;
+        let disc = Disc::read_any(&mut cut.read(), cut.length).map_err(text)?;
+        let (content, only) = installs(job, &disc);
+        if !only {
+            return Ok(None);
+        }
+        put_in_place(job, &cut, &content, copying)?;
+        Ok(Some(Installed { path: content[0].1.clone(), run_once: false }))
+    })();
+    // What is left there is of no use, and is very big.
+    let _ = fs::remove_dir_all(segments);
+    done
+}
+
+fn package(job: &Job, mut live: Option<Live>, parts: &Path, segments: &Path, fetch_icon: bool, told: Told, copying: Told) -> Result<Installed, String> {
+    if job.adds {
+        if let Some(installed) = only_installs(job, live.take(), segments, told, copying)? {
+            return Ok(installed);
+        }
+    }
     let writer = PackageWriter::new(parts).map_err(text)?;
     let hashing = writer.hashing();
-    let locator = unpack(job, Locator::new(writer), Some(hashing), told)?;
+    let locator = unpack(job, live, Locator::new(writer), Some(hashing), told)?;
     let mut package = locator.finish().and_then(PackageWriter::finish).map_err(text)?;
     let length = package.length();
     let disc = Disc::read_any(&mut package, length).map_err(text)?;
@@ -458,10 +830,18 @@ fn folder_name(name: &str) -> String {
 pub fn to_folder(job: &Job, unpacking: Told, copying: Told) -> Result<Installed, String> {
     let written = unpacked(job.scratch, job.stem);
     let (volume, whole) = volume(job.scratch, job.stem);
+    if !written && job.adds {
+        let [_, segments] = working(job.scratch, job.stem);
+        let _ = fs::remove_dir_all(&segments);
+        if let Some(installed) = only_installs(job, None, &segments, unpacking, copying)? {
+            forget(job.scratch, job.stem);
+            return Ok(installed);
+        }
+    }
     if !written {
         volume.remove();
-        let locator = unpack(job, Locator::new(volume.append()), None, unpacking)?;
-        let mut writer = locator.finish().map_err(text)?;
+        let locator = unpack(job, None, Locator::new(BufWriter::with_capacity(COPY, volume.append())), None, unpacking)?;
+        let mut writer = locator.finish().and_then(|writer| writer.into_inner().map_err(|error| error.into_error())).map_err(text)?;
         writer.sync().map_err(text)?;
         drop(writer);
         fs::write(&whole, volume.length().to_string()).map_err(text)?;
@@ -591,20 +971,37 @@ pub(crate) mod tests {
 
     /// A zip holding `data`, stored, as its one file.
     fn zip(data: &[u8]) -> Vec<u8> {
-        let (name, crc, length) = (b"Game.iso", crc32fast::hash(data), data.len() as u32);
+        zip_as(data, data, 0)
+    }
+
+    /// The same, the file deflated, in blocks that hold it as it is.
+    pub fn deflated_zip(data: &[u8]) -> Vec<u8> {
+        let mut packed = Vec::new();
+        let count = data.len().div_ceil(0xffff);
+        for (number, block) in data.chunks(0xffff).enumerate() {
+            let length = block.len() as u16;
+            packed.push(u8::from(number + 1 == count));
+            packed.extend_from_slice(&length.to_le_bytes());
+            packed.extend_from_slice(&(!length).to_le_bytes());
+            packed.extend_from_slice(block);
+        }
+        zip_as(data, &packed, 8)
+    }
+    fn zip_as(data: &[u8], packed: &[u8], method: u8) -> Vec<u8> {
+        let (name, crc, length, held) = (b"Game.iso", crc32fast::hash(data), data.len() as u32, packed.len() as u32);
         let fields = |out: &mut Vec<u8>| {
             out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&length.to_le_bytes());
+            out.extend_from_slice(&held.to_le_bytes());
             out.extend_from_slice(&length.to_le_bytes());
             out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         };
-        let mut zip = vec![0x50, 0x4b, 3, 4, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut zip = vec![0x50, 0x4b, 3, 4, 20, 0, 0, 0, method, 0, 0, 0, 0, 0];
         fields(&mut zip);
         zip.extend_from_slice(&[0, 0]);
         zip.extend_from_slice(name);
-        zip.extend_from_slice(data);
+        zip.extend_from_slice(packed);
         let list_at = zip.len() as u32;
-        let mut list = vec![0x50, 0x4b, 1, 2, 20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut list = vec![0x50, 0x4b, 1, 2, 20, 0, 20, 0, 0, 0, method, 0, 0, 0, 0, 0];
         fields(&mut list);
         list.extend_from_slice(&[0; 16]);
         list.extend_from_slice(name);
@@ -618,7 +1015,7 @@ pub(crate) mod tests {
 
     /// The pretend disc with `Content/0000000000000000/4D5307E6/00000002/PACK`
     /// on it, the file of `size` bytes.
-    fn installing_disc(size: usize) -> (Vec<u8>, Vec<u8>) {
+    pub fn installing_disc(size: usize) -> (Vec<u8>, Vec<u8>) {
         const SECTOR: usize = 0x800;
         let (mut image, _) = disc(1000);
         let pack: Vec<u8> = (0..size as u32).map(|i| (i % 251) as u8).collect();
@@ -646,6 +1043,71 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_partition_is_cut_at_its_packages_and_reads_back() {
+        let folder = std::env::temp_dir().join(format!("flux-cuts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let mut bytes: Vec<u8> = (0..40 * SECTOR as u32 + 77).map(|i| (i % 251) as u8).collect();
+        for (sector, magic) in [(3, b"LIVE"), (4, b"PIRS"), (30, b"CON ")] {
+            bytes[sector * SECTOR..sector * SECTOR + 4].copy_from_slice(magic);
+        }
+        // One that is not at the start of a sector is not one.
+        bytes[9 * SECTOR + 8..9 * SECTOR + 12].copy_from_slice(b"LIVE");
+        for piece in [1, 3, 2047, 2048, 5000, bytes.len()] {
+            let mut segments = Segments::new(&folder).unwrap();
+            segments.most = 10 * SECTOR as u64;
+            for part in bytes.chunks(piece) {
+                segments.write_all(part).unwrap();
+            }
+            let cut = segments.finish().unwrap();
+            let sectors: Vec<u64> = cut.starts.iter().map(|start| start / SECTOR as u64).collect();
+            assert_eq!(sectors, [0, 3, 4, 14, 24, 30, 40], "pieces of {piece}");
+            let mut read = Vec::new();
+            cut.read().read_to_end(&mut read).unwrap();
+            assert!(read == bytes, "pieces of {piece}");
+            let file = |offset: u64, size: u64| DiscFile { path: Vec::new(), offset, size };
+            assert_eq!(cut.whole(&file(3 * SECTOR as u64, SECTOR as u64)), Some(1));
+            assert_eq!(cut.whole(&file(3 * SECTOR as u64, SECTOR as u64 + 1)), None);
+            assert_eq!(cut.whole(&file(5 * SECTOR as u64, 10)), None);
+            fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn packages_on_an_install_disc_are_moved_into_place() {
+        let root = std::env::temp_dir().join(format!("flux-moved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let (mut partition, mut pack) = installing_disc(3_000_000);
+        let at = partition.windows(pack.len().min(64)).position(|bytes| bytes == &pack[..64]).unwrap();
+        partition[at..at + 4].copy_from_slice(b"PIRS");
+        pack[..4].copy_from_slice(b"PIRS");
+        let pieces = Pieces::new(scratch.join("a.zip"), 1 << 20);
+        pieces.append().write_all(&zip(&partition)).unwrap();
+        let stop = AtomicBool::new(false);
+        let job = Job { zip: &pieces, root: &root, scratch: &scratch, stem: "a", name: "A Game", disk: None, what: "", adds: true, stop: &stop, place: None, read_place: None };
+        let mut copied = (0, 0);
+        let done = to_package(&job, false, &mut |_, _| {}, &mut |done, total| copied = (done, total)).unwrap();
+        let installed = root.join("Content/0000000000000000/4D5307E6/00000002/PACK");
+        assert_eq!(done, Installed { path: installed.clone(), run_once: false });
+        // Its own length, though the file it was cut into ran on to the end.
+        assert!(fs::read(&installed).unwrap() == pack);
+        assert_eq!(copied, (3_000_000, 3_000_000));
+        // Nothing is left of the download or of what it was unpacked to.
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+        assert_eq!(fs::read_to_string(root.join("Content/0000000000000000/4D5307E6").join(ADDED)).unwrap(), "00000002/PACK\n");
+
+        // Something in the way: the download is kept to try again with.
+        fs::remove_file(&installed).unwrap();
+        fs::create_dir(&installed).unwrap();
+        pieces.append().write_all(&zip(&partition)).unwrap();
+        assert!(to_package(&job, false, &mut |_, _| {}, &mut |_, _| {}).is_err());
+        assert_eq!(pieces.length(), zip(&partition).len() as u64);
+        assert!(!working(&scratch, "a").iter().any(|folder| folder.exists()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_disc_that_only_installs_leaves_no_game() {
         let root = std::env::temp_dir().join(format!("flux-install-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -654,7 +1116,7 @@ pub(crate) mod tests {
         let (partition, pack) = installing_disc(70_000);
         let pieces = Pieces::new(scratch.join("a.zip"), 1 << 20);
         let stop = AtomicBool::new(false);
-        let job = Job { zip: &pieces, root: &root, scratch: &scratch, stem: "a", name: "A Game", disk: None, what: "", adds: true, stop: &stop, place: None };
+        let job = Job { zip: &pieces, root: &root, scratch: &scratch, stem: "a", name: "A Game", disk: None, what: "", adds: true, stop: &stop, place: None, read_place: None };
         let installed = root.join("Content/0000000000000000/4D5307E6/00000002/PACK");
 
         for folder in [false, true] {
@@ -677,11 +1139,15 @@ pub(crate) mod tests {
         assert_eq!(to_package(&job, false, &mut |_, _| {}, stopping).unwrap_err(), STOPPED);
         assert!(!installed.exists());
 
-        // One sold as installing that holds nothing to copy is a game to run.
+        // One sold as installing that holds nothing to copy is a game to run,
+        // converted as any other.
         stop.store(false, Ordering::Relaxed);
         pieces.remove();
         pieces.append().write_all(&zip(&disc(1000).0)).unwrap();
-        assert!(to_package(&job, false, &mut |_, _| {}, &mut |_, _| {}).unwrap().run_once);
+        let run = to_package(&job, false, &mut |_, _| {}, &mut |_, _| {}).unwrap();
+        assert!(run.run_once);
+        assert!(run.path.with_file_name("1234ABCD.data").join("Data0000").is_file());
+        assert!(!working(&scratch, "a").iter().any(|folder| folder.exists()));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -696,7 +1162,7 @@ pub(crate) mod tests {
         let stop = AtomicBool::new(false);
         let mut headers = Vec::new();
         for disk in [1, 2] {
-            let job = Job { zip: &pieces, root: &root, scratch: &scratch, stem: "a", name: "Long Game", disk: Some(disk), what: "", adds: false, stop: &stop, place: None };
+            let job = Job { zip: &pieces, root: &root, scratch: &scratch, stem: "a", name: "Long Game", disk: Some(disk), what: "", adds: false, stop: &stop, place: None, read_place: None };
             pieces.append().write_all(&zip(&partition)).unwrap();
             let folder = to_folder(&job, &mut |_, _| {}, &mut |_, _| {}).unwrap().path;
             assert_eq!(folder, root.join(format!("Games/Long Game/disk{disk}/default.xex")));
@@ -727,7 +1193,7 @@ pub(crate) mod tests {
         let pieces = Pieces::new(scratch.join("a.zip"), 1 << 20);
         pieces.append().write_all(&archive).unwrap();
         let stop = AtomicBool::new(false);
-        let job = Job { zip: &pieces, root: &root, scratch: &scratch, stem: "a", name: "A Game: Again", disk: None, what: "", adds: false, stop: &stop, place: None };
+        let job = Job { zip: &pieces, root: &root, scratch: &scratch, stem: "a", name: "A Game: Again", disk: None, what: "", adds: false, stop: &stop, place: None, read_place: None };
 
         let mut reached = (0, 0);
         let header = to_package(&job, false, &mut |done, total| reached = (done, total), &mut |_, _| {}).unwrap().path;

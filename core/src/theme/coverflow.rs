@@ -137,7 +137,7 @@ const FLAT_GAP: f32 = 22.0;
 /// Covers shown on each side.
 const REACH: f32 = 4.5;
 
-fn background(canvas: &mut Canvas, palette: Palette, floor: f32) {
+pub(super) fn background(canvas: &mut Canvas, palette: Palette, floor: f32) {
     let Palette { light, base, dark } = palette;
     let night = Color::rgb(0x05060a);
     canvas.gradient_v(Rect::new(0.0, 0.0, WIDTH, floor), night.mix(dark, 0.25), night.mix(dark, 0.95));

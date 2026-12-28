@@ -10,14 +10,17 @@ use crate::canvas::{Canvas, Color, Rect};
 use crate::config::GameList;
 use crate::input::Button;
 use crate::library::Category;
-use crate::theme::{self, coverflow, listing, nxe, shelf};
+use crate::store::Page;
+use crate::theme::{self, coverflow, listing, nxe, shelf, store};
 
 /// The blades from left to right.
-const NAMES: [&str; 5] = ["home", "games", "apps", "files", "system"];
+const NAMES: [&str; 6] = ["marketplace", "home", "games", "apps", "files", "system"];
 /// How far each colour turns the blue round the colour wheel, and how much
 /// of its colour it keeps.
-const TURNS: [(f32, f32); 5] = [(0.0, 1.0), (-102.0, 1.0), (176.0, 1.0), (63.0, 0.95), (-8.0, 0.30)];
-const HOME: usize = 0;
+const TURNS: [(f32, f32); 6] = [(166.0, 1.0), (0.0, 1.0), (-102.0, 1.0), (176.0, 1.0), (63.0, 0.95), (-8.0, 0.30)];
+/// Left of home, where the console's first dashboard put it.
+const MARKET: usize = 0;
+const HOME: usize = 1;
 /// Rows a page of the list moves.
 const PAGE: isize = 6;
 
@@ -97,7 +100,18 @@ fn entries(model: &Model, vane: usize) -> Vec<Entry> {
     let act = |action| Does::Act(action);
     let category = |category| Filter::Category(category);
     match vane {
-        0 => {
+        MARKET => Page::CHOICES
+            .into_iter()
+            .map(|page| {
+                let (icon, about) = match page {
+                    Page::Games => (Icon::Disc, "Discs, Arcade and Indie games from the Internet Archive."),
+                    Page::Dlc => (Icon::Star, "Add-ons and title updates for the games you play."),
+                    _ => (Icon::Homebrew, "Emulators, apps, games and dashboards from ConsoleMods."),
+                };
+                entry(icon, page.name(), "", about, act(Action::OpenStorePage(page)))
+            })
+            .collect(),
+        HOME => {
             let tray = if model.tray_open { "Close Tray" } else { "Open Tray" };
             let mut list = vec![
                 library(model, Icon::Clock, Filter::Recent, "Carry on where you left off."),
@@ -111,17 +125,17 @@ fn entries(model: &Model, vane: usize) -> Vec<Entry> {
             list.push(Entry { wide: true, game: model.disc.map(|disc| disc.at), ..entry(Icon::Play, model.play_disc_label(), "", about, act(Action::PlayDisc)) });
             list
         }
-        1 => vec![
+        2 => vec![
             library(model, Icon::Grid, Filter::All, "Everything found on your drives."),
             library(model, Icon::Disc, category(Category::Xbox360), "Games for this console, from discs and folders."),
             library(model, Icon::Arcade, category(Category::Arcade), "The smaller, downloaded games."),
             library(model, Icon::Classic, category(Category::Originals), "Games from the first Xbox."),
         ],
-        2 => vec![
+        3 => vec![
             library(model, Icon::Homebrew, category(Category::Homebrew), "Programs made by people, for fun."),
             library(model, Icon::Emulator, category(Category::Emulators), "Other machines, on this one."),
         ],
-        3 => {
+        4 => {
             let mut list = vec![entry(Icon::Folder, "File Manager", "", "Copy, move and delete on any drive.", act(Action::Files(None)))];
             list.extend(model.volumes.iter().take(6).map(|volume| {
                 let icon = if volume.name.starts_with("USB") { Icon::Usb } else { Icon::Hdd };
@@ -223,6 +237,16 @@ fn press_list(model: &mut Model, filter: Filter, button: Button) -> Option<Actio
     None
 }
 
+/// Slides to the Marketplace's blade.
+pub fn show_market(model: &mut Model) {
+    model.blades.open = None;
+    model.blades.go_to(MARKET);
+}
+
+pub fn on_market(model: &Model) -> bool {
+    model.blades.vane == MARKET
+}
+
 pub fn step(model: &mut Model, dt: f32) -> bool {
     let count = entries(model, model.blades.vane).len();
     let games = model.blades.open.map(|filter| (filter_index(filter), model.games_in(filter).len()));
@@ -242,8 +266,13 @@ pub fn step(model: &mut Model, dt: f32) -> bool {
 /// Where the open blade's panel starts and ends, at the middle of the screen
 /// and with the blade at `at` open.
 fn panel_edges(at: f32) -> (f32, f32) {
-    (136.0 + 47.0 * at, WIDTH - (164.0 + 52.0 * (3.0 - at)))
+    let shut = (NAMES.len() - 2) as f32 - at;
+    (LEFT + 56.0 + 47.0 * at, WIDTH - (RIGHT + 52.0 * shut) - 53.0)
 }
+
+/// How far in the stacks of shut blades start, from each side.
+const LEFT: f32 = 52.0;
+const RIGHT: f32 = 83.0;
 
 /// How far the edges of everything bow in towards the middle of the screen,
 /// at height `y`: the strips and the panel are all pinched at the top and
@@ -285,14 +314,14 @@ fn turned(color: Color, degrees: f32, keep: f32) -> Color {
 /// The colours of a blade, found from the blue the console's first dashboard
 /// had for its media blade.
 #[derive(Clone, Copy)]
-struct Scheme {
-    header: [Color; 4],
-    panel: [Color; 8],
-    footer: [Color; 3],
-    dark_edge: Color,
-    tab: Color,
-    tab_light: Color,
-    ink: Color,
+pub(super) struct Scheme {
+    pub(super) header: [Color; 4],
+    pub(super) panel: [Color; 8],
+    pub(super) footer: [Color; 3],
+    pub(super) dark_edge: Color,
+    pub(super) tab: Color,
+    pub(super) tab_light: Color,
+    pub(super) ink: Color,
 }
 
 const HEADER_STOPS: [(f32, u32); 4] = [(0.0, 0x556695), (40.0, 0x3e6094), (62.0, 0x335e94), (84.0, 0x255185)];
@@ -300,8 +329,12 @@ const PANEL_STOPS: [(f32, u32); 8] =
     [(88.0, 0x4b749f), (150.0, 0x4c759e), (200.0, 0x3c6ea4), (250.0, 0x3272b5), (320.0, 0x3677c1), (460.0, 0x3379c1), (540.0, 0x4582bf), (596.0, 0x4b8ac6)];
 const FOOTER_STOPS: [(f32, u32); 3] = [(600.0, 0x215f9c), (622.0, 0x2978cf), (720.0, 0x3b6ec6)];
 
-fn scheme(blade: usize) -> Scheme {
+pub(super) fn scheme(blade: usize) -> Scheme {
     let (degrees, keep) = TURNS[blade.min(TURNS.len() - 1)];
+    toned(degrees, keep)
+}
+
+fn toned(degrees: f32, keep: f32) -> Scheme {
     let tone = |hex: u32| turned(Color::rgb(hex), degrees, keep);
     Scheme {
         header: HEADER_STOPS.map(|(_, hex)| tone(hex)),
@@ -408,16 +441,16 @@ const TAB_LIFT: f32 = 22.0;
 /// One strip: the tab and the body round it, drawn from `edge` (where its dark
 /// side is, at each height) going `dir` (1 or -1) for `span`. `lit` is how much
 /// of the strip is the open blade's.
-struct Strip {
+pub(super) struct Strip {
     /// Where its edge is at the middle of the screen, and which way it bows
     /// from there: 1 outwards at the right, -1 at the left.
-    base: f32,
-    pull: f32,
-    dir: f32,
-    span: f32,
-    tab_top: f32,
-    lit: f32,
-    scheme: Scheme,
+    pub(super) base: f32,
+    pub(super) pull: f32,
+    pub(super) dir: f32,
+    pub(super) span: f32,
+    pub(super) tab_top: f32,
+    pub(super) lit: f32,
+    pub(super) scheme: Scheme,
 }
 
 fn rows_between(from: f32, to: f32, step: f32) -> impl Iterator<Item = f32> {
@@ -469,7 +502,7 @@ impl Strip {
         plain.mix(blue, self.lit)
     }
 
-    fn draw(&self, canvas: &mut Canvas) {
+    pub(super) fn draw(&self, canvas: &mut Canvas) {
         let (top, shut) = (self.tab_top, self.tab_top + TAB_ENDS);
         // The body, all the way down, then the tab over it.
         let rows: Vec<(f32, f32, f32)> = rows_between(0.0, HEIGHT, 24.0).map(|y| (y, 0.0, SPAN)).collect();
@@ -510,7 +543,7 @@ impl Strip {
     }
 
     /// The name of the blade up its tab, reading downwards.
-    fn name(&self, canvas: &mut Canvas, name: &str, color: Color) {
+    pub(super) fn name(&self, canvas: &mut Canvas, name: &str, color: Color) {
         let y = self.tab_top + 14.0;
         let x = self.edge(y + 50.0) + self.dir * 28.0 * self.span / SPAN;
         let rect = Rect::new(x - 17.0, y, 34.0, 240.0);
@@ -523,7 +556,7 @@ impl Strip {
     }
 }
 
-fn background(canvas: &mut Canvas) {
+pub(super) fn background(canvas: &mut Canvas) {
     let stops = [(0.0, 0xa7a7a7), (330.0, 0x9c9c9c), (510.0, 0x8e8e8e), (650.0, 0x9aa3a8), (720.0, 0xaab5bd)];
     let rows: Vec<Vec<([f32; 2], Color)>> = stops.iter().map(|&(y, hex)| vec![([0.0, y], Color::rgb(hex)), ([WIDTH, y], Color::rgb(hex))]).collect();
     canvas.mesh(&rows);
@@ -532,15 +565,15 @@ fn background(canvas: &mut Canvas) {
 /// Where the outer edge of blade `i` is, at the middle of the screen, when it
 /// is stacked at the left or the right.
 fn left_slot(i: usize) -> f32 {
-    80.0 + 47.0 * i as f32
+    LEFT + 47.0 * i as f32
 }
 
 fn right_slot(i: usize) -> f32 {
-    WIDTH - (111.0 + 52.0 * (NAMES.len() - 1 - i) as f32)
+    WIDTH - (RIGHT + 52.0 * (NAMES.len() - 1 - i) as f32)
 }
 
 /// The panel between the stacks, with its header and footer.
-fn panel(canvas: &mut Canvas, at: f32, scheme: &Scheme) {
+pub(super) fn panel(canvas: &mut Canvas, at: f32, scheme: &Scheme) {
     let (left, right) = panel_edges(at);
     let edge = |y: f32, side: f32| if side < 0.0 { left - bow(y) } else { right + bow(y) };
     let mut stops: Vec<(f32, Color)> = HEADER_STOPS.iter().zip(scheme.header).map(|(&(y, _), c)| (y, c)).collect();
@@ -592,14 +625,14 @@ fn pad_button(canvas: &mut Canvas, cx: f32, cy: f32, letter: &str, color: u32, l
 }
 
 /// A hint to a button, its button at `x` and its words after.
-fn hint(canvas: &mut Canvas, x: f32, y: f32, letter: &str, color: u32, words: &str, lit: bool) {
+pub(super) fn hint(canvas: &mut Canvas, x: f32, y: f32, letter: &str, color: u32, words: &str, lit: bool) {
     pad_button(canvas, x, y, letter, color, lit);
     let ink = Color::WHITE.alpha(if lit { 1.0 } else { 0.55 });
     canvas.sized(1.05, |canvas| { canvas.text_shadowed(x + 20.0, y - 13.0, Face::Body, ink, words); });
 }
 
 /// A hint with its button after its words, ending at `right`.
-fn hint_right(canvas: &mut Canvas, right: f32, y: f32, letter: &str, color: u32, words: &str, lit: bool) {
+pub(super) fn hint_right(canvas: &mut Canvas, right: f32, y: f32, letter: &str, color: u32, words: &str, lit: bool) {
     let width = canvas.measure(Face::Body, words) * 1.05;
     pad_button(canvas, right - 12.0, y, letter, color, lit);
     let ink = Color::WHITE.alpha(if lit { 1.0 } else { 0.55 });
@@ -657,6 +690,10 @@ fn content(canvas: &mut Canvas, art: &mut Art, model: &Model, vane: usize, at: f
     let cursor = state.cursors[vane].min(list.len().saturating_sub(1));
     let at_row = if vane == state.vane { state.row.value } else { cursor as f32 };
     let mut top = 112.0;
+    if vane == MARKET {
+        top = 248.0;
+        store::market_card_blade(canvas, model, Rect::new(lx + 4.0, 93.0, 392.0, 140.0), ink);
+    }
     if vane == HOME {
         top = 244.0;
         let card = Rect::new(lx + 4.0, 93.0, 392.0, 140.0);
@@ -734,6 +771,10 @@ fn content(canvas: &mut Canvas, art: &mut Art, model: &Model, vane: usize, at: f
             canvas.sized(1.1, |canvas| { canvas.text(side, y, Face::Body, ink, &line); });
             y += 33.0;
         }
+        if vane == MARKET {
+            let count = store::market_count(&model.store, Page::CHOICES[cursor.min(Page::CHOICES.len() - 1)]);
+            canvas.text(side, y + 6.0, Face::Small, ink.alpha(0.75), &count);
+        }
     }
     canvas.opacity = before;
 }
@@ -756,7 +797,7 @@ fn showcase(canvas: &mut Canvas, art: &mut Art, model: &Model, filter: Filter, g
 }
 
 /// Where the top of each blade's tab is, when it is not the open one.
-const TAB_TOPS: [f32; 5] = [160.0, 152.0, 144.0, 138.0, 150.0];
+const TAB_TOPS: [f32; 6] = [150.0, 160.0, 152.0, 144.0, 138.0, 150.0];
 const OPEN_TAB_TOP: f32 = 118.0;
 
 pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {

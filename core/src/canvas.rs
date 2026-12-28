@@ -949,6 +949,30 @@ impl<'a> Canvas<'a> {
         self.text(x, y, face, color, letter.encode_utf8(&mut [0; 4]));
     }
 
+    /// Where a line's top goes for the middle of its capitals to be at `cy`.
+    /// Its box has more above the letters than below, so centring that sits
+    /// words low.
+    pub fn top_for(&self, face: Face, cy: f32) -> f32 {
+        let font = self.assets.face(face);
+        let capital = font.glyph('H');
+        cy - (font.ascent as f32 + capital.yoff as f32 + capital.h as f32 / 2.0) * self.assets.scale(face) * self.text_scale
+    }
+
+    /// One line with the middle of its letters at `cy`, from `x`.
+    pub fn text_mid(&mut self, x: f32, cy: f32, face: Face, color: Color, text: &str) -> f32 {
+        self.text(x, self.top_for(face, cy), face, color, text)
+    }
+
+    /// The same, about `cx`.
+    pub fn text_mid_center(&mut self, cx: f32, cy: f32, face: Face, color: Color, text: &str) {
+        self.text_center(cx, self.top_for(face, cy), face, color, text);
+    }
+
+    /// The same, ending at `right`.
+    pub fn text_mid_right(&mut self, right: f32, cy: f32, face: Face, color: Color, text: &str) -> f32 {
+        self.text_right(right, self.top_for(face, cy), face, color, text)
+    }
+
     pub fn text_center(&mut self, cx: f32, y: f32, face: Face, color: Color, text: &str) {
         let width = self.measure(face, text);
         let x = cx - width / 2.0;

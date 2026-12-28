@@ -148,6 +148,8 @@ pub enum Action {
     FtpPassword,
     /// The screen for getting games.
     OpenStore,
+    /// One of the Marketplace's pages, from the theme's tab for it.
+    OpenStorePage(store::Page),
     StoreSignOut,
     /// Stops the downloads and deletes what they had got.
     StoreStop,
@@ -676,6 +678,8 @@ pub struct App<P: Platform> {
     actor: Option<Actor>,
     poll: f32,
     profile_poll: f32,
+    /// The Marketplace's tab was showing last time.
+    on_market: bool,
 }
 
 /// The title ids the store may know, each once. Homebrew carries made-up ids,
@@ -730,7 +734,7 @@ impl<P: Platform> App<P> {
         // Copies of pictures are saved by it as well as downloads.
         drive::start(platform.worker());
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
-        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
+        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false };
         app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
         app.rescan();
         app.resume_in = (app.model.store.restore(&home) > 0).then_some(RESUME_AFTER);
@@ -1227,12 +1231,47 @@ impl<P: Platform> App<P> {
         self.save();
     }
 
-    /// Opens the screen for getting games.
+    /// Opens the Marketplace: its tab, where the theme has one, or else the
+    /// screen for choosing what to get.
     fn open_store(&mut self) {
         self.model.overlays.retain(|o| !matches!(o, Overlay::Menu { .. }));
+        match self.model.config.theme {
+            ThemeKind::Nxe => nxe::show_market(&mut self.model),
+            ThemeKind::Blades => blades::show_market(&mut self.model),
+            ThemeKind::Coverflow | ThemeKind::Prism => {
+                self.ready_store();
+                self.model.overlays.push(Overlay::Store);
+            }
+        }
+    }
+
+    /// Has the Marketplace find out what there is and what is installed.
+    fn ready_store(&mut self) {
         let games = self.model.games.iter().map(|game| game.name.clone()).collect();
         self.model.store.open(self.platform.home_dir(), games, self.platform.worker());
+    }
+
+    fn open_store_page(&mut self, page: store::Page) {
+        self.ready_store();
+        self.model.store.tabbed = true;
+        self.model.store.hub = store::Page::CHOICES.iter().position(|&choice| choice == page).unwrap_or(0);
         self.model.overlays.push(Overlay::Store);
+        self.model.store.enter(page, self.platform.home_dir(), download_places(&self.platform));
+    }
+
+    /// Readies the Marketplace as its tab is come to, which shows how much
+    /// there is of each thing.
+    fn watch_market_tab(&mut self) {
+        let on = match self.model.config.theme {
+            ThemeKind::Nxe => nxe::on_market(&self.model),
+            ThemeKind::Blades => blades::on_market(&self.model),
+            ThemeKind::Coverflow | ThemeKind::Prism => false,
+        };
+        if on && !self.on_market && self.model.overlays.is_empty() {
+            self.ready_store();
+            self.model.store.tabbed = true;
+        }
+        self.on_market = on;
     }
 
     fn step_store_drive(&mut self, by: isize) {
@@ -1791,6 +1830,7 @@ impl<P: Platform> App<P> {
             }
             Action::Menu(kind) => model.overlays.push(Overlay::Menu { kind, selected: 0 }),
             Action::OpenStore => self.open_store(),
+            Action::OpenStorePage(page) => self.open_store_page(page),
             Action::StoreSignOut => {
                 archive::forget_account(&self.platform.home_dir());
                 model.store.sign_out();
@@ -2221,6 +2261,7 @@ impl<P: Platform> App<P> {
         if self.take_covers(store) {
             redraw = Redraw::Yes;
         }
+        self.watch_market_tab();
         if self.take_store() {
             redraw = Redraw::Yes;
         }
@@ -2266,7 +2307,7 @@ impl<P: Platform> App<P> {
             }
         }
 
-        let moving = nxe::step(&mut self.model, dt) | coverflow::step(&mut self.model, dt) | blades::step(&mut self.model, dt) | prism::step(&mut self.model, &mut self.art, dt) | self.model.disc_in.step(dt);
+        let moving = nxe::step(&mut self.model, dt) | coverflow::step(&mut self.model, dt) | blades::step(&mut self.model, dt) | prism::step(&mut self.model, &mut self.art, dt) | self.model.disc_in.step(dt) | self.model.store.slide.step(dt);
         if moving || self.art.is_loading() {
             redraw = Redraw::Yes;
         }

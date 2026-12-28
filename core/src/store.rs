@@ -13,6 +13,7 @@ use std::time::Instant;
 use crate::archive::{self, Account, Install, Progress, Section, Space, Title};
 use crate::discsets::Sets;
 use crate::pick::{self, Pick, Response};
+use crate::anim::Smooth;
 use crate::drive;
 use crate::homebrew::{self, Catalogue, Installed};
 use crate::queue::{self, Waiting};
@@ -255,8 +256,13 @@ pub enum Event {
 
 pub struct Store {
     pub page: Page,
+    /// The theme has the Marketplace as a tab of its own: that is where its
+    /// pages are chosen, and where B on one goes back to.
+    pub tabbed: bool,
     /// The page the hub has chosen, of [`Page::CHOICES`].
     pub hub: usize,
+    /// Where the hub's highlight is on its way there.
+    pub slide: Smooth,
     /// The Archive's list.
     pub titles: Vec<Title>,
     /// The homebrew store's, as last fetched.
@@ -310,7 +316,9 @@ impl Store {
     pub fn new(account: Option<Account>, installed: Vec<String>) -> Self {
         Self {
             page: Page::Hub,
+            tabbed: false,
             hub: 0,
+            slide: Smooth::new(0.0, 14.0),
             titles: Vec::new(),
             brew: Vec::new(),
             brew_installed: Vec::new(),
@@ -531,6 +539,7 @@ impl Store {
         self.pick = None;
         self.form = None;
         self.page = Page::Hub;
+        self.tabbed = false;
         self.checked = archive::installed_later(home, games, worker);
         if matches!(self.listing, Listing::Idle | Listing::Failed) {
             self.listed = archive::catalogue_later(worker);
@@ -557,6 +566,7 @@ impl Store {
     pub fn turn_to(&mut self, page: Page) {
         if let Some(at) = Page::CHOICES.iter().position(|&choice| choice == page) {
             self.hub = at;
+            self.slide.set(at as f32);
         }
         self.page = page;
         self.query.clear();
@@ -953,6 +963,7 @@ impl Store {
                 Button::Left | Button::Up | Button::Lb | Button::Right | Button::Down | Button::Rb => {
                     let by = if matches!(button, Button::Left | Button::Up | Button::Lb) { Page::CHOICES.len() - 1 } else { 1 };
                     self.hub = (self.hub + by) % Page::CHOICES.len();
+                    self.slide.target = self.hub as f32;
                     Ask::Moved
                 }
                 Button::A => Ask::Enter(Page::CHOICES[self.hub]),
@@ -992,7 +1003,7 @@ impl Store {
             Button::Back if stoppable => Ask::StopAll,
             Button::B => {
                 self.turn_to(Page::Hub);
-                Ask::Moved
+                if self.tabbed { Ask::Close } else { Ask::Moved }
             }
             _ => Ask::Nothing,
         }
@@ -1110,6 +1121,11 @@ mod tests {
         store.press(Button::Left);
         assert_eq!(store.press(Button::A), Ask::Enter(Page::Homebrew));
         assert_eq!(store.press(Button::B), Ask::Close);
+        // Where the pages are chosen on a tab, B on one goes back to it.
+        store.tabbed = true;
+        store.turn_to(Page::Games);
+        assert_eq!(store.press(Button::B), Ask::Close);
+        store.tabbed = false;
         store.turn_to(Page::Dlc);
         // The add-ons alone.
         assert_eq!(store.shown.len(), 5);

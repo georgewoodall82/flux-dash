@@ -75,7 +75,21 @@ pub fn category_icon(category: Category) -> Icon {
 /// Splits `text` into at most `lines` lines no wider than `width`.
 pub fn wrap(canvas: &Canvas, face: Face, text: &str, width: f32, lines: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for word in text.split_whitespace() {
+    // A word too long for any line, such as a web address, is cut into pieces
+    // that fit one.
+    let words = text.split_whitespace().flat_map(|mut word| {
+        let mut pieces = Vec::new();
+        while canvas.measure(face, word) > width {
+            let mut ends = word.char_indices().map(|(at, c)| at + c.len_utf8());
+            let first = ends.next().unwrap_or(word.len());
+            let cut = ends.take_while(|&at| canvas.measure(face, &word[..at]) <= width).last().unwrap_or(first);
+            pieces.push(&word[..cut]);
+            word = &word[cut..];
+        }
+        pieces.push(word);
+        pieces.into_iter().filter(|piece| !piece.is_empty())
+    });
+    for word in words {
         let joined = out.last().map(|line| format!("{line} {word}"));
         match joined {
             Some(joined) if canvas.measure(face, &joined) <= width => *out.last_mut().expect("a line") = joined,
@@ -593,9 +607,7 @@ const LIGHT: Skin = Skin { ink: Color::rgb(0x2b3138), dim: Color::rgb(0x6d757f),
 const DARK: Skin = Skin { ink: Color::rgb(0xf2f4f8), dim: Color::rgb(0x9aa1ad), well: Color::rgb(0x262a33), dark: true };
 
 fn skin(model: &Model) -> Skin {
-    // Get Games is dark under every theme, and so is what opens over it.
-    let store = model.overlays.iter().any(|o| matches!(o, Overlay::Store));
-    if store || model.config.theme == ThemeKind::Prism { DARK } else { LIGHT }
+    if model.config.theme == ThemeKind::Prism { DARK } else { LIGHT }
 }
 
 /// The frame of a dialog: shadow, body and title band.
@@ -1094,7 +1106,7 @@ pub fn draw_overlays(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         canvas.shadow(rect.offset(0.0, 6.0), 24.0, 18.0, 0.45);
         canvas.round_rect(rect, 24.0, Color::rgb(0x262b31).alpha(0.96));
         canvas.icon(Icon::Info, rect.x + 30.0, rect.cy(), 24.0, Color::WHITE);
-        canvas.text(rect.x + 54.0, rect.y + 9.0, Face::Body, Color::WHITE, message);
+        canvas.text_mid(rect.x + 54.0, rect.cy(), Face::Body, Color::WHITE, message);
         canvas.opacity = 1.0;
     }
 }

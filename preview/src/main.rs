@@ -261,6 +261,9 @@ fn main() {
     // `FLUX_PREVIEW_ONLY=store` pictures the screen for getting games.
     if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "store") {
         preview.settle();
+        // The blades list the pages down the screen; left and right are
+        // for the blades themselves.
+        let (next, last) = if preview.app.model.config.theme == flux_core::config::ThemeKind::Blades { (pad::DOWN, pad::UP) } else { (pad::RIGHT, pad::LEFT) };
         // Start, down to "Marketplace", open it.
         preview.press(&[pad::START]);
         preview.shot("store-menu");
@@ -272,14 +275,14 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         preview.shot("store-hub");
-        preview.press(&[pad::RIGHT]);
+        preview.press(&[next]);
         preview.shot("store-hub-dlc");
         preview.press(&[pad::A]);
         preview.shot("store-dlc");
         preview.press(&[pad::A]);
         preview.shot("store-dlc-offer");
         // Back to the hub, and on to the homebrew, which is fetched.
-        preview.press(&[pad::B, pad::B, pad::RIGHT, pad::A]);
+        preview.press(&[pad::B, pad::B, next, pad::A]);
         preview.shot("store-brew-loading");
         while preview.app.model.store.checking() {
             preview.frame(0);
@@ -298,7 +301,7 @@ fn main() {
         preview.press(&[pad::B, pad::RIGHT, pad::RIGHT, pad::RIGHT]);
         preview.shot("store-brew-tab");
         // And the games, from the hub.
-        preview.press(&[pad::B, pad::LEFT, pad::LEFT, pad::A]);
+        preview.press(&[pad::B, last, last, pad::A]);
         preview.shot("store-list");
         preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN]);
         preview.shot("store-scrolled");

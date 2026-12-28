@@ -43,7 +43,8 @@ In `core/src/`:
 | `pick.rs` | The window that asks which release and discs to get |
 | `queue.rs` | The downloads not finished, kept in `download-queue.txt` to carry on with |
 | `homebrew.rs` | ConsoleMods' homebrew lists, install (`xbox360-7z`) and updates |
-| `store.rs`, `theme/store.rs` | The Marketplace (hub, Games, DLC, Homebrew): its state and its drawing |
+| `store.rs`, `theme/store.rs` | The Marketplace (hub, Games, DLC, Homebrew): its state, and what every theme draws of it |
+| `theme/store/{nxe,blades,modern}.rs` | Its look in each theme (`modern` is Prism and Coverflow) |
 | `parallel.rs` | One file over several connections, written in order, so a `.part` is always the start of the file |
 | `drive.rs` | The one thread that writes what is downloaded, and reading it from memory meanwhile |
 | `iso.rs` | Installing a downloaded disc image as Games on Demand or a folder (`xbox360-god`) |
@@ -179,10 +180,30 @@ the CPU driver.
 - While a download runs, `boot.log` says every 10 s how fast it is going, how
   long decrypting and writing took, and how many slow parts were asked for a
   second time. Read that before changing anything for speed.
-- Converting a disc ran at 10 to 13 MB/s on the console with unpacking and
-  writing on the two threads of one core. The writing thread is now on another,
-  and `boot.log` says every 10 s where each thread's time went; not yet
-  measured since.
+- Converting a disc on the console: the zip is read, unpacked and written back
+  to the same drive, and reading 128 KB at a time between the writes spent most
+  of it seeking (9 to 15 MB/s). It is now read ahead in 4 MB blocks on a thread
+  of its own, parts are written 4 MB at a time, and content is copied in 4 MB
+  steps; not yet measured on the console. `boot.log` says every 10 s where each
+  step's time goes. If unzipping is most of it, that is `miniz_oxide` on one
+  hardware thread.
+- A disc sold as installing (`Install::adds`) is not converted. A disc's file
+  list comes too late in the image to pick files out as they stream past (GTA V
+  keeps some of its folders' lists at 8.3 GB of 8.4), so `iso::Segments` writes
+  the partition with a new file wherever a sector starts with `LIVE`, `PIRS` or
+  `CON `. Each content package is then a file of its own, shortened to its
+  length and renamed into place; anything else is copied. A disc that proves to
+  be a game as well is unzipped a second time and converted. Converting GTA V's
+  first disc and copying it out took ten minutes and nine; the new way has not
+  run on the console.
+- A disc taken as a package from its first byte is converted while it
+  downloads (`fetch_and_convert`): what is written to the zip is also sent to
+  `iso::Live`, and `xbox360_zip::follow` unpacks it. The zip is still kept, and
+  checked against its own list at the end; if following fails, the disc is
+  converted from the drive as before, which is also what a resumed download
+  does. `boot.log` then says "waiting for the download" in place of "reading
+  the zip": if that is near nothing, the converting is holding the download up.
+  Not yet run on the console.
 - Stopping deletes all a download has on the drive. A download that fails, or
   is cut off by the power, is kept to carry on from.
 - The whole file waits on the next chunk, so one slow connection can stop a

@@ -12,26 +12,30 @@ use crate::canvas::{Canvas, Color, Rect};
 use crate::config::{BoxStyle, GameList, ThemeKind};
 use crate::input::Button;
 use crate::library::Category;
-use crate::theme::{self, Key, Palette, coverflow, listing, shelf};
+use crate::store::Page;
+use crate::theme::{self, Key, Palette, coverflow, listing, shelf, store};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
     Settings,
     Files,
+    Marketplace,
     MyXbox,
 }
 
 /// From the top of the list down; My Xbox is at the bottom, as on the
 /// console.
-const SECTIONS: [Section; 3] = [Section::Settings, Section::Files, Section::MyXbox];
+const SECTIONS: [Section; 4] = [Section::Settings, Section::Files, Section::Marketplace, Section::MyXbox];
 const SETTINGS: usize = 0;
-const HOME: usize = 2;
+const MARKET: usize = 2;
+const HOME: usize = 3;
 
 impl Section {
     fn name(self) -> &'static str {
         match self {
             Self::Settings => "System Settings",
             Self::Files => "Files",
+            Self::Marketplace => "Marketplace",
             Self::MyXbox => "My Xbox",
         }
     }
@@ -45,6 +49,8 @@ enum Card {
     /// Opens the row of one library.
     Library(Filter),
     Profile,
+    /// One of the Marketplace's pages.
+    Store(Page),
     /// Goes to another section.
     Section { label: &'static str, icon: Icon, section: usize },
 }
@@ -81,6 +87,7 @@ fn cards(model: &Model, section: Section) -> Vec<Card> {
                 Card::Section { label: "System Settings", icon: Icon::Gear, section: SETTINGS },
             ]
         }
+        Section::Marketplace => Page::CHOICES.into_iter().map(Card::Store).collect(),
         Section::Files => {
             let mut cards = vec![action(Icon::Folder, "File Manager", "All drives", Action::Files(None))];
             cards.extend(model.volumes.iter().map(|v| {
@@ -255,6 +262,7 @@ pub fn press(model: &mut Model, button: Button) -> Option<Action> {
                 Card::Game(index) => Some(Action::Launch(index)),
                 Card::Disc(_) => Some(Action::PlayDisc),
                 Card::Action { action, .. } => Some(action),
+                Card::Store(page) => Some(Action::OpenStorePage(page)),
                 Card::Library(filter) => {
                     state.open(filter);
                     None
@@ -294,6 +302,18 @@ pub fn step(model: &mut Model, dt: f32) -> bool {
     state.pos.step(dt) | state.vpos.step(dt) | state.depth.step(dt)
 }
 
+/// Goes to the Marketplace's channel.
+pub fn show_market(model: &mut Model) {
+    if model.nxe.open.is_some() {
+        model.nxe.close();
+    }
+    model.nxe.go_to(MARKET);
+}
+
+pub fn on_market(model: &Model) -> bool {
+    model.nxe.section == MARKET && model.nxe.open.is_none()
+}
+
 /// Whether the profile card, and so the avatar, is on the screen.
 pub fn shows_avatar(model: &Model) -> bool {
     let state = &model.nxe;
@@ -317,13 +337,13 @@ const LINE_CY: f32 = 392.0;
 /// Its reflection is faint, for the name is written over it.
 const LINE_SHINE: f32 = 0.16;
 /// Left edge of the selected card.
-const ROW_X: f32 = 96.0;
+pub(super) const ROW_X: f32 = 96.0;
 /// The height on screen that the row recedes towards.
-const VANISH_Y: f32 = 379.0;
-const CARD_W: f32 = 420.0;
+pub(super) const VANISH_Y: f32 = 379.0;
+pub(super) const CARD_W: f32 = 420.0;
 const COVER_W: f32 = (CARD_ABOVE + CARD_BELOW) / theme::CASE_HEIGHT;
-const CARD_ABOVE: f32 = 130.0;
-const CARD_BELOW: f32 = 188.0;
+pub(super) const CARD_ABOVE: f32 = 130.0;
+pub(super) const CARD_BELOW: f32 = 188.0;
 /// Width of a card picture on a selected card.
 const ART_W: f32 = 262.0;
 /// How far below the vanishing line the avatar's feet are, on a selected card.
@@ -338,7 +358,7 @@ const INK: Color = Color::rgb(0x45494d);
 
 /// Where the card `k` places after the selected one stands, for cards
 /// `width` wide when selected: its rectangle, size and opacity.
-fn place(k: f32, width: f32) -> (Rect, f32, f32) {
+pub(super) fn place(k: f32, width: f32) -> (Rect, f32, f32) {
     let (s, x, alpha) = if k < 0.0 {
         (1.0, ROW_X + k * (width + 40.0), (1.0 + k * 1.2).max(0.0))
     } else {
@@ -430,18 +450,36 @@ fn soften_horizon(canvas: &mut Canvas) {
     canvas.mesh(&rows);
 }
 
+/// The wall's colours from top to bottom, each row spread across the screen.
+pub(super) type Wall = [[u32; 5]; 7];
+
+pub(super) const GREEN_WALL: Wall = [
+    [0x223514, 0x40681c, 0x567824, 0x475b32, 0x2f352e],
+    [0x3b5a17, 0x6a9426, 0x70943c, 0x62775a, 0x434d43],
+    [0x5f8325, 0x7ca752, 0x88a572, 0x7f957e, 0x67795f],
+    [0x6f9542, 0x93b86c, 0xa4bc9a, 0x93a893, 0x8c9f6b],
+    [0x86a86c, 0xb0cb90, 0xc4d8bc, 0xb4c4b0, 0xa6bb74],
+    [0xc8e6dc, 0xd8eadc, 0xe4f2dc, 0xd4e2c8, 0xb8d07c],
+    [0xe4f7f8, 0xd8e8dc, 0xc8d8c4, 0xa8b89c, 0x8aa050],
+];
+
 fn background(canvas: &mut Canvas, accent: Option<Palette>) {
+    room(canvas, &GREEN_WALL, accent);
+}
+
+/// The wall and floor the row stands on.
+pub(super) fn room(canvas: &mut Canvas, wall: &Wall, accent: Option<Palette>) {
     // The wall, lightening to a band of light where it meets the floor.
     surface(
         canvas,
         &[
-            (|_| 0.0, [0x223514, 0x40681c, 0x567824, 0x475b32, 0x2f352e]),
-            (|_| 90.0, [0x3b5a17, 0x6a9426, 0x70943c, 0x62775a, 0x434d43]),
-            (|_| 180.0, [0x5f8325, 0x7ca752, 0x88a572, 0x7f957e, 0x67795f]),
-            (|_| 250.0, [0x6f9542, 0x93b86c, 0xa4bc9a, 0x93a893, 0x8c9f6b]),
-            (|x| floor_edge(x) - 80.0, [0x86a86c, 0xb0cb90, 0xc4d8bc, 0xb4c4b0, 0xa6bb74]),
-            (|x| floor_edge(x) - 22.0, [0xc8e6dc, 0xd8eadc, 0xe4f2dc, 0xd4e2c8, 0xb8d07c]),
-            (floor_edge, [0xe4f7f8, 0xd8e8dc, 0xc8d8c4, 0xa8b89c, 0x8aa050]),
+            (|_| 0.0, wall[0]),
+            (|_| 90.0, wall[1]),
+            (|_| 180.0, wall[2]),
+            (|_| 250.0, wall[3]),
+            (|x| floor_edge(x) - 80.0, wall[4]),
+            (|x| floor_edge(x) - 22.0, wall[5]),
+            (floor_edge, wall[6]),
         ],
         accent,
     );
@@ -586,7 +624,7 @@ fn art_name(card: &Card) -> Option<&'static str> {
             Action::Rescan => "XlinkKai",
             _ => return None,
         },
-        Card::Game(_) | Card::Disc(_) => return None,
+        Card::Game(_) | Card::Disc(_) | Card::Store(_) => return None,
     })
 }
 
@@ -677,7 +715,7 @@ fn action_card(canvas: &mut Canvas, art: &mut Art, model: &Model, card: &Card, r
             let name = canvas.fit(Face::Body, &game.name, (rect.w - 36.0 * s) / (1.22 * s));
             label(canvas, rect, s, &name, "In the disc drive");
         }
-        Card::Game(_) => {}
+        Card::Game(_) | Card::Store(_) => {}
     }
 }
 
@@ -689,7 +727,7 @@ fn card_name<'a>(model: &'a Model, card: &'a Card) -> &'a str {
         Card::Section { label, .. } => label,
         Card::Profile => model.profile.as_ref().map_or("Sign In", |_| ""),
         Card::Disc(index) => &model.games[*index].name,
-        Card::Game(_) => "",
+        Card::Game(_) | Card::Store(_) => "",
     }
 }
 
@@ -786,6 +824,7 @@ fn row(canvas: &mut Canvas, art: &mut Art, model: &Model, cards: &[Card], pos: f
                 }
                 canvas.card = None;
             }
+            Card::Store(page) => store::market_card(canvas, &model.store, rect, s, axis, *page),
             card => {
                 let accent = accent(model);
                 canvas.mirrored(axis, 76.0 * s, 0.24, |canvas| {
@@ -854,6 +893,11 @@ fn row_caption(canvas: &mut Canvas, model: &Model, cards: &[Card], offset: [f32;
         canvas.text_shadowed(x, y, Face::Heading, Color::WHITE, &name);
         y += 34.0;
     }
+    // How much of it there is, on the Marketplace.
+    let count = match cards.get(cursor) {
+        Some(Card::Store(page)) => format!("{count}  ·  {}", store::market_count(&model.store, *page)),
+        _ => count,
+    };
     canvas.sized(1.12, |canvas| {
         canvas.text(x, y, Face::Small, INK, &count);
     });
@@ -894,7 +938,7 @@ fn section_names(canvas: &mut Canvas, model: &Model, at: f32) {
 }
 
 /// Gamertag, score and picture in the top corner, over the clock.
-fn gamer_card(canvas: &mut Canvas, model: &Model, gamerpic: Option<TextureId>) {
+pub(super) fn gamer_card(canvas: &mut Canvas, model: &Model, gamerpic: Option<TextureId>) {
     let picture = Rect::new(1119.0, 66.0, 62.0, 62.0);
     canvas.shadow(picture.offset(0.0, 2.0), 3.0, 10.0, 0.35);
     canvas.round_gradient(picture, 3.0, Color::rgb(0xb9c2c8), Color::rgb(0x586066));
@@ -923,6 +967,14 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
     let state = &model.nxe;
     let accent = accent(model);
     background(canvas, accent);
+    // The Marketplace's channel has walls of its own, which come up as it
+    // does.
+    let near = (1.0 - (state.vpos.value - MARKET as f32).abs()) * (1.0 - state.depth.value);
+    if near > 0.0 {
+        canvas.opacity = near.min(1.0);
+        store::market_room(canvas, model);
+        canvas.opacity = 1.0;
+    }
 
     let depth = state.depth.value;
     let pos = state.pos.value;

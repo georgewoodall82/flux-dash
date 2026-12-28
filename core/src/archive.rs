@@ -187,7 +187,9 @@ impl Title {
         self.zip_pieces(&scratch).remove();
         if self.kind == Kind::Image {
             iso::forget(&scratch, &stem);
-            let _ = fs::remove_dir_all(scratch.join(format!("{stem}.god")));
+            for folder in iso::working(&scratch, &stem) {
+                let _ = fs::remove_dir_all(folder);
+            }
         } else {
             let _ = fs::remove_file(scratch.join(format!("{stem}.zip")));
             let _ = fs::remove_file(scratch.join(format!("{stem}.unpacked")));
@@ -630,8 +632,53 @@ fn refusal(status: u16) -> String {
     }
 }
 
+/// Parts of a download that may wait to be converted: past that, downloading
+/// waits for the converting.
+const FED: usize = 32;
+
+/// Where a download passes what comes of it, to be converted as it does.
+type Feed = Option<mpsc::SyncSender<Option<Vec<u8>>>>;
+
+/// The file a download goes to, what is written also going to its `feed`.
+struct Fed<'a> {
+    file: BufWriter<pieces::Writer>,
+    feed: &'a mut Feed,
+}
+
+impl<'a> Fed<'a> {
+    fn new(pieces: &Pieces, feed: &'a mut Feed) -> Fed<'a> {
+        // With a converter writing to the same drive, it moves between the two
+        // less often for being given more at a time.
+        let held = if feed.is_some() { 4 << 20 } else { 0 };
+        Fed { file: BufWriter::with_capacity(held, pieces.append()), feed }
+    }
+
+    /// Sees that all of it is on the drive.
+    fn sync(&mut self) -> io::Result<()> {
+        self.file.flush()?;
+        self.file.get_mut().sync()
+    }
+}
+
+impl Write for Fed<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let taken = self.file.write(bytes)?;
+        // A converter that has given up is not waited for.
+        if let Some(feed) = self.feed
+            && feed.send(Some(bytes[..taken].to_vec())).is_err()
+        {
+            *self.feed = None;
+        }
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn download(origin: &str, title: &Title, credentials: &Credentials, pieces: &Pieces, plan: parallel::Plan, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<(), String> {
+fn download(origin: &str, title: &Title, credentials: &Credentials, pieces: &Pieces, plan: parallel::Plan, places: &[fn()], stop: &AtomicBool, feed: &mut Feed, send: &Sender<Progress>) -> Result<(), String> {
     let url = format!("{origin}/download/{ITEM}{}/{}", title.item, http::encode(&title.file));
     let mut have = pieces.length();
     if have > title.size {
@@ -641,7 +688,7 @@ fn download(origin: &str, title: &Title, credentials: &Credentials, pieces: &Pie
     let total = title.size;
     // What is left of a small file goes over one connection.
     if total - have > plan.chunk {
-        let mut file = pieces.append();
+        let mut file = Fed::new(pieces, feed);
         let _ = send.send(Progress::Downloading { done: have, total });
         let (mut told, mut when) = (have, Instant::now());
         let fetched = parallel::fetch(&url, credentials, have, total, plan, places, stop, &mut |chunk| file.write_all(chunk), &mut |done| {
@@ -675,9 +722,13 @@ fn download(origin: &str, title: &Title, credentials: &Credentials, pieces: &Pie
         have = 0;
     }
     if have == 0 {
+        // What a converter was given is coming again: that is off.
+        if pieces.length() > 0 {
+            *feed = None;
+        }
         pieces.remove();
     }
-    let mut file = pieces.append();
+    let mut file = Fed::new(pieces, feed);
     let mut done = have;
     let mut when = Instant::now();
     let _ = send.send(Progress::Downloading { done, total });
@@ -765,13 +816,17 @@ fn attempt(origin: &str, title: &Title, root: &Path, extract: bool, install: &In
         // Written out for a folder already, the zip is not needed again.
         let unpacked = extract && iso::unpacked(&scratch, &stem);
         if !unpacked && pieces.length() != title.size {
-            download(origin, title, credentials, &pieces, PLAN, connections(places), stop, send)?;
+            // A package can be made of a disc as it comes, from its start.
+            if !extract && pieces.length() == 0 {
+                return fetch_and_convert(origin, title, root, &scratch, &stem, &pieces, install, credentials, places, stop, send);
+            }
+            download(origin, title, credentials, &pieces, PLAN, connections(places), stop, &mut None, send)?;
         }
         return install_image(install, root, &scratch, &stem, &pieces, extract, places, stop, send);
     }
     let zip = scratch.join(format!("{stem}.zip"));
     if !zip.is_file() {
-        download(origin, title, credentials, &pieces, PLAN, connections(places), stop, send)?;
+        download(origin, title, credentials, &pieces, PLAN, connections(places), stop, &mut None, send)?;
         fs::rename(scratch.join(format!("{stem}.part")), &zip).map_err(io_text)?;
     }
     let _ = send.send(Progress::Unpacking { done: 0, total: title.size });
@@ -788,7 +843,7 @@ fn connections(places: &[fn()]) -> &[fn()] {
 /// Makes a game of the downloaded disc image, and lets the download go.
 #[allow(clippy::too_many_arguments)]
 fn install_image(install: &Install, root: &Path, scratch: &Path, stem: &str, zip: &Pieces, extract: bool, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
-    let job = iso::Job { zip, root, scratch, stem, name: &install.name, disk: install.disk, what: install.what, adds: install.adds, stop, place: places.get(2).copied() };
+    let job = iso::Job { zip, root, scratch, stem, name: &install.name, disk: install.disk, what: install.what, adds: install.adds, stop, place: places.get(2).copied(), read_place: places.get(1).copied() };
     let placed = if extract {
         iso::to_folder(
             &job,
@@ -796,13 +851,75 @@ fn install_image(install: &Install, root: &Path, scratch: &Path, stem: &str, zip
             &mut |done, total| drop(send.send(Progress::Extracting { done, total })),
         )?
     } else {
-        iso::to_package(&job, true, &mut |done, total| drop(send.send(Progress::Converting { done, total })), &mut |done, total| drop(send.send(Progress::Extracting { done, total })))?
+        convert(&job, None, send)?
     };
+    Ok(finished(placed, zip, send))
+}
+
+/// Makes a package of the disc of `job`, from the zip as it comes if `live`
+/// gives it, saying how far it is.
+fn convert(job: &iso::Job, live: Option<iso::Live>, send: &Sender<Progress>) -> Result<iso::Installed, String> {
+    // A disc that installs is unpacked, not converted.
+    let adds = job.adds;
+    let told = &mut |done, total| drop(send.send(if adds { Progress::Unpacking { done, total } } else { Progress::Converting { done, total } }));
+    let copying = &mut |done, total| drop(send.send(Progress::Extracting { done, total }));
+    match live {
+        Some(live) => iso::to_package_live(job, live, true, told, copying),
+        None => iso::to_package(job, true, told, copying),
+    }
+}
+
+/// Lets go of the download of a disc now installed, and gives where it went.
+fn finished(placed: iso::Installed, zip: &Pieces, send: &Sender<Progress>) -> PathBuf {
     zip.remove();
     if placed.run_once {
         let _ = send.send(Progress::Note(iso::RUN_ONCE));
     }
-    Ok(placed.path)
+    placed.path
+}
+
+/// Downloads a disc and makes a package of it at the same time, so that the
+/// converting takes little time of its own. The zip is kept on the drive all
+/// the same: if the converting fails, or the zip cannot be followed, it is
+/// done again from there.
+#[allow(clippy::too_many_arguments)]
+fn fetch_and_convert(origin: &str, title: &Title, root: &Path, scratch: &Path, stem: &str, zip: &Pieces, install: &Install, credentials: &Credentials, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
+    let (feed, chunks) = mpsc::sync_channel(FED);
+    let fetched = Arc::new(AtomicBool::new(false));
+    let live = iso::Live::new(chunks, fetched.clone());
+    // The disc is unpacked on the processor that otherwise writes it, away from
+    // the connections' decrypting, and written beside them.
+    let job = iso::Job { zip, root, scratch, stem, name: &install.name, disk: install.disk, what: install.what, adds: install.adds, stop, place: places.first().copied(), read_place: places.get(1).copied() };
+    let (unpacking, told) = (places.get(2).copied(), send.clone());
+    std::thread::scope(|scope| {
+        let job = &job;
+        let converter = std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, move || {
+            if let Some(place) = unpacking {
+                place();
+            }
+            convert(job, Some(live), &told)
+        });
+        let mut feed = Some(feed);
+        let downloaded = download(origin, title, credentials, zip, PLAN, connections(places), stop, &mut feed, send);
+        if downloaded.is_ok() {
+            fetched.store(true, Ordering::Relaxed);
+            if let Some(feed) = &feed {
+                let _ = feed.send(None);
+            }
+        }
+        drop(feed);
+        let converted = converter.map_err(|_| "A thread could not be started".to_string()).and_then(|thread| thread.join().map_err(|_| "Converting the disc failed".to_string())?);
+        downloaded?;
+        match converted {
+            Ok(placed) => Ok(finished(placed, zip, send)),
+            // All of it is there to be converted the usual way.
+            Err(why) if !stop.load(Ordering::Relaxed) && zip.length() == title.size => {
+                http::remember(&format!("archive: not converted as it came ({why}): converting it now"));
+                install_image(install, root, scratch, stem, zip, false, places, stop, send)
+            }
+            Err(why) => Err(why),
+        }
+    })
 }
 
 /// Downloads `title` to `root`, a drive, on a thread of its own, saying how it
@@ -1095,7 +1212,7 @@ digital_part7\t70\tZeta Update (World) (Title Update).zip
         let pieces = Pieces::whole(part.clone());
         let (send, _progress) = mpsc::channel();
         let plan = parallel::Plan { connections: 2, chunk: 10_000, window: 4, patience: Duration::from_secs(3) };
-        download(&origin, &title, &Credentials::default(), &pieces, plan, &[], &AtomicBool::new(false), &send).unwrap();
+        download(&origin, &title, &Credentials::default(), &pieces, plan, &[], &AtomicBool::new(false), &mut None, &send).unwrap();
         assert_eq!(fs::read(&part).unwrap(), body);
         assert_eq!(asked.lock().unwrap().last().unwrap(), "None");
         let _ = fs::remove_dir_all(dir);
@@ -1185,6 +1302,69 @@ digital_part7\t70\tZeta Update (World) (Title Update).zip
         // No server is there: it is stopped before one is needed, or fails.
         assert_eq!(run("http://127.0.0.1:9", &title, &root, false, &Install::default(), &Credentials::default(), &[], &stop, &send).unwrap_err(), STOPPED);
         assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn converts_a_disc_as_it_downloads() {
+        let root = std::env::temp_dir().join(format!("flux-archive-live-{}", std::process::id()));
+        let (partition, _) = crate::iso::tests::disc(3_000_000);
+        let title = |zip: &[u8]| Title { file: "Some Disc (USA).zip".into(), name: "Some Disc (USA)".into(), kind: Kind::Image, item: "s_part1".into(), size: zip.len() as u64, game: None, brew: None };
+        let package = root.join("Content/0000000000000000/4D5307E6/00007000/1234ABCD");
+        let mut parts = Vec::new();
+        // Deflated, as the archive's are, it is followed; stored, it cannot
+        // be, and is converted from the drive once it is all there.
+        for (zip, followed) in [(crate::iso::tests::deflated_zip(&partition), true), (zip_of(b"Game.iso", &partition), false)] {
+            let _ = fs::remove_dir_all(&root);
+            let (origin, _) = serve(zip.clone());
+            let title = title(&zip);
+            let (send, progress) = mpsc::channel();
+            let install = Install { name: title.plain_name(), ..Install::default() };
+            let placed = run(&origin, &title, &root, false, &install, &Credentials::default(), &[], &AtomicBool::new(false), &send).unwrap();
+            assert_eq!(placed, package);
+            assert_eq!(fs::read_dir(root.join(SCRATCH)).unwrap().count(), 0, "followed: {followed}");
+            parts.push(fs::read(package.with_file_name("1234ABCD.data").join("Data0000")).unwrap());
+            drop(send);
+            assert!(progress.try_iter().any(|p| matches!(p, Progress::Downloading { done, total } if done == total)));
+        }
+        assert!(parts[0] == parts[1]);
+
+        // A zip that does not hold what it says is not installed.
+        let _ = fs::remove_dir_all(&root);
+        let mut zip = crate::iso::tests::deflated_zip(&partition);
+        let middle = zip.len() - 100_000;
+        zip[middle] ^= 1;
+        let (origin, _) = serve(zip.clone());
+        let (send, _progress) = mpsc::channel();
+        let why = run(&origin, &title(&zip), &root, false, &Install::default(), &Credentials::default(), &[], &AtomicBool::new(false), &send).unwrap_err();
+        assert!(why.contains("checksum"), "{why}");
+        assert!(!root.join("Content").exists());
+
+        // An install disc's content goes to its place in the same way.
+        let _ = fs::remove_dir_all(&root);
+        let (partition, pack) = crate::iso::tests::installing_disc(2_000_000);
+        let zip = crate::iso::tests::deflated_zip(&partition);
+        let (origin, _) = serve(zip.clone());
+        let install = Install { name: "Some Disc".to_string(), adds: true, ..Install::default() };
+        let (send, _progress) = mpsc::channel();
+        let placed = run(&origin, &title(&zip), &root, false, &install, &Credentials::default(), &[], &AtomicBool::new(false), &send).unwrap();
+        assert!(fs::read(placed).unwrap() == pack);
+        assert_eq!(fs::read_dir(root.join(SCRATCH)).unwrap().count(), 0);
+
+        // Cut off, what came is kept and nothing is installed.
+        let _ = fs::remove_dir_all(&root);
+        let (origin, _) = serve(zip[..zip.len() / 2].to_vec());
+        let (send, _progress) = mpsc::channel();
+        assert!(run(&origin, &title(&zip), &root, false, &install, &Credentials::default(), &[], &AtomicBool::new(false), &send).is_err());
+        assert!(!root.join("Content").exists());
+        assert_eq!(title(&zip).on_drive(&root), zip.len() as u64 / 2);
+        assert!(!iso::working(&root.join(SCRATCH), &short_name(&title(&zip).file)).iter().any(|folder| folder.exists()));
+
+        // Stopped, nothing is left at all.
+        let _ = fs::remove_dir_all(&root);
+        let (send, _progress) = mpsc::channel();
+        assert_eq!(run(&origin, &title(&zip), &root, false, &install, &Credentials::default(), &[], &AtomicBool::new(true), &send).unwrap_err(), STOPPED);
+        assert_eq!(fs::read_dir(root.join(SCRATCH)).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&root);
     }
 

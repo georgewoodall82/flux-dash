@@ -170,8 +170,8 @@ The last four go round: past the last game comes the first again.
 
 ## The NXE theme
 
-Three sections, stacked as on the console: **My Xbox** at the bottom, with
-**Files** and **System Settings** above it. My Xbox holds cards for the tray,
+Four sections, stacked as on the console: **My Xbox** at the bottom, with
+**Marketplace**, **Files** and **System Settings** above it. My Xbox holds cards for the tray,
 your profile, each game library (Xbox 360, Arcade, Originals, Homebrew,
 Emulators, Favourites, Recently Played), the disc, the file manager, Coverflow
 and settings. A opens a library; B returns.
@@ -183,10 +183,11 @@ signed in, or for a profile without one, a blank figure stands there.
 ## Blades
 
 A third theme, made to look like the console's first dashboard: a bowed strip
-with a tab to each of Home, Games, Apps, Files and System, stacked at the sides
-of a coloured panel. Left and right slide the strips across one another, up and
+with a tab to each of Marketplace, Home, Games, Apps, Files and System, stacked
+at the sides of a coloured panel. It starts on Home. Left and right slide the strips across one another, up and
 down choose from the open one, and A opens it; a library of games opens inside
-the panel. Each blade has its own colour (blue, green, orange, purple, slate);
+the panel. Each blade has its own colour (orange, blue, green, orange, purple,
+slate);
 choosing a colour under Appearance paints every blade with it.
 
 ## Prism
@@ -274,8 +275,10 @@ same way. `boot.log` lists what was found.
 
 ## Marketplace
 
-Start, then **Marketplace**, offers three pages. B goes back from a page to the
-three.
+The Marketplace has three pages. In NXE it is the channel above My Xbox, one
+press up, and in Blades the orange blade left of Home; in Prism and Coverflow,
+Start then **Marketplace** offers the three. B goes back from a page to them.
+(Start then Marketplace goes to the tab in NXE and Blades.)
 
 | Page | What is on it | From |
 | --- | --- | --- |
@@ -283,9 +286,18 @@ three.
 | DLC | Add-ons and title updates | The Internet Archive |
 | Homebrew | Emulators, apps, homebrew games, dashboards and plugins | [ConsoleMods.org](https://consolemods.org) |
 
-The screen fills the television, dark in your theme's colour. The list is on the
-left, more about the chosen title on the right, and the download under way along
-the bottom.
+The Marketplace looks like the theme you use:
+
+| Theme | The Marketplace |
+| --- | --- |
+| NXE | A channel of cards in an orange room, then dark slates with a green line on your choice |
+| Blades | A blade of its own, then orange pages with ruled lists |
+| Prism | Large names on a dark screen, your choice in white |
+| Coverflow | As Prism, in its purple, over its floor |
+
+A colour chosen under Appearance repaints it too. In every theme the list is on
+the left, more about the chosen title on the right, and the download under way
+along the bottom.
 
 ### Games and DLC
 
@@ -356,7 +368,12 @@ The window has:
 | Extras (soundtracks, making-of discs) | Listed, but not ticked |
 
 A disc is 6 to 8 GB to download and about as much installed. Several discs
-wait in line and install one at a time.
+wait in line and install one at a time. An install disc is not converted: what
+it installs is written straight from the download to where it goes.
+
+As Games on Demand, a disc is converted while it downloads, so there is little
+left to wait for once it has. A download carried on after an interruption is
+converted afterwards.
 
 The two ways of installing are:
 
@@ -371,7 +388,7 @@ The two ways of installing are:
 Flux wants room for a disc's download and its installed copy at once (about
 15 GB free, or 17 GB for a folder). The download is kept in 1 GB pieces, since
 the console's drives cannot hold a file of 4 GB. If the power goes while it is
-converting, the download is kept and it starts converting again.
+converting or unpacking, the download is kept and it starts that again.
 
 The conversion is that of
 [iso2god-next](https://github.com/georgewoodall82/iso2god-next), and gives the
