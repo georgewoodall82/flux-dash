@@ -116,7 +116,11 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize], 
     let mut y = frame.bottom() + 12.0;
     let line = canvas.assets.line_height(Face::Small) + 3.0;
     let room = ((side.bottom() - 8.0 - y) / line).floor().max(0.0) as usize;
-    let words = if info.about.is_empty() { format!("{}  ·  {}", game.category.name(), game.volume) } else { info.about.clone() };
+    let words = match game.disc_count() {
+        _ if !info.about.is_empty() => info.about.clone(),
+        Some(discs) => format!("{}  ·  {}  ·  {discs}", game.category.name(), game.volume),
+        None => format!("{}  ·  {}", game.category.name(), game.volume),
+    };
     for text in theme::wrap(canvas, Face::Small, &words, side.w, room.max(1)).iter().take(room) {
         canvas.text_shadowed(side.x, y, Face::Small, Color::WHITE, text);
         y += line;

@@ -17,6 +17,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use crate::covers::objects;
+use crate::discsets::{self, Sets};
 use crate::homebrew;
 use crate::http::{self, Credentials};
 use crate::iso;
@@ -158,17 +159,7 @@ pub struct Title {
 impl Title {
     /// Whether every word of `query` is in the name.
     pub fn matches(&self, query: &str) -> bool {
-        if query.is_empty() {
-            return true;
-        }
-        query.split_whitespace().all(|word| {
-            // Without making a lower case copy of every name.
-            let mut starts = self.name.char_indices().map(|(at, _)| &self.name[at..]);
-            starts.any(|rest| {
-                let mut rest = rest.chars().flat_map(char::to_lowercase);
-                word.chars().flat_map(char::to_lowercase).all(|letter| rest.next() == Some(letter))
-            })
-        })
+        matches(&self.name, query)
     }
 
     /// What taking it asks of a drive, `extract` being a disc image going to a
@@ -190,7 +181,7 @@ impl Title {
     }
 
     /// Deletes what a download of it has on the drive at `root` so far.
-    fn discard(&self, root: &Path) {
+    pub(crate) fn discard(&self, root: &Path) {
         let scratch = root.join(SCRATCH);
         let stem = short_name(&self.file);
         self.zip_pieces(&scratch).remove();
@@ -235,6 +226,21 @@ impl Title {
     }
 }
 
+/// Whether every word of `query` is in `name`.
+pub fn matches(name: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    query.split_whitespace().all(|word| {
+        // Without making a lower case copy of every name.
+        let mut starts = name.char_indices().map(|(at, _)| &name[at..]);
+        starts.any(|rest| {
+            let mut rest = rest.chars().flat_map(char::to_lowercase);
+            word.chars().flat_map(char::to_lowercase).all(|letter| rest.next() == Some(letter))
+        })
+    })
+}
+
 fn is_id(tag: &str) -> bool {
     tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -263,14 +269,15 @@ fn kept(file: &'static str, name: Cow<'_, str>) -> Cow<'static, str> {
 
 /// What a file's name says it is: `Name, The (World) (584109C6) (Addon).zip`.
 /// A list of languages, such as `En,Fr,Zh-Hant`.
-fn is_languages(tag: &str) -> bool {
+pub(crate) fn is_languages(tag: &str) -> bool {
     tag.split(',').all(|part| part.split('-').next().is_some_and(|code| code.len() == 2 && code.starts_with(|c: char| c.is_ascii_uppercase()) && code.ends_with(|c: char| c.is_ascii_lowercase())))
 }
 
 /// A disc image's name, which says which release of the game it is: its region
 /// matters, its languages hardly.
 fn describe_image(file: &str) -> Option<Described<'_>> {
-    let mut base = file.strip_suffix(".zip").unwrap_or(file).trim();
+    // A couple of files have a twin without the ending, which is of no use.
+    let mut base = file.strip_suffix(".zip")?.trim();
     let mut tags = Vec::new();
     while base.ends_with(')') {
         let Some(open) = base.rfind(" (") else { break };
@@ -361,13 +368,15 @@ pub fn catalogue() -> Vec<Title> {
     }))
 }
 
-/// Reads the list on a thread of its own.
-pub fn catalogue_later(worker: fn()) -> Option<Receiver<Vec<Title>>> {
+/// Reads the list on a thread of its own, and puts its discs together.
+pub fn catalogue_later(worker: fn()) -> Option<Receiver<(Vec<Title>, Sets)>> {
     let (send, answer) = mpsc::channel();
     std::thread::Builder::new()
         .spawn(move || {
             worker();
-            let _ = send.send(catalogue());
+            let titles = catalogue();
+            let sets = discsets::group(&titles);
+            let _ = send.send((titles, sets));
         })
         .ok()?;
     Some(answer)
@@ -514,11 +523,26 @@ pub enum Progress {
     Unpacking { done: u64, total: u64 },
     /// A disc image being turned into a package as it is unpacked.
     Converting { done: u64, total: u64 },
-    /// A disc's files being copied into its folder.
+    /// A disc's files being copied into its folder or the drive's content.
     Extracting { done: u64, total: u64 },
+    /// Something to say of the install.
+    Note(&'static str),
     /// Where the file was put, or why it was not. A download that stopped
     /// part way is carried on from there next time.
     Finished(Result<PathBuf, String>),
+}
+
+/// What a disc is installed as.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Install {
+    /// The game's name.
+    pub name: String,
+    /// Which disc it is, of a game played from more than one.
+    pub disk: Option<u8>,
+    /// What that disc is for, where its number does not say.
+    pub what: &'static str,
+    /// It is sold as a disc that installs or adds to the game.
+    pub adds: bool,
 }
 
 fn io_text(error: io::Error) -> String {
@@ -590,7 +614,7 @@ pub const STOPPED: &str = "Stopped";
 /// Several connections at once, each asking for a chunk at a time: a server
 /// holds one connection to a speed, to as little as 50 KB/s, so there are many
 /// and their chunks are small enough not to take long at that.
-const PLAN: parallel::Plan = parallel::Plan { connections: 32, chunk: 512 << 10, window: 48, patience: Duration::from_secs(3) };
+const PLAN: parallel::Plan = parallel::Plan { connections: 32, chunk: 512 << 10, window: 128, patience: Duration::from_secs(2) };
 /// How often the screen is told how much has come. By time, not by the share
 /// of the file: a share of a big game takes long enough for the speed shown to
 /// fall between one and the next.
@@ -718,8 +742,8 @@ fn unpack(zip: &Path, root: &Path, scratch: &Path, stem: &str, stop: &AtomicBool
 /// Gets `title` onto the drive at `root`. What fails is kept, to carry on
 /// from; what was stopped is deleted.
 #[allow(clippy::too_many_arguments)]
-fn run(origin: &str, title: &Title, root: &Path, extract: bool, credentials: &Credentials, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
-    let result = attempt(origin, title, root, extract, credentials, places, stop, send);
+fn run(origin: &str, title: &Title, root: &Path, extract: bool, install: &Install, credentials: &Credentials, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
+    let result = attempt(origin, title, root, extract, install, credentials, places, stop, send);
     if stop.load(Ordering::Relaxed) && result.is_err() {
         title.discard(root);
         return Err(STOPPED.to_string());
@@ -728,7 +752,7 @@ fn run(origin: &str, title: &Title, root: &Path, extract: bool, credentials: &Cr
 }
 
 #[allow(clippy::too_many_arguments)]
-fn attempt(origin: &str, title: &Title, root: &Path, extract: bool, credentials: &Credentials, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
+fn attempt(origin: &str, title: &Title, root: &Path, extract: bool, install: &Install, credentials: &Credentials, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
     let scratch = root.join(SCRATCH);
     fs::create_dir_all(&scratch).map_err(io_text)?;
     let stem = short_name(&title.file);
@@ -743,7 +767,7 @@ fn attempt(origin: &str, title: &Title, root: &Path, extract: bool, credentials:
         if !unpacked && pieces.length() != title.size {
             download(origin, title, credentials, &pieces, PLAN, connections(places), stop, send)?;
         }
-        return install_image(title, root, &scratch, &stem, &pieces, extract, places, stop, send);
+        return install_image(install, root, &scratch, &stem, &pieces, extract, places, stop, send);
     }
     let zip = scratch.join(format!("{stem}.zip"));
     if !zip.is_file() {
@@ -763,9 +787,8 @@ fn connections(places: &[fn()]) -> &[fn()] {
 
 /// Makes a game of the downloaded disc image, and lets the download go.
 #[allow(clippy::too_many_arguments)]
-fn install_image(title: &Title, root: &Path, scratch: &Path, stem: &str, zip: &Pieces, extract: bool, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
-    let name = title.plain_name();
-    let job = iso::Job { zip, root, scratch, stem, name: &name, stop, place: places.get(2).copied() };
+fn install_image(install: &Install, root: &Path, scratch: &Path, stem: &str, zip: &Pieces, extract: bool, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
+    let job = iso::Job { zip, root, scratch, stem, name: &install.name, disk: install.disk, what: install.what, adds: install.adds, stop, place: places.get(2).copied() };
     let placed = if extract {
         iso::to_folder(
             &job,
@@ -773,23 +796,27 @@ fn install_image(title: &Title, root: &Path, scratch: &Path, stem: &str, zip: &P
             &mut |done, total| drop(send.send(Progress::Extracting { done, total })),
         )?
     } else {
-        iso::to_package(&job, true, &mut |done, total| drop(send.send(Progress::Converting { done, total })))?
+        iso::to_package(&job, true, &mut |done, total| drop(send.send(Progress::Converting { done, total })), &mut |done, total| drop(send.send(Progress::Extracting { done, total })))?
     };
     zip.remove();
-    Ok(placed)
+    if placed.run_once {
+        let _ = send.send(Progress::Note(iso::RUN_ONCE));
+    }
+    Ok(placed.path)
 }
 
 /// Downloads `title` to `root`, a drive, on a thread of its own, saying how it
 /// goes. Setting `stop` ends it and deletes what it has. The thread, and each
 /// connection's, first runs one of the first two `places`, which puts it on a
 /// processor; the thread writing a converted disc runs the third.
-pub fn start(title: Title, root: PathBuf, extract: bool, credentials: Credentials, places: [fn(); 3], stop: Arc<AtomicBool>) -> Option<Receiver<Progress>> {
+pub fn start(title: Title, root: PathBuf, extract: bool, install: Option<Install>, credentials: Credentials, places: [fn(); 3], stop: Arc<AtomicBool>) -> Option<Receiver<Progress>> {
     let (send, progress) = mpsc::channel();
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(move || {
             places[0]();
-            let result = run(&format!("https://{SITE}"), &title, &root, extract, &credentials, &places, &stop, &send);
+            let install = install.unwrap_or_else(|| Install { name: title.plain_name(), ..Install::default() });
+            let result = run(&format!("https://{SITE}"), &title, &root, extract, &install, &credentials, &places, &stop, &send);
             let _ = send.send(Progress::Finished(result));
         })
         .ok()?;
@@ -837,7 +864,7 @@ digital_part7\t70\tZeta Update (World) (Title Update).zip
 
     #[test]
     fn a_disc_is_named_for_its_release() {
-        let list = titles("a_part1\t7\tAlone - The Dark, The (USA, Europe) (En,Fr,De) (Disc 2) (Rev 1).zip\nl\t9\tLeft 4 Dead 2 (World) (En,Ja,Zh-Hant)\n");
+        let list = titles("a_part1\t7\tAlone - The Dark, The (USA, Europe) (En,Fr,De) (Disc 2) (Rev 1).zip\nl\t9\tLeft 4 Dead 2 (World) (En,Ja,Zh-Hant).zip\nl\t9\tLeft 4 Dead 2 (World) (En,Ja,Zh-Hant)\n");
         let names: Vec<_> = list.iter().map(|t| (t.name.as_ref(), t.plain_name())).collect();
         assert_eq!(names, [("Left 4 Dead 2 (World)", "Left 4 Dead 2".to_string()), ("The Alone - The Dark (USA, Europe, Disc 2, Rev 1)", "The Alone - The Dark (Disc 2)".to_string())]);
         assert!(list.iter().all(|t| t.kind == Kind::Image && Section::Discs.holds(t.kind) && Section::All.holds(t.kind)));
@@ -1093,7 +1120,7 @@ digital_part7\t70\tZeta Update (World) (Title Update).zip
 
         let (send, progress) = mpsc::channel();
         let stop = AtomicBool::new(false);
-        let placed = run(&origin, &title, &root, false, &none, &[], &stop, &send).unwrap();
+        let placed = run(&origin, &title, &root, false, &Install::default(), &none, &[], &stop, &send).unwrap();
         assert_eq!(placed, root.join("Content/0000000000000000/4D5307E6/000D0000/A5B3C1D2"));
         assert_eq!(fs::read(&placed).unwrap(), data);
         // It asked only for the rest, and nothing is left behind.
@@ -1127,7 +1154,7 @@ digital_part7\t70\tZeta Update (World) (Title Update).zip
             });
             (address, ())
         };
-        let placed = run(&plain, &title, &root, false, &none, &[], &stop, &send).unwrap();
+        let placed = run(&plain, &title, &root, false, &Install::default(), &none, &[], &stop, &send).unwrap();
         assert_eq!(fs::read(&placed).unwrap(), data);
 
         // A stopped download leaves nothing behind.
@@ -1135,7 +1162,7 @@ digital_part7\t70\tZeta Update (World) (Title Update).zip
         fs::write(&part, &zip[..50_000]).unwrap();
         stop.store(true, Ordering::Relaxed);
         let (send, _progress) = mpsc::channel();
-        assert_eq!(run(&origin, &title, &root, false, &none, &[], &stop, &send).unwrap_err(), STOPPED);
+        assert_eq!(run(&origin, &title, &root, false, &Install::default(), &none, &[], &stop, &send).unwrap_err(), STOPPED);
         assert!(!root.join("Content").exists());
         assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&root);
@@ -1156,7 +1183,7 @@ digital_part7\t70\tZeta Update (World) (Title Update).zip
         let (send, _progress) = mpsc::channel();
         let stop = AtomicBool::new(true);
         // No server is there: it is stopped before one is needed, or fails.
-        assert_eq!(run("http://127.0.0.1:9", &title, &root, false, &Credentials::default(), &[], &stop, &send).unwrap_err(), STOPPED);
+        assert_eq!(run("http://127.0.0.1:9", &title, &root, false, &Install::default(), &Credentials::default(), &[], &stop, &send).unwrap_err(), STOPPED);
         assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&root);
     }
@@ -1176,7 +1203,7 @@ digital_part7\t70\tZeta Update (World) (Title Update).zip
         assert_eq!(title.on_drive(&root), 90_000);
 
         let (send, progress) = mpsc::channel();
-        let placed = run(&origin, &title, &root, true, &Credentials::default(), &[], &AtomicBool::new(false), &send).unwrap();
+        let placed = run(&origin, &title, &root, true, &Install { name: title.plain_name(), ..Install::default() }, &Credentials::default(), &[], &AtomicBool::new(false), &send).unwrap();
         assert_eq!(placed, root.join("Games/Some Disc/default.xex"));
         assert!(fs::read(root.join("Games/Some Disc/data/big.bin")).unwrap() == contents);
         assert_eq!(*asked.lock().unwrap(), ["Some(90000)"]);

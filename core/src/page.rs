@@ -59,7 +59,10 @@ pub fn choices(model: &Model, index: usize) -> Vec<Choice> {
     }
     if !only_disc {
         list.push(choice(Icon::Ring, "Hide", Action::Hide(index)));
-        let question = "Delete this game and its files?".to_string();
+        let question = match game.discs.len() {
+            0 => "Delete this game and its files?".to_string(),
+            discs => format!("Delete all {discs} discs of this game?"),
+        };
         let action = Box::new(Action::Delete(index));
         list.push(choice(Icon::Trash, "Delete", Action::Menu(MenuKind::Confirm { question, action })));
     }

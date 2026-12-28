@@ -334,6 +334,9 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         canvas.text_center(WIDTH / 2.0, 558.0, Face::Title, Color::BLACK.alpha(0.55), &name);
         canvas.text_center(WIDTH / 2.0, 556.0, Face::Title, Color::WHITE, &name);
         let mut detail = format!("{}  ·  {}", game.category.name(), game.volume);
+        if let Some(discs) = game.disc_count() {
+            detail.push_str(&format!("  ·  {discs}"));
+        }
         if let Some(id) = game.title_id.filter(|&id| id != 0) {
             detail.push_str(&format!("  ·  {id:08X}"));
         }

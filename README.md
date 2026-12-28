@@ -62,6 +62,17 @@ folders at their root:
 | `Content\0000000000000000` | Installed packages (Games on Demand, games installed from disc, Arcade, Originals) |
 
 Each extracted game has its own folder holding `default.xex` or `default.xbe`.
+A game on several discs can instead hold them in `disk1`, `disk2` and so on,
+as DashLaunch looks for them.
+
+**Games on several discs** show as one game. Pressing A asks which disc to
+start, with the last one played ready. Deleting the game deletes every disc,
+and whatever its install disc added. The discs must be on the same drive.
+
+For a game to change discs by itself, DashLaunch's `autoswap` has to be on. If
+it is off, Flux asks once whether to turn it on for you. Saying yes turns it on
+each time you start such a game; `launch.ini` is not edited. Settings, Library,
+**Changing discs** changes your answer.
 A `Library` folder beside the dashboard is scanned the same way. To scan
 another folder on every drive, add a line such as `scan=MyGames` to
 `flux.ini`.
@@ -296,7 +307,7 @@ needed.
 
 | | |
 | --- | --- |
-| A | See what the chosen title takes, then A again to download it |
+| A | See what the chosen title takes, then A again to download it (for a disc game, the window below) |
 | X | Choose which drive games are saved to; each press moves to the next |
 | Y | Search by name |
 | D-pad left / right, LB / RB | Change section |
@@ -309,15 +320,45 @@ A download is fetched over thirty-two connections at once, as download managers 
 It shows a bar with how much has come, how fast and how long is left.
 Several can wait in a line, and the bar stays in the corner when you leave the
 screen. A download cut off half way, by the network or the power, carries on
-from where it got to the next time. When it is down, the zip is unpacked and its package is put in the
+from where it got to the next time. What was downloading
+or waiting is remembered too: a few seconds after Flux next starts, after a game
+or a restart, it carries on. A download that failed is tried again then. Back
+stops all of them and deletes what they had got. When it is down, the zip is unpacked and its package is put in the
 `Content` folder of the chosen drive, ready for the game list. Titles installed
 from here are marked for as long as they are still on the console, so a game you
 delete can be downloaded again. There must be room for the zip and its unpacked
 copy at once, and for what other downloads in line are still to take.
 
-### Disc images
+### Disc games
 
-For a disc, left and right there choose how to install it:
+Each game is one line, however many releases and discs it has. Press A and then
+A again to get it: Flux picks the release and the discs, and does whatever each
+disc needs.
+
+The window has:
+
+- **Release**: the region or edition. Left and right step through them; A opens
+  the list with languages and sizes. Flux starts with the most complete English
+  one, and remembers the region you pick.
+- **The discs**, each with a tick. Untick any you do not want yet, such as the
+  later chapters of a long game, or its multiplayer disc, and come back for them
+  another day. An install disc the game cannot run without stays ticked.
+- **Install as**: Games on Demand or a folder (below).
+- The drive, what all of it takes, and the download button. Start downloads
+  from anywhere in the window.
+
+| Kind of disc | What Flux does |
+| --- | --- |
+| Install disc and play disc (GTA V, Watch Dogs) | Copies the install disc's files to the drive's `Content`, then installs the play disc as the game |
+| Story across several discs (Lost Odyssey, Blue Dragon) | Installs each as a disc of one game |
+| Campaign and multiplayer (Assassin's Creed III) | The same, and the multiplayer disc is named so |
+| Add-on or bonus content (Halo 4, Game of the Year editions) | Adds what the disc holds to the game |
+| Extras (soundtracks, making-of discs) | Listed, but not ticked |
+
+A disc is 6 to 8 GB to download and about as much installed. Several discs
+wait in line and install one at a time.
+
+The two ways of installing are:
 
 - **Games on Demand** (the one to choose): the image is turned into the kind of
   package the console installs itself, trimmed of the padding at its end, and
@@ -327,12 +368,10 @@ For a disc, left and right there choose how to install it:
   `default.xex`. It needs writing twice, so it takes longer. A disc with file
   names longer than 42 characters cannot be extracted.
 
-A disc is 6 to 8 GB to download and about as much installed, and Flux wants room
-for both at once (about 15 GB free, or 17 GB for a folder). The download is kept in 1 GB pieces, since
+Flux wants room for a disc's download and its installed copy at once (about
+15 GB free, or 17 GB for a folder). The download is kept in 1 GB pieces, since
 the console's drives cannot hold a file of 4 GB. If the power goes while it is
-converting, the download is kept and it starts converting again. Each release of
-a game is listed by its region, and each disc of a game that has several is
-downloaded by itself.
+converting, the download is kept and it starts converting again.
 
 The conversion is that of
 [iso2god-next](https://github.com/georgewoodall82/iso2god-next), and gives the

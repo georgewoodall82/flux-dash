@@ -85,6 +85,10 @@ impl Filter {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuKind {
     Start,
+    /// Which disc of the game at this position to start.
+    Discs(usize),
+    /// Asks whether DashLaunch is to swap discs, before starting one.
+    Swap(usize, u8),
     Settings,
     Appearance,
     Library,
@@ -99,6 +103,11 @@ pub enum MenuKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Launch(usize),
+    /// Starts the disc with this number of the game at this position.
+    LaunchDisc(usize, u8),
+    /// The answer to whether DashLaunch is to swap discs, and what to start.
+    AllowSwap(bool, usize, u8),
+    NextDiscSwap,
     ToggleFavourite(usize),
     PlayDisc,
     ToggleTray,
@@ -168,6 +177,9 @@ pub struct MenuItem {
 /// Where the updates on the console start in their list: under the drive and
 /// "No update".
 const HELD_LINE: usize = 2;
+
+/// Seconds after starting that unfinished downloads are taken up again.
+const RESUME_AFTER: f32 = 8.0;
 
 fn offered_name(offer: &Offer, fits: bool) -> String {
     if fits { offer.name.clone() } else { format!("{} · {:08X}", offer.name, offer.media_id) }
@@ -377,6 +389,15 @@ impl Model {
                 item(Icon::Info, "System Information", "", Action::SystemInfo),
                 item(Icon::Power, "Power", "", Action::Menu(MenuKind::Power)),
             ],
+            &MenuKind::Discs(index) => {
+                let Some(game) = self.games.get(index) else { return vec![item(Icon::Info, "That game has gone", "", Action::Back)] };
+                let last = self.config.disc_of(&game.key());
+                game.discs.iter().map(|disc| item(Icon::Disc, &disc.name(), if Some(disc.number) == last { "Last played" } else { "" }, Action::LaunchDisc(index, disc.number))).collect()
+            }
+            &MenuKind::Swap(index, number) => vec![
+                item(Icon::Refresh, "Yes, change them for me", "", Action::AllowSwap(true, index, number)),
+                item(Icon::Disc, "No, I will do it", "", Action::AllowSwap(false, index, number)),
+            ],
             MenuKind::Settings => vec![
                 item(Icon::Palette, "Appearance", "", Action::Menu(MenuKind::Appearance)),
                 item(Icon::Grid, "Library", format!("{} games", self.games.len()), Action::Menu(MenuKind::Library)),
@@ -413,6 +434,12 @@ impl Model {
                 }));
                 let downloads = if self.config.download_covers { "On" } else { "Off" };
                 items.push(item(Icon::Disc, "Download game art", downloads, Action::ToggleDownloads));
+                let swap = match self.config.disc_swap {
+                    None => "Ask",
+                    Some(true) => "Automatic",
+                    Some(false) => "By hand",
+                };
+                items.push(item(Icon::Disc, "Changing discs", swap, Action::NextDiscSwap));
                 items.push(item(Icon::Ring, "Hidden games", self.config.hidden.len().to_string(), Action::Menu(MenuKind::Hidden)));
                 items.push(item(Icon::Refresh, "Scan drives again", "", Action::Rescan));
                 items
@@ -550,6 +577,8 @@ impl Model {
     pub fn menu_title(&self, kind: &MenuKind) -> String {
         match kind {
             MenuKind::Start => "Menu".into(),
+            &MenuKind::Discs(index) => self.games.get(index).map_or_else(|| "Discs".into(), |game| game.name.clone()),
+            MenuKind::Swap(..) => "Let the game change discs itself?".into(),
             MenuKind::Settings => "Settings".into(),
             MenuKind::Appearance => "Appearance".into(),
             MenuKind::Library => "Library".into(),
@@ -625,6 +654,8 @@ pub struct App<P: Platform> {
     asking: Option<Receiver<updates::Answer>>,
     ftp: Option<ftp::Server>,
     fetching_update: Option<Receiver<updates::Answer>>,
+    /// Seconds until the downloads left unfinished are taken up again.
+    resume_in: Option<f32>,
     /// An update being moved into or out of use.
     changing: Option<Receiver<updates::Answer>>,
     /// XboxUnity's covers for the title last looked at.
@@ -699,9 +730,10 @@ impl<P: Platform> App<P> {
         // Copies of pictures are saved by it as well as downloads.
         drive::start(platform.worker());
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
-        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
+        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0 };
         app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
         app.rescan();
+        app.resume_in = (app.model.store.restore(&home) > 0).then_some(RESUME_AFTER);
         if app.model.config.ftp {
             app.start_ftp();
         }
@@ -865,7 +897,7 @@ impl<P: Platform> App<P> {
         let name = disc.name.or_else(|| details::title(&home.join("Details"), disc.title_id?)).unwrap_or_else(|| "Game Disc".into());
         let category = if disc.kind == LaunchKind::Xbe { Category::Originals } else { Category::Xbox360 };
         self.model.disc = Some(InDrive { at: self.model.games.len(), added: true });
-        let mut game = Game { name, path: disc.path, kind: disc.kind, category, title_id: disc.title_id, cover: None, thumbnail: disc.thumbnail, volume: DISC_VOLUME.into() };
+        let mut game = Game { name, path: disc.path, kind: disc.kind, category, title_id: disc.title_id, cover: None, thumbnail: disc.thumbnail, volume: DISC_VOLUME.into(), discs: Vec::new() };
         game.cover = library::cover_of(&home, &game);
         self.model.games.push(game);
         self.apply_names();
@@ -1142,6 +1174,7 @@ impl<P: Platform> App<P> {
             return;
         };
         let name = game.name.clone();
+        let added = library::disc_content(game, &self.model.games, &self.model.volumes);
         self.platform.note(&format!("deleting {}", paths[0].display()));
         self.close_pages(0);
         let (send, done) = mpsc::channel();
@@ -1155,7 +1188,9 @@ impl<P: Platform> App<P> {
                 // A package with no folder of data beside it.
                 Err(_) => Ok(()),
             };
-            let result = paths.iter().try_for_each(remove);
+            // What an install disc added goes with the game.
+            let added = added.map(|list| library::listed(&list)).unwrap_or_default();
+            let result = paths.iter().chain(&added).try_for_each(remove);
             let _ = send.send(result.map(|()| format!("Deleted {name}")).map_err(|error| format!("Could not delete it all: {error}")));
         });
         match started {
@@ -1228,6 +1263,8 @@ impl<P: Platform> App<P> {
                 self.step_store_drive(1);
                 self.measure_offer();
             }
+            Ask::Measure => self.measure_offer(),
+            Ask::Refused(why) => self.model.show(why),
             Ask::Confirm => self.store_confirm(),
             Ask::Search => {
                 let naming = Naming { keys: Keyboard::exact(&self.model.store.query), of: Typing::StoreSearch };
@@ -1262,6 +1299,15 @@ impl<P: Platform> App<P> {
     /// Offers a game, saying what it takes, before anything is downloaded.
     fn store_download(&mut self, title: archive::Title) {
         let model = &mut self.model;
+        // A game from discs is asked about as one, whichever stands for it.
+        let set = model.store.chosen().and_then(|_| model.store.set_of(model.store.shown[model.store.at]));
+        if let Some(set) = set {
+            model.store.open_pick(set, &model.config.store_region);
+            // What is free has changed since the drives were last looked at.
+            model.volumes = self.platform.volumes();
+            self.measure_offer();
+            return;
+        }
         // Homebrew may be had again: it is how it is updated or mended.
         if title.brew.is_none() && model.store.is_installed(&title) {
             model.show("That is already on this console");
@@ -1271,7 +1317,7 @@ impl<P: Platform> App<P> {
             model.show("That is already on its way");
             return;
         }
-        model.store.offer = Some(store::Offer { title, extract: false, have: 0, there: false });
+        model.store.offer = Some(store::Offer { title, have: 0, there: false });
         // What is free has changed since the drives were last looked at.
         model.volumes = self.platform.volumes();
         self.measure_offer();
@@ -1280,6 +1326,12 @@ impl<P: Platform> App<P> {
     /// Looks for what of the game offered is on the drive picked already.
     fn measure_offer(&mut self) {
         let Some(root) = self.model.store_volume().map(|volume| volume.root.clone()) else { return };
+        let store = &mut self.model.store;
+        if let Some(pick) = &mut store.pick {
+            for item in &mut pick.items {
+                item.have = store.titles.get(item.disc.title as usize).map_or(0, |title| title.on_drive(&root));
+            }
+        }
         if let Some(offer) = &mut self.model.store.offer {
             offer.have = offer.title.on_drive(&root);
             offer.there = offer.title.brew.as_ref().is_some_and(|package| {
@@ -1293,7 +1345,8 @@ impl<P: Platform> App<P> {
     /// first if it is needed.
     fn store_confirm(&mut self) {
         let model = &mut self.model;
-        if model.store.account.is_none() && model.store.offer.as_ref().is_some_and(|offer| offer.title.brew.is_none()) {
+        let needs_account = model.store.pick.is_some() || model.store.offer.as_ref().is_some_and(|offer| offer.title.brew.is_none());
+        if model.store.account.is_none() && needs_account {
             model.store.show_form();
             return;
         }
@@ -1308,12 +1361,49 @@ impl<P: Platform> App<P> {
             return;
         }
         let (root, drive) = (volume.root.clone(), volume.name.clone());
-        let Some(store::Offer { title, extract, .. }) = model.store.offer.take() else { return };
-        let name = title.name.clone();
-        model.store.enqueue(title, root, drive, extract);
         let later = model.store.active.is_some();
-        model.store.start_next(download_places(&self.platform));
-        self.model.show(if later { format!("{name} is added to the list") } else { format!("Getting {name}") });
+        let (name, count) = if let Some(pick) = &model.store.pick {
+            // The region picked is offered first next time.
+            let region = model.store.sets.get(pick.set).and_then(|set| model.store.sets.versions(set).get(pick.version)).map(|version| crate::discsets::read(&model.store.titles[version.title as usize].file).regions.to_string());
+            if let Some(region) = region.filter(|region| *region != self.model.config.store_region) {
+                self.model.config.store_region = region;
+                self.save();
+            }
+            let Some(queued) = self.model.store.enqueue_pick(&root, &drive) else { return };
+            queued
+        } else {
+            let Some(store::Offer { title, .. }) = model.store.offer.take() else { return };
+            let name = title.name.to_string();
+            model.store.enqueue(title, root, drive, false, None);
+            (name, 1)
+        };
+        self.model.store.start_next(download_places(&self.platform));
+        let discs = if count > 1 { format!(", {count} discs") } else { String::new() };
+        self.model.show(if later { format!("{name} is added to the list{discs}") } else { format!("Getting {name}{discs}") });
+    }
+
+    /// Carries on with what was being downloaded when the dashboard closed,
+    /// once it has had time to come up and the network with it. True when
+    /// that happened.
+    fn resume_downloads(&mut self, dt: f32) -> bool {
+        let Some(left) = &mut self.resume_in else { return false };
+        *left -= dt;
+        if *left > 0.0 {
+            return false;
+        }
+        self.resume_in = None;
+        let roots: Vec<PathBuf> = self.platform.volumes().into_iter().map(|volume| volume.root).collect();
+        self.model.store.resume(&roots, download_places(&self.platform));
+        let waiting = self.model.store.waiting();
+        if let Some(active) = &self.model.store.active {
+            let more = if waiting > 0 { format!(", and {waiting} more") } else { String::new() };
+            let message = format!("Carrying on with {}{more}", active.name());
+            self.platform.note(&format!("archive: {message}"));
+            self.model.show(message);
+        } else if waiting > 0 {
+            self.model.show("Sign in on the Marketplace to carry on downloading");
+        }
+        true
     }
 
     /// Takes in what the threads getting games have said. True when the
@@ -1330,6 +1420,7 @@ impl<P: Platform> App<P> {
             let home = self.platform.home_dir();
             match event {
                 Event::Progress => {}
+                Event::Note(name, note) => self.model.show(format!("{name}: {note}")),
                 Event::Listed(took) => self.platform.note(&format!("archive: list of {} titles in {took} ms", self.model.store.titles.len())),
                 Event::Checked(Ok(count), took) => self.platform.note(&format!("homebrew: {count} packages in {took} ms")),
                 Event::Checked(Err(why), took) => self.platform.note(&format!("homebrew: nothing in {took} ms: {why}")),
@@ -1606,6 +1697,31 @@ impl<P: Platform> App<P> {
         }
     }
 
+    /// Starts one disc of a game of several, seeing first that the game can
+    /// be given the others.
+    fn launch_disc(&mut self, index: usize, number: u8, ask: bool) {
+        let Some(game) = self.model.games.get(index) else { return };
+        let Some(disc) = game.discs.iter().find(|disc| disc.number == number) else { return };
+        let (key, path, kind) = (game.key(), disc.path.clone(), game.kind);
+        self.model.config.set_disc(&key, number);
+        if self.platform.disc_swap() == Some(false) {
+            match self.model.config.disc_swap {
+                Some(true) => {
+                    if !self.platform.enable_disc_swap() {
+                        self.platform.note("disc swapping could not be turned on");
+                    }
+                }
+                None if ask => {
+                    self.model.overlays.push(Overlay::Menu { kind: MenuKind::Swap(index, number), selected: 0 });
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.model.overlays.clear();
+        self.launch(key, path, kind);
+    }
+
     fn set_tray(&mut self, open: bool) {
         match self.platform.set_tray(open) {
             Ok(()) => {
@@ -1635,10 +1751,31 @@ impl<P: Platform> App<P> {
         match action {
             Action::Launch(index) => {
                 if let Some(game) = model.games.get(index) {
-                    let (key, path, kind) = (game.key(), game.path.clone(), game.kind);
-                    model.overlays.clear();
-                    self.launch(key, path, kind);
+                    // Of several discs, one is chosen: the last is offered.
+                    if game.discs.is_empty() {
+                        let (key, path, kind) = (game.key(), game.path.clone(), game.kind);
+                        model.overlays.clear();
+                        self.launch(key, path, kind);
+                    } else {
+                        let last = model.config.disc_of(&game.key());
+                        let selected = game.discs.iter().position(|disc| Some(disc.number) == last).unwrap_or(0);
+                        model.overlays.push(Overlay::Menu { kind: MenuKind::Discs(index), selected });
+                    }
                 }
+            }
+            Action::LaunchDisc(index, number) => self.launch_disc(index, number, true),
+            Action::AllowSwap(yes, index, number) => {
+                model.config.disc_swap = Some(yes);
+                self.save();
+                self.launch_disc(index, number, false);
+            }
+            Action::NextDiscSwap => {
+                model.config.disc_swap = match model.config.disc_swap {
+                    None => Some(true),
+                    Some(true) => Some(false),
+                    Some(false) => None,
+                };
+                changed = true;
             }
             Action::ToggleFavourite(index) => {
                 if let Some(game) = model.games.get(index) {
@@ -1970,7 +2107,7 @@ impl<P: Platform> App<P> {
                     }
                     Button::Left | Button::Right => {
                         action = items.get(at).filter(|i| !i.value.is_empty()).map(|i| i.action.clone());
-                        action = action.filter(|a| !matches!(a, Action::Menu(_)));
+                        action = action.filter(|a| !matches!(a, Action::Menu(_) | Action::LaunchDisc(..)));
                         if button == Button::Left && matches!(action, Some(Action::StepGameList(_))) {
                             action = Some(Action::StepGameList(-1));
                         }
@@ -2085,6 +2222,9 @@ impl<P: Platform> App<P> {
             redraw = Redraw::Yes;
         }
         if self.take_store() {
+            redraw = Redraw::Yes;
+        }
+        if self.resume_downloads(dt) {
             redraw = Redraw::Yes;
         }
         self.time_loading();

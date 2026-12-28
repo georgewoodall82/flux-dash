@@ -500,6 +500,7 @@ fn words(canvas: &mut Canvas, art: &mut Art, model: &Model, index: usize, x: f32
     tags.extend((info.released.len() >= 4).then(|| (info.released[..4].to_string(), None)));
     // Without a maker the line above the name says what it is already.
     tags.extend((!info.developer.is_empty()).then(|| (game.category.name().to_string(), None)));
+    tags.extend(game.disc_count().map(|discs| (discs, None)));
     tags.push((game.volume.clone(), None));
     for (tag, star) in tags {
         if across + canvas.measure(Face::Small, &tag) + 44.0 > x + width {

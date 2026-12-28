@@ -17,6 +17,8 @@ use crate::http::{self, Credentials, Part, Ranges};
 
 /// Failures in a row after which a connection is given up.
 const TRIES: u32 = 3;
+/// The most connections on one part that is overdue.
+const FETCHERS: u32 = 4;
 const STACK: usize = 1 << 20;
 /// How often the log is told how it is going.
 const REPORT: Duration = Duration::from_secs(10);
@@ -31,8 +33,8 @@ pub struct Plan {
     /// Chunks that may be in memory or on their way, which bounds the memory
     /// used and what is lost by stopping.
     pub window: u64,
-    /// The least a chunk that all others wait on is given before a second
-    /// connection asks for it too.
+    /// The least a chunk is given before another connection asks for it
+    /// too.
     pub patience: Duration,
 }
 
@@ -61,7 +63,7 @@ struct State {
     out: BTreeMap<u64, (Instant, u32)>,
     /// How long a chunk has been taking of late.
     typical: Duration,
-    /// Chunks a second connection was put on.
+    /// Times another connection was put on a chunk.
     doubled: u32,
     /// Connections still at it.
     alive: usize,
@@ -97,35 +99,35 @@ impl Shared {
         at < state.written || state.ready.contains_key(&at)
     }
 
-    /// The next chunk a connection is to fetch, waiting for there to be one.
-    fn take(&self) -> Option<u64> {
+    /// The next chunk a connection is to fetch, waiting for there to be one,
+    /// and whether two others have already been too slow with it.
+    fn take(&self) -> Option<(u64, bool)> {
         let mut state = self.lock();
         loop {
             if self.over.load(Ordering::Relaxed) || state.fatal.is_some() {
                 return None;
             }
+            // A chunk that is overdue goes first, on a connection that has
+            // just shown itself good. Left until all else waits on it, it
+            // would stop everything.
+            let slow = self.plan.patience.max(state.typical * 2);
+            if let Some((&at, (_, fetchers))) = state.out.iter_mut().find(|(_, (since, fetchers))| *fetchers < FETCHERS && since.elapsed() > slow * *fetchers) {
+                *fetchers += 1;
+                let third = *fetchers > 2;
+                state.doubled += 1;
+                return Some((at, third));
+            }
             while let Some(at) = state.again.pop_front() {
                 if !Self::has(&state, at) {
                     state.out.insert(at, (Instant::now(), 1));
-                    return Some(at);
+                    return Some((at, false));
                 }
             }
             if state.next < self.total && state.next < state.written + self.plan.window * self.plan.chunk {
                 let at = state.next;
                 state.next += self.plan.chunk;
                 state.out.insert(at, (Instant::now(), 1));
-                return Some(at);
-            }
-            // Nothing new may be asked for. If that is because one slow
-            // connection has the chunk everything waits on, ask for it again.
-            let (at, slow) = (state.written, self.plan.patience.max(state.typical * 3));
-            if let Some((since, fetchers)) = state.out.get_mut(&at)
-                && *fetchers == 1
-                && since.elapsed() > slow
-            {
-                *fetchers = 2;
-                state.doubled += 1;
-                return Some(at);
+                return Some((at, false));
             }
             state = self.wait(state);
         }
@@ -136,7 +138,11 @@ impl Shared {
         let mut ranges = Ranges::new(&self.url, &self.credentials);
         let mut failed = 0;
         while failed < TRIES {
-            let Some(at) = self.take() else { break };
+            let Some((at, rescue)) = self.take() else { break };
+            // Where a second try was no better either, a new connection may be.
+            if rescue {
+                ranges.reconnect();
+            }
             let mut chunk = vec![0; self.plan.chunk.min(self.total - at) as usize];
             let (mut counted, began) = (0, Instant::now());
             let mut beaten = false;
@@ -280,8 +286,11 @@ fn write_in_order(shared: &Shared, stop: &AtomicBool, write: &mut dyn FnMut(&[u8
         } else {
             state = shared.wait(state);
         }
+        if let Some((since, _)) = state.out.get(&state.written) {
+            report.waited = report.waited.max(since.elapsed());
+        }
         let have = (from + shared.received.load(Ordering::Relaxed)).min(shared.total);
-        report.tell(shared, state.alive, state.doubled);
+        report.tell(shared, state.alive, state.doubled, state.out.len());
         drop(state);
         if !progress(have) {
             return Err(Failure::Stopped);
@@ -296,15 +305,17 @@ struct Report {
     received: u64,
     working: Duration,
     writing: Duration,
+    /// The longest the next chunk to be written was waited for.
+    waited: Duration,
     doubled: u32,
 }
 
 impl Report {
     fn new(shared: &Shared) -> Report {
-        Report { since: Instant::now(), received: shared.received.load(Ordering::Relaxed), working: xbox360_tls::spent().1, writing: Duration::ZERO, doubled: 0 }
+        Report { since: Instant::now(), received: shared.received.load(Ordering::Relaxed), working: xbox360_tls::spent().1, writing: Duration::ZERO, waited: Duration::ZERO, doubled: 0 }
     }
 
-    fn tell(&mut self, shared: &Shared, connections: usize, doubled: u32) {
+    fn tell(&mut self, shared: &Shared, connections: usize, doubled: u32, asked: usize) {
         let seconds = self.since.elapsed().as_secs_f32();
         if seconds < REPORT.as_secs_f32() {
             return;
@@ -312,14 +323,15 @@ impl Report {
         let received = shared.received.load(Ordering::Relaxed);
         let working = xbox360_tls::spent().1;
         http::remember(&format!(
-            "archive: {:.0} KB/s over {connections} connections; in {seconds:.1} s, decrypting {:.1} s, writing {:.1} s, {} slow parts asked again (cipher {:#06x})",
+            "archive: {:.0} KB/s over {connections} connections; in {seconds:.1} s, decrypting {:.1} s, writing {:.1} s, {} slow parts asked again, {asked} parts on their way, {:.1} s the longest wait for the next (cipher {:#06x})",
             received.saturating_sub(self.received) as f32 / seconds / 1024.0,
             working.saturating_sub(self.working).as_secs_f32(),
             self.writing.as_secs_f32(),
             doubled - self.doubled,
+            self.waited.as_secs_f32(),
             xbox360_tls::last_suite(),
         ));
-        *self = Report { since: Instant::now(), received, working, writing: Duration::ZERO, doubled };
+        *self = Report { since: Instant::now(), received, working, writing: Duration::ZERO, waited: Duration::ZERO, doubled };
     }
 }
 
@@ -342,6 +354,10 @@ mod tests {
         Refusing,
         /// Is very slow over the first reply for the start of the file.
         Stalling,
+        /// The same over the first two.
+        StallingTwice,
+        /// Takes a moment over every reply, and now and then a long while.
+        Uneven,
     }
 
     /// Serves parts of `body`, keeping connections open, and counts the
@@ -351,7 +367,7 @@ mod tests {
         let address = format!("http://{}/file", listener.local_addr().unwrap());
         let (made, replies) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let count = made.clone();
-        let stalled = Arc::new(AtomicBool::new(false));
+        let stalled = Arc::new(AtomicUsize::new(0));
         let body = Arc::new(body);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -373,8 +389,17 @@ mod tests {
                     let (from, to) = range.split_once('-').unwrap();
                     let (from, to): (usize, usize) = (from.parse().unwrap(), to.parse().unwrap());
                     let part = &body[from..=to];
-                    if manner == Manner::Stalling && from == 0 && !stalled.swap(true, Ordering::SeqCst) {
+                    let slow = match manner {
+                        Manner::Stalling => 1,
+                        Manner::StallingTwice => 2,
+                        _ => 0,
+                    };
+                    if from == 0 && stalled.fetch_add(1, Ordering::SeqCst) < slow {
                         std::thread::sleep(Duration::from_secs(20));
+                    }
+                    if manner == Manner::Uneven {
+                        let slow = replies.fetch_add(1, Ordering::SeqCst) % 90 == 45;
+                        std::thread::sleep(Duration::from_millis(if slow { 2000 } else { 180 }));
                     }
                     if manner == Manner::Refusing {
                         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
@@ -454,6 +479,44 @@ mod tests {
         result.unwrap();
         assert!(got == body);
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn nor_do_two_slow_connections_asked_for_the_same_part() {
+        let body = body();
+        let (url, _) = serve(body.clone(), Manner::StallingTwice);
+        let started = Instant::now();
+        let (result, got, _) = get(&url, 0, body.len());
+        result.unwrap();
+        assert!(got == body);
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    /// The console's way of cutting a file up, at a tenth of its times.
+    #[test]
+    fn a_slow_connection_now_and_then_stops_nothing() {
+        let body = body()[..600_000].to_vec();
+        let (url, _) = serve(body.clone(), Manner::Uneven);
+        let plan = Plan { connections: 32, chunk: 1000, window: 128, patience: Duration::from_millis(300) };
+        let (mut got, mut had, mut since, mut longest) = (Vec::new(), 0, Instant::now(), Duration::ZERO);
+        let (started, stop) = (Instant::now(), AtomicBool::new(false));
+        let result = fetch(&url, &Credentials::default(), 0, body.len() as u64, plan, &[], &stop, &mut |chunk| {
+            got.extend_from_slice(chunk);
+            Ok(())
+        }, &mut |have| {
+            // Once the connections are made, and before there is nothing left
+            // to ask for.
+            if have > had {
+                if had > 50_000 && have < 500_000 {
+                    longest = longest.max(since.elapsed());
+                }
+                (had, since) = (have, Instant::now());
+            }
+            true
+        });
+        result.unwrap();
+        assert!(got == body);
+        eprintln!("took {:?}, longest with nothing arriving {longest:?}", started.elapsed());
     }
 
     #[test]

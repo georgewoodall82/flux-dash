@@ -1072,7 +1072,7 @@ mod tests {
             levels(Image::new(size, size, vec![Rgba8::new(9, 9, 9, 255); (side * side) as usize]).unwrap())
         };
         let cover = PathBuf::from("Covers/58550EA6.jpg");
-        let game = Game { name: "Climb".into(), path: "climb".into(), kind: LaunchKind::Package, category: Category::Arcade, title_id: None, cover: Some(cover.clone()), thumbnail: Some(Vec::new()), volume: "Hard drive".into() };
+        let game = Game { name: "Climb".into(), path: "climb".into(), kind: LaunchKind::Package, category: Category::Arcade, title_id: None, cover: Some(cover.clone()), thumbnail: Some(Vec::new()), volume: "Hard drive".into(), discs: Vec::new() };
         let (games, key) = ([game.clone()], game.key());
         let mut store = xbox360_raster::SoftwareRenderer::new();
         let mut art = Art::default();

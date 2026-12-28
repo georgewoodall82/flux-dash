@@ -10,8 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
-use crate::archive::{self, Account, Kind, Progress, Section, Space, Title};
+use crate::archive::{self, Account, Install, Progress, Section, Space, Title};
+use crate::discsets::Sets;
+use crate::pick::{self, Pick, Response};
+use crate::drive;
 use crate::homebrew::{self, Catalogue, Installed};
+use crate::queue::{self, Waiting};
 use crate::input::Button;
 use crate::platform::Volume;
 
@@ -106,8 +110,6 @@ pub struct Form {
 /// What is asked before a title is downloaded.
 pub struct Offer {
     pub title: Title,
-    /// A disc image goes to a folder, not a package.
-    pub extract: bool,
     /// Bytes of an earlier attempt on the drive picked.
     pub have: u64,
     /// The folder a package goes to is on that drive already.
@@ -170,6 +172,10 @@ pub struct Active {
     /// The drive it is going to.
     pub drive: String,
     extract: bool,
+    /// The drive's folder.
+    root: PathBuf,
+    /// What a disc is installed as.
+    pub install: Option<Install>,
     /// Bytes a second, smoothed.
     pub speed: f32,
     sample: (Instant, u64),
@@ -181,6 +187,17 @@ pub struct Active {
 }
 
 impl Active {
+    /// What to call it on the screen: a disc by its game and number.
+    pub fn name(&self) -> String {
+        match &self.install {
+            Some(install) => match install.disk {
+                Some(disk) => format!("{} · Disc {disk}", install.name),
+                None => install.name.clone(),
+            },
+            None => self.title.name.to_string(),
+        }
+    }
+
     pub fn fraction(&self) -> f32 {
         if self.total == 0 { 0.0 } else { (self.done as f32 / self.total as f32).min(1.0) }
     }
@@ -189,15 +206,6 @@ impl Active {
     pub fn left(&self) -> Option<u32> {
         (self.phase == Phase::Downloading && self.speed > 1024.0).then(|| (self.total.saturating_sub(self.done) as f32 / self.speed) as u32)
     }
-}
-
-/// One that waits its turn.
-struct Waiting {
-    title: Title,
-    root: PathBuf,
-    drive: String,
-    /// A disc image goes to a folder, not a package.
-    extract: bool,
 }
 
 /// What a button asked the app for.
@@ -213,7 +221,11 @@ pub enum Ask {
     Enter(Page),
     /// What is offered was accepted.
     Confirm,
+    /// Why that cannot be done.
+    Refused(&'static str),
     NextDrive,
+    /// What is asked about has changed: the drive is to be looked at again.
+    Measure,
     Search,
     /// The keyboard, for a line of the form.
     Type(Field),
@@ -237,6 +249,8 @@ pub enum Event {
     Checked(Result<usize, String>, u128),
     /// A download moved on: the screen is to show it.
     Progress,
+    /// Something to say of the game just installed.
+    Note(String, &'static str),
 }
 
 pub struct Store {
@@ -268,15 +282,24 @@ pub struct Store {
     pub account: Option<Account>,
     pub form: Option<Form>,
     pub offer: Option<Offer>,
+    /// The discs of the Archive's list, put together.
+    pub sets: Sets,
+    /// What is being asked of a game from discs.
+    pub pick: Option<Pick>,
     /// How fast the last download went, in bytes a second.
     pace: f32,
     /// The files installed from here.
     pub installed: Vec<String>,
+    /// Downloads that did not finish, to be tried again the next time.
+    held: Vec<Waiting>,
+    /// Where the downloads still to be made are kept, and what was last
+    /// written there.
+    kept: Option<(PathBuf, String)>,
     pub active: Option<Active>,
     waiting: VecDeque<Waiting>,
     /// What went wrong with the last download, for the screen to say.
     pub trouble: Option<(String, String)>,
-    listed: Option<Receiver<Vec<Title>>>,
+    listed: Option<Receiver<(Vec<Title>, Sets)>>,
     /// Which of those installed are still here, being looked for.
     checked: Option<Receiver<Vec<String>>>,
     asked: Instant,
@@ -305,8 +328,12 @@ impl Store {
             account,
             form: None,
             offer: None,
+            sets: Sets::default(),
+            pick: None,
             pace: 0.0,
             installed,
+            held: Vec::new(),
+            kept: None,
             active: None,
             waiting: VecDeque::new(),
             trouble: None,
@@ -347,6 +374,88 @@ impl Store {
             return self.version_installed(title).is_some();
         }
         self.installed.iter().any(|file| *file == title.file)
+    }
+
+    /// The game from discs that the file at `at` of the page's list stands
+    /// for.
+    pub fn set_of(&self, at: usize) -> Option<usize> {
+        if self.page == Page::Homebrew {
+            return None;
+        }
+        self.sets.of(at).map(|(set, _)| set)
+    }
+
+    /// What the line for the file at `at` is called.
+    pub fn row_name(&self, at: usize) -> &str {
+        match self.set_of(at).and_then(|set| self.sets.get(set)) {
+            Some(set) => &set.name,
+            None => &self.list()[at].name,
+        }
+    }
+
+    /// Of a game from discs: how many releases it has, and the discs of the
+    /// one that would be offered.
+    pub fn shape(&self, set: usize) -> (usize, usize) {
+        let Some(set) = self.sets.get(set) else { return (0, 0) };
+        let versions = self.sets.versions(set);
+        (versions.len(), versions.first().map_or(0, |version| self.sets.discs(version).iter().filter(|disc| disc.chosen()).count()))
+    }
+
+    /// How much of a game from discs is here: the discs installed, of those
+    /// the release they are of is made of.
+    pub fn had(&self, set: usize) -> Option<(usize, usize)> {
+        let found = self.sets.get(set)?;
+        self.sets
+            .versions(found)
+            .iter()
+            .filter_map(|version| {
+                let wanted = self.sets.discs(version).iter().filter(|disc| disc.chosen());
+                let here = wanted.clone().filter(|disc| self.installed_at(disc.title as usize)).count();
+                (here > 0).then(|| (here, wanted.count()))
+            })
+            // The most complete.
+            .min_by_key(|&(here, wanted)| wanted - here)
+    }
+
+    fn installed_at(&self, at: usize) -> bool {
+        self.titles.get(at).is_some_and(|title| self.is_installed(title))
+    }
+
+    fn queued_at(&self, at: usize) -> bool {
+        self.titles.get(at).is_some_and(|title| self.is_queued(title))
+    }
+
+    /// Whether any of a game from discs is on its way.
+    pub fn set_queued(&self, set: usize) -> bool {
+        let coming = |title: &Title| self.titles.iter().position(|t| t.file == title.file).and_then(|at| self.sets.of(at)).is_some_and(|(of, _)| of == set);
+        self.active.as_ref().is_some_and(|active| coming(&active.title)) || self.waiting.iter().any(|w| coming(&w.title))
+    }
+
+    /// Asks which release and discs of a game to get, offering first one of
+    /// `region`.
+    pub fn open_pick(&mut self, set: usize, region: &str) {
+        let Some(found) = self.sets.get(set) else { return };
+        let versions = self.sets.versions(found).len();
+        let version = pick::best(&self.sets, &self.titles, set, region, |at| self.installed_at(at) || self.queued_at(at));
+        self.pick = Some(Pick { set, version, items: Vec::new(), at: 0, extract: false, choosing: None, versions });
+        self.list_discs(version);
+        if let Some(pick) = &mut self.pick {
+            pick.to_download();
+        }
+    }
+
+    /// Lists the discs of the release `version` in what is being asked.
+    pub fn list_discs(&mut self, version: usize) {
+        let Some(set) = self.pick.as_ref().and_then(|pick| self.sets.get(pick.set)) else { return };
+        let Some(of) = self.sets.versions(set).get(version) else { return };
+        let items = pick::items(&self.sets, of, |at| self.installed_at(at), |at| self.queued_at(at));
+        if let Some(pick) = &mut self.pick {
+            // The cursor stays on the line it was on, which may move.
+            let line = (!pick.items.is_empty()).then(|| pick.line());
+            (pick.version, pick.items) = (version, items);
+            let lines = pick.lines();
+            pick.at = line.and_then(|line| lines.iter().position(|&l| l == line)).unwrap_or(lines.len() - 1);
+        }
     }
 
     /// The parts of the page's list.
@@ -395,7 +504,12 @@ impl Store {
             Some(Tab::Category(name)) => title.brew.as_ref().is_some_and(|package| package.category == *name),
             None => false,
         };
-        self.shown = (0..list.len()).filter(|&i| holds(&list[i]) && list[i].matches(&self.query)).collect();
+        // A game from discs is one line, whichever of its names is searched for.
+        let found = |i: usize| match self.set_of(i).and_then(|set| self.sets.get(set)) {
+            Some(set) => set.lead as usize == i && (archive::matches(&set.name, &self.query) || list[i].matches(&self.query)),
+            None => list[i].matches(&self.query),
+        };
+        self.shown = (0..list.len()).filter(|&i| holds(&list[i]) && found(i)).collect();
         self.at = self.at.min(self.shown.len().saturating_sub(1));
         self.scroll();
     }
@@ -414,6 +528,7 @@ impl Store {
     /// the files may have changed.
     pub fn open(&mut self, home: PathBuf, games: Vec<String>, worker: fn()) {
         self.offer = None;
+        self.pick = None;
         self.form = None;
         self.page = Page::Hub;
         self.checked = archive::installed_later(home, games, worker);
@@ -464,10 +579,28 @@ impl Store {
 
     /// How what is offered fits `volume`.
     pub fn room(&self, volume: &Volume) -> Option<Room> {
-        let offer = self.offer.as_ref()?;
+        let (space, have) = match (&self.pick, &self.offer) {
+            (Some(pick), _) => {
+                // One after another: what each leaves behind, and the most
+                // that any takes beyond that while it is being installed.
+                let mut space = Space { download: 0, installed: 0, peak: 0 };
+                let (mut beyond, mut have) = (0, 0);
+                for item in pick.chosen() {
+                    let one = self.titles.get(item.disc.title as usize)?.space(pick.extract);
+                    space.download += one.download;
+                    space.installed += one.installed;
+                    beyond = beyond.max(one.peak.saturating_sub(one.installed));
+                    have += item.have;
+                }
+                space.peak = space.installed + beyond;
+                (space, have)
+            }
+            (None, Some(offer)) => (offer.title.space(false), offer.have),
+            (None, None) => return None,
+        };
         let active = self.active.iter().filter(|a| a.drive == volume.name).map(|a| a.title.space(a.extract).installed.saturating_sub(a.done));
         let waiting = self.waiting.iter().filter(|w| w.drive == volume.name).map(|w| w.title.space(w.extract).installed);
-        Some(Room { space: offer.title.space(offer.extract), total: volume.total, free: volume.free, reserved: active.chain(waiting).sum(), have: offer.have })
+        Some(Room { space, total: volume.total, free: volume.free, reserved: active.chain(waiting).sum(), have })
     }
 
     /// The speed to judge a download's length by, if any has been seen.
@@ -519,9 +652,70 @@ impl Store {
     }
 
     /// Puts a title on the list of downloads, to go to `root`, a drive.
-    pub fn enqueue(&mut self, title: Title, root: PathBuf, drive: String, extract: bool) {
+    pub fn enqueue(&mut self, title: Title, root: PathBuf, drive: String, extract: bool, install: Option<Install>) {
         self.trouble = None;
-        self.waiting.push_back(Waiting { title, root, drive, extract });
+        self.held.retain(|held| held.title.file != title.file);
+        self.waiting.push_back(Waiting { title, root, drive, extract, install });
+        self.keep();
+    }
+
+    /// Takes up what was left unfinished when the dashboard last closed, and
+    /// keeps the list in `home` from now on. Answers with how many there are;
+    /// [`resume`](Self::resume) starts them.
+    pub fn restore(&mut self, home: &std::path::Path) -> usize {
+        let path = home.join(queue::FILE);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        self.waiting.extend(queue::read(&text));
+        self.kept = Some((path, text));
+        self.waiting.len()
+    }
+
+    /// Sets aside, for another time, what is for a drive not among `roots`,
+    /// and starts the rest.
+    pub fn resume(&mut self, roots: &[PathBuf], places: [fn(); 3]) {
+        let (here, away): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.waiting).into_iter().partition(|waiting| roots.contains(&waiting.root));
+        self.waiting = here;
+        self.held.extend(away);
+        self.start_next(places);
+    }
+
+    /// Writes down what is still to be made, if that has changed.
+    fn keep(&mut self) {
+        let Some((path, written)) = &mut self.kept else { return };
+        // What is being stopped is not wanted again.
+        let active = self.active.as_ref().filter(|active| !active.stop.load(Ordering::Relaxed)).map(|active| Waiting { title: active.title.clone(), root: active.root.clone(), drive: active.drive.clone(), extract: active.extract, install: active.install.clone() });
+        let text = queue::write(active.iter().chain(&self.waiting).chain(&self.held));
+        if text == *written {
+            return;
+        }
+        written.clone_from(&text);
+        let path = path.clone();
+        // Away from the drawing: the drive may be busy.
+        drive::later(move || {
+            if let Err(error) = std::fs::write(&path, text) {
+                drive::note(format!("the list of downloads could not be kept: {error}"));
+            }
+        });
+    }
+
+    /// Whether there is anything that stopping would do away with.
+    pub fn stoppable(&self) -> bool {
+        self.active.is_some() || !self.waiting.is_empty() || !self.held.is_empty()
+    }
+
+    /// Puts the discs chosen on the list of downloads, to go to `root`. Answers
+    /// with the game's name and how many.
+    pub fn enqueue_pick(&mut self, root: &std::path::Path, drive: &str) -> Option<(String, usize)> {
+        let pick = self.pick.take()?;
+        let name = self.sets.get(pick.set)?.name.to_string();
+        let mut count = 0;
+        for item in pick.chosen() {
+            let title = self.titles.get(item.disc.title as usize)?.clone();
+            let install = pick::install(&name, &pick.items, item);
+            self.enqueue(title, root.to_path_buf(), drive.to_string(), pick.extract, Some(install));
+            count += 1;
+        }
+        Some((name, count))
     }
 
     /// Starts the next download if none is under way.
@@ -533,7 +727,7 @@ impl Store {
             let stop = Arc::new(AtomicBool::new(false));
             let started = match (&next.title.brew, &self.account) {
                 (Some(package), _) => homebrew::start(package.clone(), next.root.clone(), places[0], stop.clone()),
-                (None, Some(account)) => archive::start(next.title.clone(), next.root.clone(), next.extract, account.credentials.clone(), places, stop.clone()),
+                (None, Some(account)) => archive::start(next.title.clone(), next.root.clone(), next.extract, next.install.clone(), account.credentials.clone(), places, stop.clone()),
                 // The Archive's wait to be signed in.
                 (None, None) => {
                     self.waiting.push_front(next);
@@ -543,12 +737,16 @@ impl Store {
             match started {
                 Some(progress) => {
                     let total = next.title.size;
-                    self.active = Some(Active { title: next.title, phase: Phase::Starting, done: 0, total, drive: next.drive, extract: next.extract, speed: 0.0, sample: (Instant::now(), 0), started: Instant::now(), progress, stop, _kept: None });
-                    return;
+                    self.active = Some(Active { title: next.title, phase: Phase::Starting, done: 0, total, drive: next.drive, extract: next.extract, root: next.root, install: next.install, speed: 0.0, sample: (Instant::now(), 0), started: Instant::now(), progress, stop, _kept: None });
+                    break;
                 }
-                None => self.trouble = Some((next.title.name.into_owned(), "A thread could not be started".to_string())),
+                None => {
+                    self.trouble = Some((next.title.name.to_string(), "A thread could not be started".to_string()));
+                    self.held.push(next);
+                }
             }
         }
+        self.keep();
     }
 
     /// Shows a download that is not happening, `fraction` of the way, for
@@ -557,15 +755,19 @@ impl Store {
         let (send, progress) = mpsc::channel();
         let total = title.size;
         let sample = (Instant::now(), 0);
-        self.active = Some(Active { title, phase, done: (total as f32 * fraction) as u64, total, drive: drive.to_string(), extract: false, speed, sample, started: Instant::now(), progress, stop: Arc::default(), _kept: Some(send) });
+        self.active = Some(Active { title, phase, done: (total as f32 * fraction) as u64, total, drive: drive.to_string(), extract: false, root: PathBuf::new(), install: None, speed, sample, started: Instant::now(), progress, stop: Arc::default(), _kept: Some(send) });
     }
 
     /// Stops what is under way and forgets what waits.
     pub fn stop_all(&mut self) {
-        self.waiting.clear();
+        // One begun before the dashboard closed has files on its drive too.
+        for Waiting { title, root, .. } in self.waiting.drain(..).chain(self.held.drain(..)) {
+            drive::later(move || title.discard(&root));
+        }
         if let Some(active) = &self.active {
             active.stop.store(true, Ordering::Relaxed);
         }
+        self.keep();
     }
 
     /// Takes in what the threads have said.
@@ -573,8 +775,9 @@ impl Store {
         let mut events = Vec::new();
         if let Some(answer) = &self.listed {
             match answer.try_recv() {
-                Ok(list) => {
+                Ok((list, sets)) => {
                     self.titles = list;
+                    self.sets = sets;
                     self.listing = Listing::Ready;
                     self.listed = None;
                     self.refilter();
@@ -656,6 +859,7 @@ impl Store {
                         (active.done, active.total) = (done, total);
                         moved = true;
                     }
+                    Ok(Progress::Note(note)) => events.push(Event::Note(active.name(), note)),
                     Ok(Progress::Finished(result)) => finished = Some(result),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -686,7 +890,10 @@ impl Store {
                 && why != archive::STOPPED
             {
                 self.trouble = Some((active.title.name.to_string(), why.clone()));
+                // The network may be back another time.
+                self.held.push(Waiting { title: active.title.clone(), root: active.root, drive: active.drive, extract: active.extract, install: active.install });
             }
+            self.keep();
             events.push(Event::Done(active.title, result, active.started.elapsed().as_secs()));
         }
         events
@@ -734,10 +941,13 @@ impl Store {
         if self.form.is_some() {
             return self.press_form(button);
         }
+        if self.pick.is_some() {
+            return self.press_pick(button);
+        }
         if self.offer.is_some() {
             return self.press_offer(button);
         }
-        let stoppable = self.active.is_some() || !self.waiting.is_empty();
+        let stoppable = self.stoppable();
         if self.page == Page::Hub {
             return match button {
                 Button::Left | Button::Up | Button::Lb | Button::Right | Button::Down | Button::Rb => {
@@ -800,13 +1010,31 @@ impl Store {
         ROWS * (1 + run / 8).min(8)
     }
 
-    fn press_offer(&mut self, button: Button) -> Ask {
-        let Some(offer) = &mut self.offer else { return Ask::Nothing };
-        match button {
-            Button::Left | Button::Right if offer.title.kind == Kind::Image => {
-                offer.extract = button == Button::Right;
+    fn press_pick(&mut self, button: Button) -> Ask {
+        let Some(pick) = &mut self.pick else { return Ask::Nothing };
+        match pick.press(button) {
+            Response::Nothing => Ask::Nothing,
+            Response::Moved => Ask::Moved,
+            Response::Close => {
+                self.pick = None;
                 Ask::Moved
             }
+            Response::Confirm => Ask::Confirm,
+            Response::NextDrive => Ask::NextDrive,
+            Response::Version(version) => {
+                self.list_discs(version);
+                // What is on the drive of the new discs is to be looked for.
+                Ask::Measure
+            }
+            Response::Refused(why) => Ask::Refused(why),
+        }
+    }
+
+    fn press_offer(&mut self, button: Button) -> Ask {
+        if self.offer.is_none() {
+            return Ask::Nothing;
+        }
+        match button {
             Button::A => Ask::Confirm,
             Button::X => Ask::NextDrive,
             Button::B => {
@@ -850,6 +1078,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::Kind;
 
     fn title(file: &str, name: &str, kind: Kind) -> Title {
         Title { file: file.to_string().into(), name: name.to_string().into(), kind, item: "digital_part1".into(), size: 100, game: None, brew: None }
@@ -997,15 +1226,145 @@ mod tests {
         assert!(store.is_installed(&title("b.zip", "Blob", Kind::Indie)));
     }
 
+    /// The store with the Archive's real list, on the games page.
+    fn stocked() -> Store {
+        let mut store = Store::new(None, Vec::new());
+        store.titles = archive::catalogue();
+        store.sets = crate::discsets::group(&store.titles);
+        store.listing = Listing::Ready;
+        store.turn_to(Page::Games);
+        store
+    }
+
+    /// The line of the list that is the game called `name`, chosen.
+    fn find(store: &mut Store, name: &str) -> usize {
+        store.query = name.to_string();
+        store.at = 0;
+        store.refilter();
+        let at = store.shown.iter().position(|&i| store.row_name(i) == name).unwrap_or_else(|| panic!("{name} is not listed"));
+        store.at = at;
+        store.set_of(store.shown[at]).expect("a game from discs")
+    }
+
+    #[test]
+    fn a_game_from_discs_is_one_line_and_two_presses() {
+        let mut store = stocked();
+        // Every release of it under the one line.
+        let set = find(&mut store, "Grand Theft Auto V");
+        assert_eq!(store.shown.iter().filter(|&&i| store.row_name(i) == "Grand Theft Auto V").count(), 1);
+        assert_eq!(store.shape(set), (2, 2));
+        store.open_pick(set, "");
+        let pick = store.pick.as_ref().unwrap();
+        assert_eq!(pick.line(), crate::pick::Line::Download);
+        assert_eq!(pick.items.len(), 2);
+        // The game does not run without its install disc.
+        assert!(pick.items.iter().any(|item| item.disc.needed));
+        assert_eq!(store.press(Button::A), Ask::Confirm);
+        let volume = Volume { name: "Hard drive".into(), root: PathBuf::new(), total: 100 << 30, free: 50 << 30 };
+        assert!(store.room(&volume).unwrap().allows());
+
+        assert_eq!(store.enqueue_pick(std::path::Path::new("/nowhere"), "Hard drive"), Some(("Grand Theft Auto V".to_string(), 2)));
+        assert_eq!(store.waiting.len(), 2);
+        // Neither is played from more than the one disc.
+        assert!(store.waiting.iter().all(|w| w.install.as_ref().is_some_and(|i| i.disk.is_none())));
+        assert!(store.set_queued(set));
+    }
+
+    #[test]
+    fn chapters_can_be_left_for_later() {
+        let mut store = stocked();
+        let set = find(&mut store, "Lost Odyssey");
+        store.open_pick(set, "");
+        assert_eq!(store.pick.as_ref().unwrap().items.len(), 4);
+        // Up from the button: the format, then the last disc.
+        store.press(Button::Up);
+        store.press(Button::Up);
+        assert_eq!(store.press(Button::A), Ask::Moved);
+        assert_eq!(store.pick.as_ref().unwrap().chosen().count(), 3);
+        store.enqueue_pick(std::path::Path::new("/nowhere"), "Hard drive");
+        let disks: Vec<_> = store.waiting.iter().map(|w| w.install.as_ref().unwrap().disk).collect();
+        assert_eq!(disks, [Some(1), Some(2), Some(3)]);
+
+        // With the first three here, the fourth alone is offered, of the same
+        // release.
+        let region = store.sets.versions(store.sets.get(set).unwrap())[0];
+        store.installed = store.waiting.drain(..).map(|w| w.title.file.into_owned()).collect();
+        store.open_pick(set, "Japan");
+        let pick = store.pick.as_ref().unwrap();
+        assert_eq!(store.sets.versions(store.sets.get(set).unwrap())[pick.version].title, region.title);
+        assert_eq!(pick.chosen().count(), 1);
+        assert_eq!(store.had(set), Some((3, 4)));
+        assert_eq!(store.press(Button::A), Ask::Confirm);
+    }
+
+    #[test]
+    fn the_release_is_picked_from_a_list() {
+        let mut store = stocked();
+        let set = find(&mut store, "Halo 4");
+        store.open_pick(set, "Germany");
+        let regions = |store: &Store| {
+            let version = store.sets.versions(store.sets.get(set).unwrap())[store.pick.as_ref().unwrap().version];
+            crate::discsets::read(&store.titles[version.title as usize].file).regions.to_string()
+        };
+        // The region picked before.
+        assert_eq!(regions(&store), "Germany");
+        // Up to the release and into its list, then to the first.
+        for _ in 0..4 {
+            store.press(Button::Up);
+        }
+        assert_eq!(store.press(Button::A), Ask::Moved);
+        while store.pick.as_ref().unwrap().choosing != Some(0) {
+            store.press(Button::Up);
+        }
+        assert_eq!(store.press(Button::A), Ask::Measure);
+        assert_eq!(regions(&store), "World");
+        // A release without a second disc of its own has the one that serves.
+        assert_eq!(store.pick.as_ref().unwrap().items.len(), 2);
+        assert_eq!(store.press(Button::B), Ask::Moved);
+        assert!(store.pick.is_none());
+    }
+
+    #[test]
+    fn the_list_of_downloads_outlasts_the_dashboard() {
+        let home = std::env::temp_dir().join(format!("flux-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut store = stocked();
+        assert_eq!(store.restore(&home), 0);
+        let set = find(&mut store, "Grand Theft Auto V");
+        store.open_pick(set, "");
+        store.enqueue_pick(&home, "Hard drive");
+        let asked: Vec<_> = store.waiting.iter().cloned().collect();
+        assert_eq!(asked.len(), 2);
+
+        // Started again, both are there as they were, the list unread.
+        drive::settle();
+        let mut again = Store::new(None, Vec::new());
+        assert_eq!(again.restore(&home), 2);
+        assert_eq!(again.waiting.iter().cloned().collect::<Vec<_>>(), asked);
+        assert!(again.is_queued(&asked[1].title) && again.stoppable());
+
+        // A drive that is not plugged in keeps what is for it for later.
+        again.resume(&[], [|| {}; 3]);
+        assert!(again.active.is_none() && again.waiting() == 0 && again.stoppable());
+        drive::settle();
+        assert_eq!(Store::new(None, Vec::new()).restore(&home), 2);
+
+        // Stopping forgets them for good.
+        again.stop_all();
+        assert!(!again.stoppable());
+        drive::settle();
+        assert_eq!(Store::new(None, Vec::new()).restore(&home), 0);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn an_offer_is_accepted_or_let_go() {
         let mut store = store();
-        let mut disc = title("d.zip", "A Disc", Kind::Image);
-        disc.size = 6 << 30;
-        store.offer = Some(Offer { title: disc, extract: false, have: 0, there: false });
+        let mut big = title("d.zip", "A Big One", Kind::Arcade);
+        big.size = 6 << 30;
+        store.offer = Some(Offer { title: big, have: 0, there: false });
         assert_eq!(store.press(Button::Down), Ask::Nothing);
-        assert_eq!(store.press(Button::Right), Ask::Moved);
-        assert!(store.offer.as_ref().unwrap().extract);
         assert_eq!(store.press(Button::X), Ask::NextDrive);
         assert_eq!(store.press(Button::A), Ask::Confirm);
         let volume = Volume { name: "Hard drive".into(), root: PathBuf::new(), total: 100 << 30, free: 10 << 30 };

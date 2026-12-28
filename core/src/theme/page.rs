@@ -119,6 +119,7 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, page: &Page) {
     let mut tags = vec![game.category.name().to_string()];
     tags.extend((!info.genre.is_empty()).then(|| info.genre.clone()));
     tags.extend((!info.released.is_empty()).then(|| date(&info.released)));
+    tags.extend(game.disc_count());
     tags.push(game.volume.clone());
     tags.extend(model.config.is_favourite(&game.key()).then(|| "Favourite".to_string()));
     let mut across = x;

@@ -108,6 +108,17 @@ pub trait Platform {
         [self.worker(); crate::art::LOADERS]
     }
 
+    /// Whether DashLaunch hands a game its other discs itself, or `None`
+    /// where that cannot be told.
+    fn disc_swap(&mut self) -> Option<bool> {
+        None
+    }
+
+    /// Turns that on until the console restarts, and says whether it did.
+    fn enable_disc_swap(&mut self) -> bool {
+        false
+    }
+
     /// Records something worth knowing later.
     fn note(&mut self, _line: &str) {}
 

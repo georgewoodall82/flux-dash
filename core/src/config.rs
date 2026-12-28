@@ -169,6 +169,14 @@ pub struct Config {
     pub update_drive: String,
     /// The drive games are downloaded to, by name.
     pub store_drive: String,
+    /// The region last picked for a game from discs.
+    pub store_region: String,
+    /// The disc last started of games on several: what names the game, and its
+    /// number.
+    pub discs: Vec<(String, u8)>,
+    /// Whether DashLaunch's disc swapping is to be turned on for such a game:
+    /// `None` until asked.
+    pub disc_swap: Option<bool>,
     /// Whether the FTP server runs, the password it asks for, and its port.
     pub ftp: bool,
     pub ftp_password: String,
@@ -201,6 +209,9 @@ impl Default for Config {
             names: Vec::new(),
             update_drive: String::new(),
             store_drive: String::new(),
+            store_region: String::new(),
+            discs: Vec::new(),
+            disc_swap: None,
             ftp: false,
             ftp_password: ftp::PASSWORD.to_string(),
             ftp_port: ftp::PORT,
@@ -245,6 +256,15 @@ impl Config {
                 "recent" if !value.is_empty() && config.recent.len() < RECENT_LIMIT => config.recent.push(value.to_string()),
                 "update_drive" => config.update_drive = value.to_string(),
                 "store_drive" => config.store_drive = value.to_string(),
+                "store_region" => config.store_region = value.to_string(),
+                "disc_swap" => config.disc_swap = Some(value == "1"),
+                "disc" => {
+                    if let Some((game, number)) = value.rsplit_once('|')
+                        && let Ok(number) = number.parse()
+                    {
+                        config.set_disc(game, number);
+                    }
+                }
                 "ftp" => config.ftp = value == "1",
                 "ftp_password" if !value.is_empty() => config.ftp_password = value.to_string(),
                 "ftp_port" => config.ftp_port = value.parse().unwrap_or(ftp::PORT),
@@ -295,6 +315,15 @@ impl Config {
         line("ftp_password", &self.ftp_password);
         if self.ftp_port != ftp::PORT {
             line("ftp_port", &self.ftp_port.to_string());
+        }
+        if !self.store_region.is_empty() {
+            line("store_region", &self.store_region);
+        }
+        for (game, number) in &self.discs {
+            line("disc", &format!("{game}|{number}"));
+        }
+        if let Some(on) = self.disc_swap {
+            line("disc_swap", if on { "1" } else { "0" });
         }
         if !self.store_drive.is_empty() {
             line("store_drive", &self.store_drive);
@@ -373,6 +402,16 @@ impl Config {
 
     pub fn name_of(&self, game: &str) -> Option<&str> {
         self.names.iter().find(|(p, _)| p == game).map(|(_, name)| name.as_str())
+    }
+
+    /// The disc of `game` started last.
+    pub fn disc_of(&self, game: &str) -> Option<u8> {
+        self.discs.iter().find(|(key, _)| key == game).map(|(_, number)| *number)
+    }
+
+    pub fn set_disc(&mut self, game: &str, number: u8) {
+        self.discs.retain(|(key, _)| key != game);
+        self.discs.push((game.to_string(), number));
     }
 
     /// Gives a game another name; an empty one gives it its own back.

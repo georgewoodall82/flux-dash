@@ -170,6 +170,9 @@ pub struct PackageHeader {
     pub title: String,
     /// The embedded picture, PNG.
     pub thumbnail: Option<Vec<u8>>,
+    /// Which disc of how many it was made from: zeros where it does not say.
+    pub disc: u8,
+    pub discs: u8,
 }
 
 /// The header of a `CON`, `LIVE` or `PIRS` package.
@@ -192,7 +195,8 @@ pub fn package_header(bytes: &[u8]) -> Option<PackageHeader> {
         .filter(|&size| size > 0 && size <= 0x4000)
         .and_then(|size| bytes.get(0x171a..0x171a + size as usize))
         .map(<[u8]>::to_vec);
-    Some(PackageHeader { content_type: be32(bytes, 0x344)?, title_id: be32(bytes, 0x360)?, title, thumbnail })
+    let [disc, discs] = bytes.get(0x366..0x368)?.try_into().ok()?;
+    Some(PackageHeader { content_type: be32(bytes, 0x344)?, title_id: be32(bytes, 0x360)?, title, thumbnail, disc, discs })
 }
 
 #[cfg(test)]

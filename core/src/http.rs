@@ -448,6 +448,11 @@ impl Ranges {
         Ranges { url: url.to_string(), credentials: credentials.clone(), link: None }
     }
 
+    /// Lets the connection go, so that the next read makes a new one.
+    pub fn reconnect(&mut self) {
+        self.link = None;
+    }
+
     /// Fills `into` with the file's bytes from `from`. `arrived` is told of
     /// each lot as it comes, and ends it by answering `false`.
     pub fn read(&mut self, from: u64, into: &mut [u8], arrived: &mut dyn FnMut(usize) -> bool) -> io::Result<Part> {

@@ -43,12 +43,54 @@ pub struct Game {
     /// The picture inside a package.
     pub thumbnail: Option<Vec<u8>>,
     pub volume: String,
+    /// Of a game on several discs, each installed by itself: all of those
+    /// here, in order, the first of them being `path`. Empty for any other.
+    pub discs: Vec<Disc>,
+}
+
+/// One of the discs of a game that came on several.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Disc {
+    pub number: u8,
+    pub path: PathBuf,
+    /// What is on it, where that was said: "Multiplayer".
+    pub label: String,
+}
+
+impl Disc {
+    /// "Disc 2  ·  Multiplayer".
+    pub fn name(&self) -> String {
+        if self.label.is_empty() { format!("Disc {}", self.number) } else { format!("Disc {}  ·  {}", self.number, self.label) }
+    }
+}
+
+/// The number of a disc's folder, named as DashLaunch looks for them.
+fn disc_folder(name: &str) -> Option<u8> {
+    let lower = name.to_ascii_lowercase();
+    lower.strip_prefix("disk").or_else(|| lower.strip_prefix("disc"))?.trim_start().parse().ok().filter(|&n| n > 0)
+}
+
+/// A package's title without the disc it names at its end, and what it says is
+/// on that disc.
+fn without_disc(title: &str) -> (&str, &str) {
+    let said = title.strip_suffix(')').and_then(|rest| rest.rsplit_once(" (")).and_then(|(name, tag)| {
+        let tag = tag.strip_prefix("Disc ").or_else(|| tag.strip_prefix("Disk "))?;
+        let (number, label) = tag.split_once(", ").unwrap_or((tag, ""));
+        number.parse::<u8>().ok()?;
+        Some((name, label))
+    });
+    said.unwrap_or((title, ""))
 }
 
 /// Where a game that is only on the disc in the drive says it is.
 pub const DISC_VOLUME: &str = "Disc drive";
 
 impl Game {
+    /// "4 discs", of a game played from several.
+    pub fn disc_count(&self) -> Option<String> {
+        (self.discs.len() > 1).then(|| format!("{} discs", self.discs.len()))
+    }
+
     /// What names the game in the settings file.
     pub fn key(&self) -> String {
         // Every disc's program has the same path.
@@ -131,15 +173,46 @@ pub fn removable(game: &Game, volumes: &[Volume], chosen: &[String], home: &Path
     }
     let inside = |path: &Path| volumes.iter().any(|v| path != v.root && path.starts_with(&v.root));
     if game.kind == LaunchKind::Package {
-        let name = game.path.file_name()?.to_string_lossy();
-        let data = game.path.with_file_name(format!("{name}.data"));
-        return inside(&game.path).then(|| vec![game.path.clone(), data]);
+        let discs = game.discs.iter().map(|disc| &disc.path);
+        let mut removed = Vec::new();
+        for path in std::iter::once(&game.path).chain(discs.filter(|&path| *path != game.path)) {
+            let name = path.file_name()?.to_string_lossy();
+            inside(path).then_some(())?;
+            removed.extend([path.clone(), path.with_file_name(format!("{name}.data"))]);
+        }
+        return Some(removed);
     }
-    let folder = game.path.parent()?;
+    let mut folder = game.path.parent()?;
+    // A disc's folder is one of several in the game's.
+    if game.kind == LaunchKind::Xex && folder.file_name().is_some_and(|name| disc_folder(&name.to_string_lossy()).is_some()) {
+        folder = folder.parent()?;
+    }
     let top = folder.parent().is_some_and(|above| volumes.iter().any(|v| v.root == above));
     let usual = folder.file_name().is_some_and(|name| FOLDERS.iter().any(|(f, _)| name.eq_ignore_ascii_case(f)) || name.eq_ignore_ascii_case("Content"));
     let kept = (top && usual) || chosen.iter().any(|c| Path::new(c).starts_with(folder)) || home.starts_with(folder);
     (inside(folder) && !kept).then(|| vec![folder.to_path_buf()])
+}
+
+/// The list of what discs added to the content of `game`'s title, which goes
+/// when the game does: `None` while another copy of the title is on the drive.
+pub fn disc_content(game: &Game, games: &[Game], volumes: &[Volume]) -> Option<PathBuf> {
+    let title = game.title_id.filter(|&id| id != 0 && game.volume != DISC_VOLUME)?;
+    if games.iter().any(|other| other.volume == game.volume && other.title_id == game.title_id && other.path != game.path) {
+        return None;
+    }
+    let volume = volumes.iter().find(|v| v.name == game.volume)?;
+    Some(volume.root.join("Content").join("0000000000000000").join(format!("{title:08X}")).join(crate::iso::ADDED))
+}
+
+/// The files a list of them names, which are beside it or below, and the list.
+pub fn listed(list: &Path) -> Vec<PathBuf> {
+    let Some(folder) = list.parent() else { return Vec::new() };
+    let Ok(text) = fs::read_to_string(list) else { return Vec::new() };
+    let below = |line: &str| {
+        let parts: Vec<&str> = line.split('/').collect();
+        parts.iter().all(|part| !part.is_empty() && *part != ".." && *part != "." && !part.contains(['\\', ':'])).then(|| parts.iter().fold(folder.to_path_buf(), |at, part| at.join(part)))
+    };
+    text.lines().filter_map(below).chain([list.to_path_buf()]).collect()
 }
 
 /// Where covers picked by hand are kept, under `Covers`.
@@ -157,7 +230,9 @@ pub fn cover_of(home: &Path, game: &Game) -> Option<PathBuf> {
     let scanner = Scanner::new(home);
     let own = || {
         let folder = game.path.parent().filter(|_| game.kind != LaunchKind::Package && game.volume != DISC_VOLUME)?;
-        own_cover(&list(folder).ok()?)
+        // Beside the discs' folders, or in the first of them.
+        let above = folder.parent().filter(|_| !game.discs.is_empty());
+        above.and_then(|above| own_cover(&list(above).ok()?)).or_else(|| own_cover(&list(folder).ok()?))
     };
     scanner.chosen_cover(game).or_else(own).or_else(|| scanner.shared_cover(&game.name, game.title_id))
 }
@@ -231,6 +306,9 @@ impl Scanner {
         let Ok(entries) = list(dir) else {
             return;
         };
+        if find(&entries, "default.xex").is_none() && self.disc_folders(volume, name, &entries, category) {
+            return;
+        }
         let executable = find(&entries, "default.xex")
             .map(|e| (e.1.clone(), LaunchKind::Xex))
             .or_else(|| find(&entries, "default.xbe").map(|e| (e.1.clone(), LaunchKind::Xbe)));
@@ -253,7 +331,7 @@ impl Scanner {
             {
                 let header = read_start(&path, formats::HEADER_BYTES).unwrap_or_default();
                 let cover = own_cover(&entries).or_else(|| self.shared_cover(name, None));
-                self.add(Game { name: name.to_string(), path, kind: LaunchKind::Xex, category, title_id: formats::xex_title_id(&header), cover, thumbnail: None, volume: volume.name.clone() });
+                self.add(Game { name: name.to_string(), path, kind: LaunchKind::Xex, category, title_id: formats::xex_title_id(&header), cover, thumbnail: None, volume: volume.name.clone(), discs: Vec::new() });
             }
             return;
         };
@@ -269,7 +347,31 @@ impl Scanner {
         };
         let name = title.unwrap_or_else(|| name.to_string());
         let cover = own_cover(&entries).or_else(|| self.shared_cover(&name, title_id));
-        self.add(Game { name, path, kind, category, title_id, cover, thumbnail: None, volume: volume.name.clone() });
+        self.add(Game { name, path, kind, category, title_id, cover, thumbnail: None, volume: volume.name.clone(), discs: Vec::new() });
+    }
+
+    /// Takes a folder of `disk1`, `disk2` and so on as one game, and says
+    /// whether it was one.
+    fn disc_folders(&mut self, volume: &Volume, name: &str, entries: &[(String, PathBuf, bool)], category: Option<Category>) -> bool {
+        let mut discs: Vec<Disc> = entries
+            .iter()
+            .filter(|(_, _, is_dir)| *is_dir)
+            .filter_map(|(child, path, _)| {
+                let number = disc_folder(child)?;
+                let program = find(&list(path).ok()?, "default.xex")?.1.clone();
+                Some(Disc { number, path: program, label: String::new() })
+            })
+            .collect();
+        discs.sort_by_key(|disc| disc.number);
+        let Some(first) = discs.first().map(|disc| disc.path.clone()) else { return false };
+        let header = read_start(&first, formats::HEADER_BYTES).unwrap_or_default();
+        let title_id = formats::xex_title_id(&header);
+        let cover = own_cover(entries).or_else(|| first.parent().and_then(|folder| own_cover(&list(folder).ok()?))).or_else(|| self.shared_cover(name, title_id));
+        if discs.len() < 2 {
+            discs.clear();
+        }
+        self.add(Game { name: name.to_string(), path: first, kind: LaunchKind::Xex, category: category.unwrap_or(Category::Xbox360), title_id, cover, thumbnail: None, volume: volume.name.clone(), discs });
+        true
     }
 
     fn package(&mut self, volume: &Volume, path: &Path, category: Option<Category>) {
@@ -297,7 +399,15 @@ impl Scanner {
             Some(header.title_id)
         };
         let cover = self.shared_cover(&name, title_id);
+        // A game of several discs says so: they are put together at the end.
+        let discs = match header.disc {
+            number if number > 0 && header.discs > 1 && matches!(header.content_type, content_type::GAMES_ON_DEMAND | content_type::INSTALLED_GAME) => {
+                vec![Disc { number, path: path.to_path_buf(), label: without_disc(&name).1.to_string() }]
+            }
+            _ => Vec::new(),
+        };
         self.add(Game {
+            discs,
             name,
             path: path.to_path_buf(),
             kind: LaunchKind::Package,
@@ -377,7 +487,50 @@ impl Scanner {
         // The console's drives do not tell capitals apart.
         self.games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.key().to_lowercase()));
         self.games.dedup_by(|a, b| a.key().eq_ignore_ascii_case(&b.key()));
+        join_discs(&mut self.games);
+        self.games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.key().to_lowercase()));
         self.games
+    }
+}
+
+/// Makes one game of the packages that are discs of the same one. Only those
+/// on the same drive: a game cannot be handed a disc from another.
+fn join_discs(games: &mut Vec<Game>) {
+    let mut at = 0;
+    while at < games.len() {
+        if games[at].kind == LaunchKind::Package && !games[at].discs.is_empty() {
+            let mut other = at + 1;
+            while other < games.len() {
+                let (first, next) = (&games[at], &games[other]);
+                let same = next.kind == LaunchKind::Package
+                    && next.volume == first.volume
+                    && next.title_id == first.title_id
+                    && next.discs.len() == 1
+                    && first.discs.iter().all(|disc| disc.number != next.discs[0].number);
+                if !same {
+                    other += 1;
+                    continue;
+                }
+                let mut next = games.remove(other);
+                let game = &mut games[at];
+                game.discs.append(&mut next.discs);
+                game.discs.sort_by_key(|disc| disc.number);
+                // The first disc's cover and picture stand for them all.
+                if game.discs[0].path == next.path {
+                    game.cover = next.cover.or(game.cover.take());
+                    game.thumbnail = next.thumbnail.or(game.thumbnail.take());
+                }
+            }
+            let game = &mut games[at];
+            if game.discs.len() > 1 {
+                game.path = game.discs[0].path.clone();
+                game.name = without_disc(&game.name).0.to_string();
+            } else {
+                // Only one of them is here, which its name may say.
+                game.discs.clear();
+            }
+        }
+        at += 1;
     }
 }
 
@@ -457,6 +610,62 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A package that is disc `number` of `discs`.
+    fn disc_package(title: &str, title_id: u32, number: u8, discs: u8) -> Vec<u8> {
+        let mut bytes = package(title, content_type::GAMES_ON_DEMAND, title_id);
+        bytes[0x366..0x368].copy_from_slice(&[number, discs]);
+        bytes
+    }
+
+    #[test]
+    fn the_discs_of_a_game_are_one_game() {
+        let root = std::env::temp_dir().join(format!("flux-discs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let god = "Content/0000000000000000/00000007/00007000";
+        write(&root, &format!("{god}/AA"), &disc_package("Odyssey (Disc 2)", 7, 2, 4));
+        write(&root, &format!("{god}/BB"), &disc_package("Odyssey (Disc 1)", 7, 1, 4));
+        write(&root, &format!("{god}/CC"), &disc_package("Odyssey (Disc 3, Multiplayer)", 7, 3, 4));
+        // Another release of the second disc stays a game of its own.
+        write(&root, &format!("{god}/DD"), &disc_package("Odyssey (Disc 2)", 7, 2, 4));
+        // One disc alone keeps its name.
+        write(&root, "Content/0000000000000000/00000008/00007000/EE", &disc_package("Lonely (Disc 2)", 8, 2, 2));
+        write(&root, "Games/Saga/disk1/default.xex", &xex(9));
+        write(&root, "Games/Saga/disk2/default.xex", &xex(9));
+        write(&root, "Games/Saga/cover.jpg", b"jpg");
+
+        let volume = Volume { name: "Hard drive".into(), root: root.clone(), total: 0, free: 0 };
+        let mut scanner = Scanner::new(&root);
+        scanner.volume(&volume, &[]);
+        let games = scanner.finish();
+        let found: Vec<_> = games.iter().map(|g| (g.name.as_str(), g.discs.iter().map(Disc::name).collect::<Vec<_>>())).collect();
+        assert_eq!(
+            found,
+            [
+                ("Lonely (Disc 2)", vec![]),
+                ("Odyssey", vec!["Disc 1".to_string(), "Disc 2".to_string(), "Disc 3  ·  Multiplayer".to_string()]),
+                ("Odyssey (Disc 2)", vec![]),
+                ("Saga", vec!["Disc 1".to_string(), "Disc 2".to_string()]),
+            ]
+        );
+        let odyssey = &games[1];
+        assert_eq!(odyssey.path, odyssey.discs[0].path);
+        // Deleting a game takes every disc of it, and nothing else.
+        let volumes = [volume];
+        let removed = removable(odyssey, &volumes, &[], &root.join("Flux")).unwrap();
+        assert_eq!(removed.len(), 6);
+        assert_eq!(removable(&games[3], &volumes, &[], &root.join("Flux")), Some(vec![root.join("Games/Saga")]));
+        assert_eq!(games[3].cover, Some(root.join("Games/Saga/cover.jpg")));
+        // And what an install disc of the title added, unless another copy of
+        // it is staying.
+        assert_eq!(disc_content(odyssey, &games, &volumes), None);
+        let list = disc_content(&games[3], &games, &volumes).unwrap();
+        assert!(list.ends_with("00000009/flux-disc-content.txt"));
+        write(&root, "Content/0000000000000000/00000009/flux-disc-content.txt", b"00000002/EXTRA\n../../../x\n");
+        assert_eq!(listed(&list), [root.join("Content/0000000000000000/00000009/00000002/EXTRA"), list.clone()]);
+        assert_eq!(cover_of(&root, &games[3]), games[3].cover);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn takes_homebrew_by_another_name_than_default() {
         let root = std::env::temp_dir().join(format!("flux-library-named-{}", std::process::id()));
@@ -504,7 +713,7 @@ mod tests {
     fn deleting_takes_a_games_own_folder_and_nothing_that_holds_more() {
         let volumes = [Volume { name: "Drive".into(), root: "/d".into(), total: 0, free: 0 }];
         let chosen = ["/d/Mine".to_string()];
-        let game = |path: &str, kind| Game { name: "G".into(), path: path.into(), kind, category: Category::Xbox360, title_id: None, cover: None, thumbnail: None, volume: "Drive".into() };
+        let game = |path: &str, kind| Game { name: "G".into(), path: path.into(), kind, category: Category::Xbox360, title_id: None, cover: None, thumbnail: None, volume: "Drive".into(), discs: Vec::new() };
         let removes = |path: &str| removable(&game(path, LaunchKind::Xex), &volumes, &chosen, Path::new("/d/Apps/flux"));
         assert_eq!(removes("/d/Games/Halo/default.xex"), Some(vec![PathBuf::from("/d/Games/Halo")]));
         assert_eq!(removes("/d/Halo/default.xex"), Some(vec![PathBuf::from("/d/Halo")]));

@@ -309,9 +309,30 @@ fn main() {
         preview.app.model.store.account = Some(account);
         preview.press(&[pad::A]);
         preview.shot("store-disc-choice");
-        preview.press(&[pad::RIGHT]);
-        preview.shot("store-disc-folder");
         preview.press(&[pad::B]);
+        // Games of several discs, found by name.
+        for (shot, name) in [("gta", "grand theft auto v"), ("halo", "halo 4"), ("odyssey", "lost odyssey"), ("borderlands", "borderlands"), ("noire", "l.a. noire")] {
+            preview.app.model.store.query = name.to_string();
+            preview.app.model.store.at = 0;
+            preview.app.model.store.refilter();
+            let store = &preview.app.model.store;
+            let at = store.shown.iter().position(|&i| store.row_name(i).eq_ignore_ascii_case(name));
+            preview.app.model.store.at = at.unwrap_or(0);
+            preview.shot(&format!("store-{shot}-list"));
+            preview.press(&[pad::A]);
+            preview.shot(&format!("store-{shot}"));
+            if shot == "odyssey" {
+                preview.press(&[pad::UP, pad::UP, pad::A]);
+                preview.shot("store-odyssey-fewer");
+                preview.press(&[pad::UP, pad::UP, pad::UP, pad::UP, pad::A]);
+                preview.shot("store-odyssey-releases");
+                preview.press(&[pad::B]);
+            }
+            preview.press(&[pad::B]);
+        }
+        preview.app.model.store.query.clear();
+        preview.app.model.store.at = 0;
+        preview.app.model.store.refilter();
         let title = preview.app.model.store.chosen().cloned().expect("a disc");
         preview.app.model.store.pretend(title, "Hard drive", flux_core::store::Phase::Converting, 0.37, 0.0);
         preview.shot("store-converting");

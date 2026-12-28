@@ -13,6 +13,7 @@ use flux_core::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Tempe
 use xbox360_audio::{Clip, Output};
 use xbox360::sys::xam::{self, UserIndex, XnCaller};
 use xbox360::sys::xboxkrnl::{self, FirmwareRequest, Kthread};
+use xbox360::dashlaunch;
 use xbox360::xam::user::{self, SigninKind};
 
 use crate::avatar::Avatars;
@@ -281,6 +282,16 @@ impl Platform for Console {
         let mut path = [0; 256];
         let length = xboxkrnl::ExLoadedImageName.get().map_or(0, |name| name.copy_to(&mut path));
         path[..length].starts_with(br"\Device\Mass")
+    }
+
+    fn disc_swap(&mut self) -> Option<bool> {
+        Some(dashlaunch::Options::current()?.get(c"autoswap")? != 0)
+    }
+
+    fn enable_disc_swap(&mut self) -> bool {
+        let on = dashlaunch::Options::current().is_some_and(|options| options.set(c"autoswap", 1));
+        BootLog::append().line(&format!("disc swapping: {}", if on { "turned on" } else { "DashLaunch did not take it" }));
+        on
     }
 
     fn launch(&mut self, path: &Path, kind: LaunchKind) -> Result<(), String> {

@@ -39,6 +39,9 @@ In `core/src/`:
 | `library.rs`, `formats.rs`, `disc.rs` | Finding and naming games, the disc drive |
 | `covers.rs`, `details.rs`, `http.rs` | Downloading art and game details. `http.rs` also does HTTPS (TLS from the fork's `xbox360-tls`), forms, cookies and streamed bodies |
 | `archive.rs` | The Internet Archive's list, sign-in, download, unzip (`xbox360-zip`) and install |
+| `discsets.rs` | Which of the Archive's disc images are one game: releases, discs and what each is for |
+| `pick.rs` | The window that asks which release and discs to get |
+| `queue.rs` | The downloads not finished, kept in `download-queue.txt` to carry on with |
 | `homebrew.rs` | ConsoleMods' homebrew lists, install (`xbox360-7z`) and updates |
 | `store.rs`, `theme/store.rs` | The Marketplace (hub, Games, DLC, Homebrew): its state and its drawing |
 | `parallel.rs` | One file over several connections, written in order, so a `.part` is always the start of the file |
@@ -182,7 +185,13 @@ the CPU driver.
   measured since.
 - Stopping deletes all a download has on the drive. A download that fails, or
   is cut off by the power, is kept to carry on from.
-- `parallel.rs` holds up to 48 chunks of 512 KiB in memory. Stopping loses those
+- The whole file waits on the next chunk, so one slow connection can stop a
+  download. `parallel.rs` asks a second connection for any chunk that is
+  overdue (twice the usual time) at once, and up to four in all. `boot.log`
+  says how long the next chunk was waited for and how many were on their way.
+- `parallel.rs` holds up to 128 chunks of 512 KiB (64 MB) in memory, about
+  seven seconds of download at 9 MB/s, so that a slow chunk can be had again
+  before the rest have to stop. Stopping loses those
   not yet written in order.
 - The Archive's password is sent once to `xauthn` and never stored; only the
   `logged-in-user` and `logged-in-sig` cookies are. The cookie goes only to
@@ -200,6 +209,24 @@ the CPU driver.
 - To try installing in Xenia, point `homebrew::REPOSITORY` at an `http.server`
   on the PC and let `store_drives` take the "Dashboard folder", in a throwaway
   build. Xenia does not list what was moved until it is restarted.
+
+## Games on several discs
+
+- `discsets.rs` reads Redump file names. Its tests run over the whole baked
+  list, and `cargo test -p flux-core dump -- --ignored --nocapture` prints every
+  set of several discs: read it after changing the rules or `games.bin`.
+- What a disc needs is decided from what is on it, not its name: files under
+  `Content\0000000000000000\` are copied to the drive, and a disc with little
+  else is not installed as a game (`iso::installs`). No one has seen inside the
+  Archive's zips, and none of this has been tried with a real disc.
+- Some roles are only known from outside the name (Halo 4's disc 2 adds content,
+  Metal Gear Solid V's disc 1 installs). Add such cases to `discsets.rs`.
+- What a disc adds to `Content` is listed in the title's folder
+  (`flux-disc-content.txt`), so deleting the game can take it.
+- DashLaunch's `autoswap` hands a game its other discs: packages must be on the
+  same drive, folders named `disk1`, `disk2` in one parent. Flux sets it in
+  memory through `launch.xex` exports 9 and 10 (`dashlaunch::Options`), once the
+  user has said yes. Not yet tried on the console.
 
 ## Indie games
 
