@@ -12,6 +12,7 @@ use crate::canvas::{Canvas, Color, Rect};
 use crate::config::{GameList, ThemeKind};
 use crate::input::Button;
 use crate::library::{Category, Game};
+use crate::covers;
 use crate::page;
 use crate::theme::{self, Palette, WRAP_SPINE, progress};
 
@@ -359,6 +360,19 @@ fn picture(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: 
     // The whole picture is taller than what is shown of it.
     let (width, height) = (rect.w * canvas.scale(), rect.h / (1.0 - BANNER) * canvas.scale());
     let across = width / (1.0 - WRAP_SPINE[1]);
+    // The store's own picture of the front, where there is one: the right
+    // edition and framed evenly, which a scanned wrap may not be.
+    let official = game.title_id.and_then(|id| Some((id, covers::front_of(game.cover.as_deref()?, id)?)));
+    if let Some((id, path)) = official
+        && let Some(mut front) = art.file(&path)
+    {
+        // Cut at the same height on every one. Indie art has its own banner.
+        if id >> 16 != 0x5855 {
+            front.banner = covers::STORE_BANNER;
+        }
+        card(canvas, front, front.sized(width, height), 0.0, rect, radius);
+        return;
+    }
     let picture = art.get(index, game, across, height);
     if let Some(picture) = picture {
         let wrap = theme::is_wrap(picture);

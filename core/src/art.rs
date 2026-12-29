@@ -967,6 +967,12 @@ impl Art {
         true
     }
 
+    /// Forgets what is known of the picture in the file at `path`, which has
+    /// been written.
+    pub fn forget_file(&mut self, path: &Path, store: &mut dyn TextureStore) {
+        self.forget(&format!("{FILE_KEY}{}", path.to_string_lossy()), store);
+    }
+
     /// Forgets the picture of one game, whose cover has changed.
     pub fn forget(&mut self, key: &str, store: &mut dyn TextureStore) {
         if let Some(Entry::Ready { picture, .. }) = self.entries.remove(key) {

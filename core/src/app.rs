@@ -1283,6 +1283,10 @@ impl<P: Platform> App<P> {
                 }
                 true
             }
+            covers::Event::Front { path } => {
+                self.art.forget_file(&path, store);
+                true
+            }
             covers::Event::Described { title_id, info, name } => {
                 if let Some(path) = info.picture.clone() {
                     self.prepare_screenshot(path);

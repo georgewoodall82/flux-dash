@@ -94,7 +94,10 @@ that `Covers` folder, named after the title ID. First every game with no cover
 gets the small front from Microsoft's store, so the library has its art within
 moments. Then, three titles at a time, come the whole wraps (back, spine and
 front) from [XboxUnity](https://xboxunity.net), which take the fronts' place.
-When it has none or does not answer, the front stays, and XboxUnity is tried
+A game's editions share a title ID, so the store's picture, which is kept in
+`Covers/Fronts`, picks the wrap: the first whose front looks like it. A wrap
+fetched by an earlier version of Flux that shows another edition is changed for
+one that does, at the first start with a network. When XboxUnity has none or does not answer, the front stays, and XboxUnity is tried
 again at a later start. The picture, developer and description shown by the
 game list come from Microsoft's store servers and go into a `Details` folder.
 
@@ -197,6 +200,8 @@ Flux's own theme. The chosen game's picture from the store fills the screen,
 with its maker, name, rating, genre, year and description over it and the covers
 along the foot, every one the same shape. Flux finds the banner across the top of
 a cover in the picture itself and trims it off; a cover with none is shown whole.
+Where Flux fetched the cover, Prism shows the store's own picture of the front,
+which is framed evenly, as a scan of a case may not be.
 The whole interface takes its colour from the cover, menus and
 game pages included; choosing a colour under Appearance fixes it instead. A game
 with no picture gets its cover, large, in its own light.

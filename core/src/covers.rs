@@ -7,6 +7,10 @@
 //! spine and front) from XboxUnity, its details and its screenshot. Where
 //! XboxUnity has no wrap or does not answer, the front stays, and XboxUnity is
 //! asked again another time if it was down. A few titles are fetched at once.
+//!
+//! The store's picture is kept too, in `Covers/Fronts`. A title id is shared by
+//! a game's editions, so it says which wrap to take: the first whose front
+//! looks like it. A wrap taken before that, of other art, is changed for one.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,6 +22,7 @@ use std::time::{Duration, Instant};
 use crate::details;
 use crate::drive;
 use crate::http;
+use crate::theme::WRAP_SPINE;
 
 /// The most a cover or a list of covers may weigh.
 pub(crate) const LIMIT: usize = 4 << 20;
@@ -38,6 +43,17 @@ const BUSY_WAIT: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 100
 const NONE: &str = "none";
 /// Marks a front that was taken because XboxUnity did not answer.
 const RETRY: &str = "retry";
+/// Where, under the covers, the store's pictures of the fronts are kept.
+pub const FRONTS: &str = "Fronts";
+/// The share of a store picture's height that the banner at its top takes.
+pub const STORE_BANNER: f32 = 38.0 / 300.0;
+/// Wraps whose fronts are looked at for one like the store's.
+const LOOKED_AT: usize = 8;
+/// How alike two fronts are, at least, when they are of the same art. Scans of
+/// it give 0.8 and more, other art 0.5 and less.
+const ALIKE: f32 = 0.7;
+/// Cells across and down that a front is compared by.
+const CELLS: [usize; 2] = [12, 16];
 
 /// Where the sources are, apart so that tests can stand in for them.
 pub struct Sources {
@@ -90,6 +106,8 @@ pub struct Progress {
 #[derive(Debug)]
 pub enum Event {
     Saved { title_id: u32, path: PathBuf },
+    /// The store's picture of a front has been saved.
+    Front { path: PathBuf },
     /// What a title is about has been saved, with the store's name for it.
     Described { title_id: u32, info: details::Info, name: String },
     Progress(Progress),
@@ -279,10 +297,69 @@ fn store_front(sources: &Sources, title_id: u32) -> Result<Option<Vec<u8>>, Stri
     }
 }
 
-/// XboxUnity's best wrap. `None` when it has none.
-fn best_wrap(sources: &Sources, title_id: u32) -> Result<Option<Vec<u8>>, String> {
+/// The front of a cover, a whole wrap or the front alone, without its banner:
+/// a few cells of colour, their average taken off and their length made one.
+/// Two of these multiplied say how alike the pictures are, however bright each
+/// scan is.
+fn sketch(bytes: &[u8]) -> Option<Vec<f32>> {
+    let image = xbox360_image::decode(bytes).ok()?;
+    let (width, height) = (image.width().get() as usize, image.height().get() as usize);
+    let left = if width > height { (width as f32 * WRAP_SPINE[1]) as usize } else { 0 };
+    let top = (height as f32 * STORE_BANNER) as usize;
+    let (across, down) = (width - left, height - top);
+    if across < CELLS[0] || down < CELLS[1] {
+        return None;
+    }
+    let pixels = image.pixels();
+    let mut cells = Vec::with_capacity(CELLS[0] * CELLS[1] * 3);
+    for row in 0..CELLS[1] {
+        let rows = top + down * row / CELLS[1]..top + down * (row + 1) / CELLS[1];
+        for column in 0..CELLS[0] {
+            let columns = left + across * column / CELLS[0]..left + across * (column + 1) / CELLS[0];
+            let mut sum = [0u32; 3];
+            for y in rows.clone() {
+                for pixel in &pixels[y * width + columns.start..y * width + columns.end] {
+                    for (total, channel) in sum.iter_mut().zip([pixel.red(), pixel.green(), pixel.blue()]) {
+                        *total += u32::from(channel);
+                    }
+                }
+            }
+            let count = (rows.len() * columns.len()) as f32;
+            cells.extend(sum.map(|total| total as f32 / count));
+        }
+    }
+    let mean = cells.iter().sum::<f32>() / cells.len() as f32;
+    cells.iter_mut().for_each(|cell| *cell -= mean);
+    let length = cells.iter().map(|cell| cell * cell).sum::<f32>().sqrt();
+    if length < 1.0 {
+        return None;
+    }
+    cells.iter_mut().for_each(|cell| *cell /= length);
+    Some(cells)
+}
+
+fn alike(a: &[f32], b: &[f32]) -> bool {
+    a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>() >= ALIKE
+}
+
+/// Which of `wraps` has a front like `official`, the store's picture.
+fn matching(wraps: &[Wrap], official: &[u8]) -> Option<usize> {
+    let official = sketch(official)?;
+    wraps.iter().take(LOOKED_AT).position(|wrap| {
+        http::get(&wrap.front, LIMIT).is_ok_and(|front| front.status == 200 && sketch(&front.body).is_some_and(|front| alike(&official, &front)))
+    })
+}
+
+/// XboxUnity's best wrap: the first that looks like `official`, and else the
+/// first of all. `None` when it has none.
+fn best_wrap(sources: &Sources, title_id: u32, official: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
+    let mut wraps = list(&sources.unity, title_id)?;
+    if let Some(at) = official.and_then(|official| matching(&wraps, official)) {
+        let wrap = wraps.remove(at);
+        wraps.insert(0, wrap);
+    }
     let mut failed = None;
-    for wrap in list(&sources.unity, title_id)?.iter().take(TRIES) {
+    for wrap in wraps.iter().take(TRIES) {
         match http::get(&wrap.url, LIMIT) {
             Ok(picture) if picture.status == 200 && picture_type(&picture.body).is_some() => return Ok(Some(picture.body)),
             Ok(picture) => failed = Some(format!("XboxUnity gave status {}", picture.status)),
@@ -292,10 +369,43 @@ fn best_wrap(sources: &Sources, title_id: u32) -> Result<Option<Vec<u8>>, String
     failed.map_or(Ok(None), Err)
 }
 
+/// What a cover that is here already is, beside the store's picture.
+#[derive(Debug, PartialEq, Eq)]
+enum Standing {
+    /// One fetched earlier, of that art or with nothing closer to be had.
+    Right,
+    /// One fetched earlier, of other art: this instead.
+    Instead(Vec<u8>),
+    /// One the user put there.
+    Theirs,
+}
+
+fn standing(sources: &Sources, title_id: u32, cover: &[u8], official: &[u8]) -> Result<Standing, String> {
+    if cover == official {
+        return Ok(Standing::Right);
+    }
+    let wraps = list(&sources.unity, title_id)?;
+    // Only one that came from XboxUnity, going by its size, is to be changed.
+    if !wraps.iter().any(|wrap| wrap.size == cover.len() as u64) {
+        return Ok(Standing::Theirs);
+    }
+    let Some(wanted) = sketch(official) else { return Ok(Standing::Right) };
+    if sketch(cover).is_some_and(|cover| alike(&wanted, &cover)) {
+        return Ok(Standing::Right);
+    }
+    let Some(at) = matching(&wraps, official) else { return Ok(Standing::Right) };
+    match http::get(&wraps[at].url, LIMIT) {
+        Ok(picture) if picture.status == 200 && picture_type(&picture.body).is_some() => Ok(Standing::Instead(picture.body)),
+        Ok(picture) => Err(format!("XboxUnity gave status {}", picture.status)),
+        Err(error) => Err(format!("XboxUnity: {error}")),
+    }
+}
+
 /// Looks for the cover of `title_id`. With `have_front` there is a front here
-/// already, so only a wrap will do.
-pub fn fetch(sources: &Sources, title_id: u32, have_front: bool) -> Found {
-    let unity_down = match best_wrap(sources, title_id) {
+/// already, so only a wrap will do. `official` is the store's picture, where
+/// it has been fetched.
+pub fn fetch(sources: &Sources, title_id: u32, have_front: bool, official: Option<&[u8]>) -> Found {
+    let unity_down = match best_wrap(sources, title_id, official) {
         Ok(Some(bytes)) => return Found::Picture { bytes, again: false },
         Ok(None) => None,
         Err(why) => Some(why),
@@ -303,7 +413,7 @@ pub fn fetch(sources: &Sources, title_id: u32, have_front: bool) -> Found {
     if have_front {
         return Found::Front { settled: unity_down.is_none() };
     }
-    match store_front(sources, title_id) {
+    match official.map_or_else(|| store_front(sources, title_id), |bytes| Ok(Some(bytes.to_vec()))) {
         Ok(Some(bytes)) => Found::Picture { bytes, again: unity_down.is_some() },
         // With XboxUnity down, the store not having it settles nothing.
         Ok(None) => unity_down.map_or(Found::Nothing, Found::Unreachable),
@@ -315,11 +425,27 @@ fn marker(dir: &Path, title_id: u32, kind: &str) -> PathBuf {
     dir.join(format!("{title_id:08X}.{kind}"))
 }
 
+/// The store's picture kept for the game whose downloaded cover is at `cover`;
+/// `None` for a cover from anywhere else, which is shown as it is.
+pub fn front_of(cover: &Path, title_id: u32) -> Option<PathBuf> {
+    let folder = cover.parent()?;
+    let stem = format!("{title_id:08X}");
+    let fetched = folder.file_name()?.eq_ignore_ascii_case("Covers") && cover.file_stem()?.eq_ignore_ascii_case(&stem);
+    fetched.then(|| marker(&folder.join(FRONTS), title_id, "jpg"))
+}
+
+/// Whether the store's picture is here, or is known not to be wanted: there is
+/// none, or the cover is the user's own.
+fn front_settled(dir: &Path, title_id: u32) -> bool {
+    let fronts = dir.join(FRONTS);
+    ["jpg", NONE].iter().any(|kind| drive::exists(&marker(&fronts, title_id, kind)))
+}
+
 /// Whether `title_id` should be looked for, given whether it has a cover that
 /// was downloaded earlier or none at all.
 pub fn wanted(dir: &Path, title_id: u32, has_cover: bool) -> bool {
     if has_cover {
-        marker(dir, title_id, RETRY).exists()
+        marker(dir, title_id, RETRY).exists() || !front_settled(dir, title_id)
     } else {
         !marker(dir, title_id, NONE).exists()
     }
@@ -328,12 +454,35 @@ pub fn wanted(dir: &Path, title_id: u32, has_cover: bool) -> bool {
 /// Forgets which covers could not be found, so that they are looked for
 /// again.
 pub fn forget_misses(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        if entry.path().extension().is_some_and(|e| e.eq_ignore_ascii_case(NONE)) {
-            let _ = fs::remove_file(entry.path());
+    for folder in [dir.to_path_buf(), dir.join(FRONTS)] {
+        let Ok(entries) = fs::read_dir(folder) else { continue };
+        for entry in entries.flatten() {
+            if entry.path().extension().is_some_and(|e| e.eq_ignore_ascii_case(NONE)) {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
+}
+
+/// Keeps the store's picture, in its turn, and says where it will be.
+fn keep_front(dir: &Path, title_id: u32, bytes: &[u8]) -> Option<PathBuf> {
+    let folder = dir.join(FRONTS);
+    // Looked for by this name, so only the store's usual kind of picture is kept.
+    if picture_type(bytes) != Some("jpg") {
+        return None;
+    }
+    let path = marker(&folder, title_id, "jpg");
+    drive::file(path.clone(), bytes.to_vec(), move |bytes| put(&folder, &format!("{title_id:08X}"), bytes).map(drop));
+    Some(path)
+}
+
+/// Notes that no store picture is to be looked for.
+fn no_front(dir: &Path, title_id: u32) {
+    let fronts = dir.join(FRONTS);
+    drive::later(move || {
+        let _ = fs::create_dir_all(&fronts);
+        let _ = fs::write(marker(&fronts, title_id, NONE), b"");
+    });
 }
 
 /// Saves what was found for `title_id`, and says where.
@@ -484,7 +633,12 @@ fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, wor
             let mut covers = 0;
             match front {
                 // To be bettered with a wrap.
-                Ok(Some(bytes)) => covers = usize::from(kept(title_id, Found::Picture { bytes, again: true }, fetching.elapsed())),
+                Ok(Some(bytes)) => {
+                    if let Some(path) = keep_front(dir, title_id, &bytes) {
+                        send(Event::Front { path });
+                    }
+                    covers = usize::from(kept(title_id, Found::Picture { bytes, again: true }, fetching.elapsed()));
+                }
                 Ok(None) => {}
                 Err(why) => send(Event::Note(format!("front {title_id:08X}: {why}"))),
             }
@@ -503,23 +657,69 @@ fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, wor
         if want.cover {
             let have_front = has_picture(dir, title_id);
             let fetching = Instant::now();
-            let found = Mutex::new(Found::Nothing);
-            patiently(&|| {
-                let new = fetch(sources, title_id, have_front);
-                let unreached = matches!(new, Found::Unreachable(_));
-                *found.lock().unwrap_or_else(PoisonError::into_inner) = new;
-                unreached
-            });
-            let found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
-            if let Found::Unreachable(why) = &found {
-                reached = false;
-                send(Event::Note(format!("cover {title_id:08X}: {why}")));
+            // The store's picture says which of the title's editions this is.
+            let held = drive::read(&marker(&dir.join(FRONTS), title_id, "jpg")).ok();
+            let mut new_front = None;
+            if held.is_none() && !front_settled(dir, title_id) {
+                let answer = Mutex::new(Ok(None));
+                patiently(&|| {
+                    let new = store_front(sources, title_id);
+                    let unreached = new.is_err();
+                    *answer.lock().unwrap_or_else(PoisonError::into_inner) = new;
+                    unreached
+                });
+                match answer.into_inner().unwrap_or_else(PoisonError::into_inner) {
+                    Ok(Some(bytes)) => new_front = Some(bytes),
+                    Ok(None) => no_front(dir, title_id),
+                    Err(why) => send(Event::Note(format!("front {title_id:08X}: {why}"))),
+                }
             }
-            if found == Found::Nothing {
-                send(Event::Note(format!("cover {title_id:08X}: none to be had")));
+            let official = held.as_ref().map(|bytes| bytes.as_slice()).or(new_front.as_deref());
+            let mut theirs = false;
+            if !have_front || drive::exists(&marker(dir, title_id, RETRY)) {
+                let found = Mutex::new(Found::Nothing);
+                patiently(&|| {
+                    let new = fetch(sources, title_id, have_front, official);
+                    let unreached = matches!(new, Found::Unreachable(_));
+                    *found.lock().unwrap_or_else(PoisonError::into_inner) = new;
+                    unreached
+                });
+                let found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
+                if let Found::Unreachable(why) = &found {
+                    reached = false;
+                    send(Event::Note(format!("cover {title_id:08X}: {why}")));
+                }
+                if found == Found::Nothing {
+                    send(Event::Note(format!("cover {title_id:08X}: none to be had")));
+                }
+                if kept(title_id, found, fetching.elapsed()) && !have_front {
+                    report(&|got| got.covers += 1);
+                }
+            } else if let Some(official) = new_front.as_deref() {
+                // A cover from before the store's picture was kept.
+                let cover = ["jpg", "png"].iter().find_map(|kind| drive::read(&marker(dir, title_id, kind)).ok());
+                match cover.map(|cover| standing(sources, title_id, &cover, official)) {
+                    Some(Ok(Standing::Instead(bytes))) => {
+                        send(Event::Note(format!("cover {title_id:08X}: changed for one like the store's")));
+                        kept(title_id, Found::Picture { bytes, again: false }, fetching.elapsed());
+                    }
+                    Some(Ok(Standing::Theirs)) => {
+                        theirs = true;
+                        no_front(dir, title_id);
+                    }
+                    Some(Ok(Standing::Right)) | None => {}
+                    // To be looked at again another time.
+                    Some(Err(why)) => {
+                        theirs = true;
+                        reached = false;
+                        send(Event::Note(format!("cover {title_id:08X}: {why}")));
+                    }
+                }
             }
-            if kept(title_id, found, fetching.elapsed()) && !have_front {
-                report(&|got| got.covers += 1);
+            if !theirs
+                && let Some(path) = new_front.and_then(|bytes| keep_front(dir, title_id, &bytes))
+            {
+                send(Event::Front { path });
             }
         }
         let mut screenshots = 0;
@@ -642,15 +842,15 @@ mod tests {
         });
         let sources = Sources { unity: base.clone(), store: base.clone(), catalog: base };
         let picture = |again| Found::Picture { bytes: JPEG.to_vec(), again };
-        assert_eq!(fetch(&sources, 1, false), picture(false));
-        assert_eq!(fetch(&sources, 2, false), picture(false));
+        assert_eq!(fetch(&sources, 1, false, None), picture(false));
+        assert_eq!(fetch(&sources, 2, false, None), picture(false));
         // A front taken while XboxUnity is down is to be bettered later.
-        assert_eq!(fetch(&sources, 3, false), picture(true));
-        assert_eq!(fetch(&sources, 4, false), Found::Nothing);
+        assert_eq!(fetch(&sources, 3, false, None), picture(true));
+        assert_eq!(fetch(&sources, 4, false, None), Found::Nothing);
         // With a front here, only a wrap is wanted.
-        assert_eq!(fetch(&sources, 1, true), picture(false));
-        assert_eq!(fetch(&sources, 3, true), Found::Front { settled: false });
-        assert_eq!(fetch(&sources, 4, true), Found::Front { settled: true });
+        assert_eq!(fetch(&sources, 1, true, None), picture(false));
+        assert_eq!(fetch(&sources, 3, true, None), Found::Front { settled: false });
+        assert_eq!(fetch(&sources, 4, true, None), Found::Front { settled: true });
 
         let dir = std::env::temp_dir().join(format!("flux-covers-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -670,10 +870,93 @@ mod tests {
         assert!(!details::wanted(&folders.details, 4));
         assert!(dir.join("00000001.jpg").exists());
         assert!(!wanted(&dir, 1, true) && wanted(&dir, 3, true));
+        // The store's picture is kept beside the wrap that bettered it.
+        assert_eq!(fs::read(dir.join(FRONTS).join("00000001.jpg")).unwrap(), SMALL);
         assert!(!wanted(&dir, 4, false));
         forget_misses(&dir);
         assert!(wanted(&dir, 4, false));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A PNG of the colour `of` gives for each place, from 0 to 1 each way.
+    fn png(width: u32, height: u32, of: impl Fn(f32, f32) -> [u8; 3]) -> Vec<u8> {
+        let mut rows = Vec::new();
+        for y in 0..height {
+            rows.push(0);
+            for x in 0..width {
+                rows.extend(of(x as f32 / width as f32, y as f32 / height as f32));
+            }
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let header = [&width.to_be_bytes()[..], &height.to_be_bytes(), &[8, 2, 0, 0, 0]].concat();
+        for (name, data) in [(b"IHDR", header), (b"IDAT", miniz_oxide::deflate::compress_to_vec_zlib(&rows, 1)), (b"IEND", Vec::new())] {
+            out.extend((data.len() as u32).to_be_bytes());
+            let body = [&name[..], &data].concat();
+            let crc = !body.iter().fold(!0u32, |crc, &byte| (0..8).fold(crc ^ u32::from(byte), |c, _| (c >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(c & 1))));
+            out.extend(body);
+            out.extend(crc.to_be_bytes());
+        }
+        out
+    }
+
+    /// The art of an edition: two of them look nothing alike.
+    fn art(edition: u32, x: f32, y: f32) -> [u8; 3] {
+        let lit = if edition == 0 { (x * 3.0) as u32 % 2 == 0 && y < 0.6 } else { y > 0.5 || x > 0.7 };
+        if lit { [200, 40, 30] } else { [20, 20, 25] }
+    }
+
+    fn banner(y: f32) -> bool {
+        y < STORE_BANNER
+    }
+
+    /// The front alone, and a whole wrap with it on the right.
+    fn front(edition: u32, width: u32) -> Vec<u8> {
+        png(width, 300, |x, y| if banner(y) { [240, 240, 240] } else { art(edition, x, (y - STORE_BANNER) / (1.0 - STORE_BANNER)) })
+    }
+
+    fn wrap(edition: u32) -> Vec<u8> {
+        png(450, 300, |x, y| match (x - WRAP_SPINE[1]) / (1.0 - WRAP_SPINE[1]) {
+            x if x < 0.0 => [90, 90, 90],
+            _ if banner(y) => [240, 240, 240],
+            x => art(edition, x, (y - STORE_BANNER) / (1.0 - STORE_BANNER)),
+        })
+    }
+
+    #[test]
+    fn takes_the_edition_the_store_shows() {
+        // The other edition is listed first, as Red Dead Redemption's is.
+        let base = serve(|path, own| match path {
+            "/api/Covers/00000001" => {
+                let one = |edition: u32| format!(r#"{{"url":"{own}/wrap{edition}","front":"{own}/front{edition}","official":true,"filesize":{}}}"#, wrap(edition).len());
+                (200, format!("[{},{}]", one(1), one(0)).into_bytes())
+            }
+            "/wrap0" => (200, wrap(0)),
+            "/wrap1" => (200, wrap(1)),
+            "/front0" => (200, front(0, 220)),
+            "/front1" => (200, front(1, 220)),
+            _ => (404, Vec::new()),
+        });
+        let sources = Sources { unity: base.clone(), store: base.clone(), catalog: base };
+        let official = front(0, 219);
+        assert_eq!(fetch(&sources, 1, false, Some(&official)), Found::Picture { bytes: wrap(0), again: false });
+        assert_eq!(fetch(&sources, 1, false, None), Found::Picture { bytes: wrap(1), again: false });
+        // A cover fetched before is changed if it is the other edition's.
+        assert_eq!(standing(&sources, 1, &wrap(1), &official), Ok(Standing::Instead(wrap(0))));
+        assert_eq!(standing(&sources, 1, &wrap(0), &official), Ok(Standing::Right));
+        assert_eq!(standing(&sources, 1, &official, &official), Ok(Standing::Right));
+        // One that did not come from XboxUnity is the user's.
+        assert_eq!(standing(&sources, 1, &front(1, 200), &official), Ok(Standing::Theirs));
+    }
+
+    #[test]
+    fn only_downloaded_covers_have_a_store_picture() {
+        let home = Path::new("flux");
+        let kept = home.join("Covers").join(FRONTS).join("545408A7.jpg");
+        assert_eq!(front_of(&home.join("Covers").join("545408A7.png"), 0x5454_08a7), Some(kept));
+        // One picked by hand, one named for its game, one in the game's folder.
+        assert_eq!(front_of(&home.join("Covers").join("Chosen").join("545408A7.jpg"), 0x5454_08a7), None);
+        assert_eq!(front_of(&home.join("Covers").join("Cinder Run.jpg"), 0x5454_08a7), None);
+        assert_eq!(front_of(&home.join("Games").join("cover.jpg"), 0x5454_08a7), None);
     }
 
     #[test]

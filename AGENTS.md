@@ -327,6 +327,18 @@ the CPU driver.
   on the PC and let `store_drives` take the "Dashboard folder", in a throwaway
   build. Xenia does not list what was moved until it is restarted.
 
+## Covers
+
+- A title id is shared by a game's editions (Red Dead Redemption and Undead
+  Nightmare), and XboxUnity's top wrap may be the other one. Microsoft's store
+  picture says which: `covers::sketch` compares the fronts (same art scored 0.8
+  and more on real ones, other art 0.5 and less).
+- The store picture is kept in `Covers/Fronts`, and Prism draws it in place of
+  the wrap for a cover Flux fetched (`covers::front_of`): it is evenly framed. A
+  `.none` there means there is none, or the cover is the user's own.
+- omni360 (`dev_assets/omni360`, AGPL, C++) is where this came from. It is a
+  reference for features only; none of its code or pictures are in Flux.
+
 ## Games on several discs
 
 - `discsets.rs` reads Redump file names. Its tests run over the whole baked
