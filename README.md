@@ -5,7 +5,8 @@ A dashboard for RGH Xbox 360s, written in Rust on a fork of
 **NXE**, **Coverflow**, **Blades** and **Prism**.
 
 If it stops while starting, hold the power button, then read `boot.log` beside
-`flux.xex`: the last line is the last step that finished. A screen that stays
+`flux.xex`: the last line is the last step that finished. The start before is in
+`boot-previous.log`. A screen that stays
 plain blue means the display works and the start-up stopped after it.
 
 ## Build
@@ -331,18 +332,23 @@ needed.
 | Back | Stop the download and clear what waits, after asking; what it had got is deleted |
 | B | Back to the three pages, and from there close |
 
-A download is fetched over thirty-two connections at once, as download managers do.
+A download is fetched over several connections at once, as download managers do:
+as many as the console's network port can keep up with, 16 to begin with and up
+to 60 from a slow server. It comes from two of the Archive's servers where both
+have it.
 It shows a bar with how much has come, how fast and how long is left.
 Several can wait in a line, and the bar stays in the corner when you leave the
 screen. A download cut off half way, by the network or the power, carries on
 from where it got to the next time. What was downloading
 or waiting is remembered too: a few seconds after Flux next starts, after a game
 or a restart, it carries on. A download that failed is tried again then. Back
-stops all of them and deletes what they had got. When it is down, the zip is unpacked and its package is put in the
-`Content` folder of the chosen drive, ready for the game list. Titles installed
-from here are marked for as long as they are still on the console, so a game you
-delete can be downloaded again. There must be room for the zip and its unpacked
-copy at once, and for what other downloads in line are still to take.
+stops all of them and deletes what they had got.
+
+The zip is unpacked as it comes and never written to the drive, so a title is
+ready moments after the last of it arrives, in the `Content` folder of the chosen
+drive. Titles installed from here are marked for as long as they are still on the
+console, so a game you delete can be downloaded again. There must be room for
+what is installed, and for what other downloads in line are still to take.
 
 ### Disc games
 
@@ -374,24 +380,26 @@ A disc is 6 to 8 GB to download and about as much installed. Several discs
 wait in line and install one at a time. An install disc is not converted: what
 it installs is written straight from the download to where it goes.
 
-As Games on Demand, a disc is converted while it downloads, so there is little
-left to wait for once it has. A download carried on after an interruption is
-converted afterwards.
+A disc is converted while it downloads, so there is little left to wait for once
+it has. The progress bar shows both: what has downloaded, and filling it from
+behind, how much of that has been converted (or, for an install disc, unpacked).
+Flux keeps its place as it goes. After a power cut it carries on from there, and
+at most the last 128 MB is fetched again.
+
+Many discs are filled up with padding. Once everything the disc uses has come,
+Flux stops downloading, so a small game can take much less than the size shown.
 
 The two ways of installing are:
 
 - **Games on Demand** (the one to choose): the image is turned into the kind of
   package the console installs itself, trimmed of the padding at its end, and
-  put in the `Content` folder. It is converted as it is unpacked, so the image
-  is never written out first.
+  put in the `Content` folder. The image is never written out first.
 - **Folder**: the disc's files go into `Games/<name>`, with its
   `default.xex`. It needs writing twice, so it takes longer. A disc with file
   names longer than 42 characters cannot be extracted.
 
-Flux wants room for a disc's download and its installed copy at once (about
-15 GB free, or 17 GB for a folder). The download is kept in 1 GB pieces, since
-the console's drives cannot hold a file of 4 GB. If the power goes while it is
-converting or unpacking, the download is kept and it starts that again.
+Flux wants room for the most a disc can hold: a little over 8 GB free, or twice
+that for a folder.
 
 The conversion is that of
 [iso2god-next](https://github.com/georgewoodall82/iso2god-next), and gives the

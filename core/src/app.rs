@@ -626,11 +626,9 @@ struct Loading {
     before: usize,
 }
 
-/// Where the threads that fetch a game go: a loader's processor and the
-/// downloads', so that decrypting is shared between two.
-/// The processors a download's threads go to: the last is for the thread that
-/// hashes and writes a disc being converted, which is kept off the core of the
-/// one unpacking it.
+/// The processors a download's threads go to: a loader's and the downloads',
+/// which share the decrypting and nothing else of it, and another loader's for
+/// unpacking, hashing and writing what they bring.
 fn download_places(platform: &impl Platform) -> [fn(); 3] {
     [platform.loaders()[0], platform.worker(), platform.loaders()[1]]
 }
@@ -684,6 +682,8 @@ pub struct App<P: Platform> {
     profile_poll: f32,
     /// The Marketplace's tab was showing last time.
     on_market: bool,
+    /// When the memory left was last noted, while getting games.
+    memory_noted: Option<Instant>,
 }
 
 /// The title ids the store may know, each once. Homebrew carries made-up ids,
@@ -738,7 +738,7 @@ impl<P: Platform> App<P> {
         // Copies of pictures are saved by it as well as downloads.
         drive::start(platform.worker());
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
-        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false };
+        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false, memory_noted: None };
         app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
         app.rescan();
         app.resume_in = (app.model.store.restore(&home) > 0).then_some(RESUME_AFTER);
@@ -1453,6 +1453,14 @@ impl<P: Platform> App<P> {
     /// screen is to change.
     fn take_store(&mut self) -> bool {
         let mut changed = false;
+        // Downloading takes more memory than anything else here: should it
+        // ever run out, the log is to show it going.
+        if self.model.store.active.is_some() && self.memory_noted.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
+            self.memory_noted = Some(Instant::now());
+            if let Some(memory) = self.platform.memory() {
+                self.platform.note(&format!("memory: {memory}"));
+            }
+        }
         if let Some(trace) = crate::http::take_trace() {
             for line in trace.lines() {
                 self.platform.note(line);

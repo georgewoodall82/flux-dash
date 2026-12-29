@@ -17,7 +17,7 @@ when behaviour changes.
 | `console/` | The console program: implements `Platform`, puts frames on screen |
 | `preview/` | PC program that draws screenshots with a software renderer |
 | `core/assets/` | Fonts and icons, baked by `tools/gen_assets.py` |
-| `tools/` | Xenia runner, asset and scaler generators, fake library maker |
+| `tools/` | Xenia runner, asset and scaler generators, fake library maker, a made-up network (`netsim/`) |
 | `xenon-forge/` | Git submodule: the toolchain and console crates |
 | `toolchains/`, `.buckconfig`, `PACKAGE` | Buck2 set-up |
 | `sounds/`, `icons/` | Copied beside `flux.xex` on the console |
@@ -38,17 +38,17 @@ In `core/src/`:
 | `art.rs`, `case_art.rs`, `card_art.rs` | Cover loading and caching, case and card pictures |
 | `library.rs`, `formats.rs`, `disc.rs` | Finding and naming games, the disc drive |
 | `covers.rs`, `details.rs`, `http.rs` | Downloading art and game details. `http.rs` also does HTTPS (TLS from the fork's `xbox360-tls`), forms, cookies and streamed bodies |
-| `archive.rs` | The Internet Archive's list, sign-in, download, unzip (`xbox360-zip`) and install |
+| `archive.rs` | The Internet Archive's list, sign-in, which servers have a file, and installing what is not a disc |
+| `intake.rs` | A zip unpacked as it downloads, never kept, and the journal it carries on from |
 | `discsets.rs` | Which of the Archive's disc images are one game: releases, discs and what each is for |
 | `pick.rs` | The window that asks which release and discs to get |
 | `queue.rs` | The downloads not finished, kept in `download-queue.txt` to carry on with |
 | `homebrew.rs` | ConsoleMods' homebrew lists, install (`xbox360-7z`) and updates |
 | `store.rs`, `theme/store.rs` | The Marketplace (hub, Games, DLC, Homebrew): its state, and what every theme draws of it |
 | `theme/store/{nxe,blades,modern}.rs` | Its look in each theme (`modern` is Prism and Coverflow) |
-| `parallel.rs` | One file over several connections, written in order, so a `.part` is always the start of the file |
+| `parallel.rs` | One file over several connections and servers, handed on in order |
 | `drive.rs` | The one thread that writes what is downloaded, and reading it from memory meanwhile |
-| `iso.rs` | Installing a downloaded disc image as Games on Demand or a folder (`xbox360-god`) |
-| `pieces.rs` | A file kept in pieces, for those too big for a FAT drive |
+| `iso.rs` | Making a disc image Games on Demand or a folder as it comes (`xbox360-god`) |
 | `picker.rs` | Choosing a game's cover from XboxUnity's |
 | `updates.rs` | Title updates |
 | `ftp.rs` | The FTP server |
@@ -151,11 +151,13 @@ the CPU driver.
   items hold, made by `python3 tools/gen_games.py` from the Archive's metadata
   (no sign-in needed). Run it again only if the collection changes. `Title::item`
   names the item a file is downloaded from.
-- A disc image's zip is over 4 GiB, so it waits in 1 GiB pieces. For Games on
-  Demand it is converted as it is unpacked: `xbox360_god::Locator` finds the game
-  partition in the stream and `PackageWriter` writes it; the title id and trim
-  are read back from the parts. Its output matches iso2god-next byte for byte,
-  but the icon is Xbox Live's (the one inside `default.xex` needs decrypting).
+- A zip from the Archive never touches the drive. It goes from the network to
+  memory, is unzipped, and `PackageWriter` (or `iso::Segments`, or a plain file)
+  writes what comes out: every byte is written once. Before, the zip was written
+  too, to the same drive as the game; that kept the drive busy all the time and
+  made many chunks late. `xbox360_god::Locator` finds the game partition in the
+  stream. The package matches iso2god-next's byte for byte, but the icon is Xbox
+  Live's (the one inside `default.xex` needs decrypting).
 - What the disc zips hold has not been seen by anyone but the user: an `.iso`
   is expected, and the biggest file is taken.
 - After changing a dependency in `xenon-forge/Cargo.toml` or a crate there, run
@@ -165,55 +167,126 @@ the CPU driver.
   `cfg(target_arch)` dependencies such as `cpufeatures` off the console.
 - The console's default receive buffer is 16 KB a connection, which held a
   download to about 115 KB/s (FTP on the home network is not limited by it).
-  The fork's std now asks for 256 KB on every TCP socket, but the console
-  offered 64 KB (seen with `ss -tin` on the PC while connected to Flux's FTP
-  server). `xbox360-tls` offers ChaCha20 first: decrypting took under a fifth
+  `setsockopt` for 256 KB got a window of 64 KB (seen with `ss -tin` on the PC
+  while connected to Flux's FTP server); it can succeed and give less, says the
+  SDK's manual. The fork's std reads back what it got: `boot.log` says so beside
+  the free memory ("receive buffers of"). It is 63 KB, and was no more when the
+  network was started with 255 KB as every socket's default.
+- The window over the round trip is what one connection can do. The PC, 145 ms
+  from the Archive's `ia80*` servers, got 290 KB/s a connection with a 32 KB
+  buffer, 600 with 64 KB and up to 6 MB/s with no limit. Its `ia60*` servers gave
+  80 to 350 KB/s whatever the buffer. So the console needs several connections.
+- `xbox360-tls` offers ChaCha20 first: decrypting took under a fifth
   of one thread at 2.8 MB/s. Eight connections reached that, each held by its
-  window, so there were then sixteen (now 32, below).
+  window, so there were then sixteen.
 - The Archive's `ia*.us` servers (parts 2, 3 and 5) take AES-256 whenever it is
   offered, which cost four times as much to decrypt, so it is not. Each part is
   on its own server and their speeds differ: `boot.log` names the cipher.
 - Part 5's servers gave about 50 KB/s a connection, to the console and to the
-  PC alike, and eight connections eight times that. So there are now 32, and the
-  fork's std allows 64 stream sockets (`cfgSockMaxStreamSockets`). The "over N
+  PC alike, and eight connections eight times that. So there may be up to 60, and
+  the fork's std allows 128 stream sockets
+  (`cfgSockMaxStreamSockets`; closed ones count for a while). The "over N
   connections" in `boot.log` shows how many the console really opened.
-- While a download runs, `boot.log` says every 10 s how fast it is going, how
-  long decrypting and writing took, and how many slow parts were asked for a
-  second time. Read that before changing anything for speed.
-- Converting a disc on the console: the zip is read, unpacked and written back
-  to the same drive, and reading 128 KB at a time between the writes spent most
-  of it seeking (9 to 15 MB/s). It is now read ahead in 4 MB blocks on a thread
-  of its own, parts are written 4 MB at a time, and content is copied in 4 MB
-  steps; not yet measured on the console. `boot.log` says every 10 s where each
-  step's time goes. If unzipping is most of it, that is `miniz_oxide` on one
-  hardware thread.
+- **Too many connections are far worse than too few.** The console's port is
+  100 Mbit, about 11 MB/s. With 60 connections Portal 2 swung between 2 and
+  9 MB/s, 20 to 60 of them falling silent at once. At the same minutes the PC, on
+  the same line with 64 KB windows, got 35 MB/s over 60 from the same server and
+  18 over 32, with no stall: more than three times what the port takes was being
+  sent, and thrown away. GTA V's first disc had held 10 MB/s with 32, from a server
+  that gave each 350 KB/s. So `parallel::Crowd` starts with 16, adds some while
+  under 9.5 MB/s comes and it helps, and has fewer once several fall silent or
+  less comes than did before ("connections allowed after N cuts" in `boot.log`).
+  Portal 2 then held 8.1 to 9.8 MB/s with 26 to 34 at work, for five minutes with
+  none lost, but for one dip to 6.4. Before that it had climbed to 46, and all fell
+  silent: once near enough comes, it now goes no higher than that calls for, and
+  began at 9.8 MB/s with 28.
+- While a download runs, `boot.log` has two lines every 10 s. The first is the
+  network: speed, connections at each server, decrypting, late chunks, lost
+  connections, and the longest wait for the next chunk. The second is the rest:
+  unzipping, waiting for the writer, hashing, writing, keeping its place, idle.
+  Read both before changing anything for speed. "Waiting for the writer" near
+  nothing means the drive is not what holds it up.
+- Threads: connections on hardware threads 4 and 5, unzipping, hashing and
+  writing on 3. Drawing (0) and sending frames (2) are left alone.
+- Carrying on: every 128 MB of zip, `intake::Journal` keeps the unzipping state
+  at a block boundary (`xbox360_zip::Mark`, with its 32 KB window) and the state
+  of what writes. Two files take turns, each with a checksum, so one is always
+  whole. What was written past the mark is written over. The sink must sync its
+  own files before its state is kept.
+- A disc's tables are looked for at each mark. Once the last byte any file uses
+  is written and over 64 MB of zip is left, the download ends there. The zip's
+  checksum cannot be checked then (TLS and TCP still cover what came).
+- Portal 2 came at 5 MB/s: 31 connections at one server, which took 2 to 3.5 s
+  to begin each answer and then sent 512 KiB in 1 s. Once the download stopped it
+  answered in under 0.5 s, so the load was probably Flux's own. So the time to
+  the first byte is measured for each server ("after" in `boot.log`), and a
+  connection asks for up to four chunks at once, enough that waiting is a fourth
+  of its time or less.
+- `parallel.rs` holds 160 chunks of 512 KiB (80 MB) at the most, and 16 more for
+  second tries. Do not make it much less: 48 was tried and speed fell from 10 to
+  6 MB/s, though converting was slowing the drive at the same time.
+- Never ask for what there is no room for. Connections were once let wait, full,
+  for memory: some 35 stood so, the chunk all waited for came at 100 KB/s, and
+  9 MB/s fell to 0.1.
+- Fetching anything twice is speed lost, and so is the connection dropped for
+  coming second. A small game got 8 MB/s with a fifth of its chunks asked for
+  again and room to spare. So a chunk is asked for again only when the window
+  would soon fill behind it, or when none are left to start.
+- A connection three times slower than usual leaves the rest of its chunk to
+  another and is made anew. A server twice as slow as another keeps one
+  connection. The last chunks shrink, to 64 KiB where the server answers at once,
+  so all finish together.
+- `cargo test -p flux-core like_the_console -- --ignored --nocapture` plays the
+  console's port with good and slow servers, and servers that wait 2 and 3 s
+  before each answer (40 s). 174 MB came at 10 MB/s with no wait, 6 with 2 s and
+  4.5 with 3 s, where asking for one chunk at a time gave 8.5, 3.3 and 2.6. Asking
+  again earlier near the end was slower. So was asking for several ranges in one
+  request (the Archive allows it), as chunks are used in order and the window
+  filled. Use it before changing how chunks are shared out.
+- All 32 connections there were then once fell silent together, with none to ask again on, and
+  it took the 30 s read timeout to get going. A connection now has 10 s to
+  answer and 4 s between bytes in an answer. What it did send is kept. It gives
+  up after three minutes with nothing at all.
+- Before blaming the Archive or the way to it, fetch a public file of the same
+  item (`<item>_meta.sqlite`) from the same server on the PC, at the same time.
+  This was once blamed on them for a day, wrongly.
+- When most connections are lost at once they must not all go to the slowest
+  server: one failure used to make Flux forget how fast a server was. Now it does
+  only after 12 s of nothing. `boot.log` says why connections were lost
+  ("archive: lost:").
+- `ORDER=1 tools/netsim/push.sh 16 60 4` runs the downloader through a network
+  like the console's, to servers that go on sending whatever is lost. With
+  `ORDER=1` what comes after a lost packet is thrown away, which gives the swings
+  the console had; that the console does so is a guess. 16 going up got 7 to
+  8.6 MB/s where 40 to 60 got 4 to 5.5. Try `TRIP=180`, `RATE=40` and `LOSS=0.003`
+  too: with real losses more connections do help. `run.sh` uses Linux's own TCP,
+  which backs off by itself and showed none of this. Single runs vary by a tenth
+  or more.
+- Most items are on two servers (`/metadata/<item>/workable_servers`), and both
+  are used. Connections move from the slower to the faster and off a failing
+  one. When this was written GTA V's (`g`) had one working server.
 - A disc sold as installing (`Install::adds`) is not converted. A disc's file
   list comes too late in the image to pick files out as they stream past (GTA V
   keeps some of its folders' lists at 8.3 GB of 8.4), so `iso::Segments` writes
   the partition with a new file wherever a sector starts with `LIVE`, `PIRS` or
   `CON `. Each content package is then a file of its own, shortened to its
-  length and renamed into place; anything else is copied. A disc that proves to
-  be a game as well is unzipped a second time and converted. Converting GTA V's
-  first disc and copying it out took ten minutes and nine; the new way has not
-  run on the console.
-- A disc taken as a package from its first byte is converted while it
-  downloads (`fetch_and_convert`): what is written to the zip is also sent to
-  `iso::Live`, and `xbox360_zip::follow` unpacks it. The zip is still kept, and
-  checked against its own list at the end; if following fails, the disc is
-  converted from the drive as before, which is also what a resumed download
-  does. `boot.log` then says "waiting for the download" in place of "reading
-  the zip": if that is near nothing, the converting is holding the download up.
-  Not yet run on the console.
+  length and renamed into place; anything else is copied. One that proves to be
+  a game as well is converted from those files. A folder install is written this
+  way too, and its files copied out.
 - Stopping deletes all a download has on the drive. A download that fails, or
-  is cut off by the power, is kept to carry on from.
-- The whole file waits on the next chunk, so one slow connection can stop a
-  download. `parallel.rs` asks a second connection for any chunk that is
-  overdue (twice the usual time) at once, and up to four in all. `boot.log`
-  says how long the next chunk was waited for and how many were on their way.
-- `parallel.rs` holds up to 128 chunks of 512 KiB (64 MB) in memory, about
-  seven seconds of download at 9 MB/s, so that a slow chunk can be had again
-  before the rest have to stop. Stopping loses those
-  not yet written in order.
+  is cut off by the power, is kept to carry on from. What versions before the
+  journal left half done (`.zip.NN`, `.vol.NN`) cannot be carried on from, and is
+  deleted.
+- All this is tested on the PC, against slow, silent, refusing and vanishing
+  servers (`parallel::tests::serve`), and in Xenia with a made-up disc, cut off
+  and carried on. Portal 2 has been
+  downloaded and installed this way on the console; carrying on after a cut has
+  not been tried there.
+- To run it in Xenia, in a throwaway build point `run` in `archive.rs` at an
+  `http.server` on the PC that answers ranges, ignore the socket timeouts' errors,
+  and put a `download-queue.txt` and a made-up `archive-account.txt` beside the
+  `.xex`. The drive is "Dashboard folder", at `game:\Library`. A download starts
+  about 9 s in.
 - The Archive's password is sent once to `xauthn` and never stored; only the
   `logged-in-user` and `logged-in-sig` cookies are. The cookie goes only to
   archive.org and its subdomains and only over TLS, redirects included.
@@ -264,7 +337,15 @@ the CPU driver.
 ## The console
 
 - `boot.log` beside `flux.xex` says what each step did and how long slow ones
-  took, each line after the seconds since the start. Read it first.
+  took, each line after the seconds since the start. Read it first. The last
+  start's is kept as `boot-previous.log`, so a crash's log survives the restart.
+- The kernel's pool ran out at 123 MB with 259 MB of memory free, and Flux went
+  black and back to Aurora. All of Rust's memory came from it then. The fork's std
+  now takes blocks of 256 KB and more from virtual memory; small ones still come
+  from the pool, so "in the pool" in `boot.log` must stay well under that.
+- Running out of memory aborts with no panic: the alloc error hook logs
+  `out of memory`, and free memory is noted every 10 s while getting games. A
+  black screen and then Aurora, with neither line, is some other fault.
   `Platform::note` adds to it from another thread: a synced write waits for all
   else being written to the drive, so the drawing loop must not make one.
 - The user's console runs homebrew through Aurora. Ask before writing to it.

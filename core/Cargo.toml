@@ -7,7 +7,7 @@ edition = "2024"
 path = "src/lib.rs"
 
 [dependencies]
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 xbox360-7z = { path = "../xenon-forge/src/crates/xbox360-7z" }
 xbox360-draw = { path = "../xenon-forge/src/crates/xbox360-draw" }
 xbox360-god = { path = "../xenon-forge/src/crates/xbox360-god" }

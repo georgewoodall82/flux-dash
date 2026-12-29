@@ -8,7 +8,7 @@ mod blades;
 mod modern;
 mod nxe;
 
-use super::{Key, bar, card_place, colours, legend, size_text, wrap};
+use super::{Key, bar, download_bar, card_place, colours, legend, size_text, wrap};
 use crate::app::{HEIGHT, Model, Overlay, WIDTH};
 use crate::archive::{Kind, Title};
 use crate::homebrew::Package;
@@ -532,9 +532,38 @@ fn act(canvas: &mut Canvas, look: &Look, store: &store::Store, title: &Title, bu
     }
 }
 
+/// What is under way and of what, in no more than `room`. A disc being
+/// converted as it comes says both, where there is space to.
+fn headline(canvas: &mut Canvas, face: Face, active: &Active, room: f32) -> String {
+    if let Some(beside) = active.beside {
+        let verb = if beside.unpacking { "unpacking" } else { "converting" };
+        let both = format!("{} & {verb} {}", doing(active), active.name());
+        if canvas.measure(face, &both) <= room {
+            return both;
+        }
+    }
+    canvas.fit(face, &format!("{} {}", doing(active), active.name()), room)
+}
+
+/// The line about a download with what can best be done without left out, for
+/// as long as it is wider than `room`.
+fn trimmed(canvas: &mut Canvas, line: &str, room: f32) -> String {
+    let mut parts: Vec<&str> = line.split("  ·  ").collect();
+    while parts.len() > 1 && canvas.measure(Face::Small, &parts.join("  ·  ")) > room {
+        // Where it goes and the sizes first: the bar says as much.
+        let at = parts.iter().position(|part| part.starts_with("to ")).or_else(|| parts.iter().position(|part| part.contains(" of ")));
+        parts.remove(at.unwrap_or(parts.len() - 1));
+    }
+    parts.join("  ·  ")
+}
+
 /// What the line about a download says: how much, how fast, how long.
 fn progress_line(active: &Active, waiting: usize) -> String {
     let mut parts = vec![format!("{} of {}", size_text(active.done), size_text(active.total))];
+    if let (Some(beside), Some(fraction)) = (active.beside, active.beside_fraction()) {
+        let done = if beside.unpacking { "unpacked" } else { "converted" };
+        parts.push(format!("{}% {done}", (fraction * 100.0) as u32));
+    }
     if active.phase == Phase::Downloading && active.speed > 1.0 {
         parts.push(format!("{}/s", size_text(active.speed as u64)));
     }
@@ -581,24 +610,17 @@ fn dock(canvas: &mut Canvas, model: &Model, look: &Look) -> bool {
     if let Some(active) = &store.active {
         dock_frame(canvas, look, area, false);
         let percent = format!("{}%", (active.fraction() * 100.0) as u32);
-        let name = format!("{} {}", doing(active), active.name());
         let detail = progress_line(active, store.waiting());
         let track_colour = ink.alpha(0.2);
         if area.w < 700.0 {
             // Narrow: one thing under another.
             let (x, right) = (area.x + 16.0, area.right() - 16.0);
             let wide = canvas.text_mid_right(right, area.y + 17.0, Face::Label, ink, &percent);
-            let name = canvas.fit(Face::Label, &name, right - x - wide - 16.0);
+            let name = headline(canvas, Face::Label, active, right - x - wide - 16.0);
             canvas.text_mid(x, area.y + 17.0, Face::Label, ink, &name);
-            bar(canvas, Rect::new(x, area.y + 32.0, right - x, 6.0), active.fraction(), track_colour, fill);
-            // What is least worth knowing goes first where it does not all fit.
-            let mut detail = detail.as_str();
-            while canvas.measure(Face::Small, detail) > right - x
-                && let Some((rest, _)) = detail.rsplit_once("  ·  ")
-            {
-                detail = rest;
-            }
-            let detail = canvas.fit(Face::Small, detail, right - x);
+            download_bar(canvas, Rect::new(x, area.y + 32.0, right - x, 6.0), active, track_colour, fill);
+            let detail = trimmed(canvas, &detail, right - x);
+            let detail = canvas.fit(Face::Small, &detail, right - x);
             canvas.text_mid_center(area.cx(), area.y + 53.0, Face::Small, dim, &detail);
             return true;
         }
@@ -607,12 +629,16 @@ fn dock(canvas: &mut Canvas, model: &Model, look: &Look) -> bool {
         let top = area.y + 18.0;
         canvas.text_mid_right(right, top, Face::Heading, ink, &percent);
         let line_at = right - 84.0;
+        // The words on the left have first claim on the line.
+        let across = line_at - 24.0 - (area.x + 60.0);
+        let whole = headline(canvas, Face::Body, active, f32::MAX);
+        let wants = canvas.measure(Face::Body, &whole);
+        let detail = trimmed(canvas, &detail, (across - wants).max(across * 0.45));
         let detail_wide = canvas.text_mid_right(line_at, top, Face::Small, dim, &detail);
-        let room = line_at - detail_wide - 24.0 - (area.x + 60.0);
-        let name = canvas.fit(Face::Body, &name, room);
+        let name = headline(canvas, Face::Body, active, across - detail_wide);
         canvas.text_mid(area.x + 60.0, top, Face::Body, ink, &name);
         let track = Rect::new(area.x + 60.0, area.bottom() - 15.0, area.w - 78.0, 6.0);
-        bar(canvas, track, active.fraction(), track_colour, fill);
+        download_bar(canvas, track, active, track_colour, fill);
         return true;
     }
     let Some((name, why)) = &store.trouble else { return false };
@@ -1242,7 +1268,8 @@ pub fn card(canvas: &mut Canvas, model: &Model) {
     if model.download.is_some() {
         middle += 60.0;
     }
-    let rect = card_place(model, middle, 52.0);
+    let tall = if active.beside.is_some() { 20.0 } else { 0.0 };
+    let rect = card_place(model, middle + tall / 2.0, 52.0 + tall);
     canvas.shadow(rect.offset(0.0, 6.0), 12.0, 18.0, 0.45);
     canvas.round_rect(rect, 12.0, Color::rgb(0x262b31).alpha(0.96));
     let percent = format!("{}%", (active.fraction() * 100.0) as u32);
@@ -1250,7 +1277,12 @@ pub fn card(canvas: &mut Canvas, model: &Model) {
     let name = canvas.fit(Face::Small, &format!("{} {}", doing(active), active.name()), room);
     canvas.text(rect.x + 18.0, rect.y + 9.0, Face::Small, Color::WHITE, &name);
     canvas.text_right(rect.right() - 18.0, rect.y + 9.0, Face::Small, Color::WHITE, &percent);
-    bar(canvas, Rect::new(rect.x + 18.0, rect.bottom() - 14.0, rect.w - 36.0, 6.0), active.fraction(), Color::WHITE.alpha(0.18), palette.light);
+    if let (Some(beside), Some(fraction)) = (active.beside, active.beside_fraction()) {
+        let verb = if beside.unpacking { "Unpacking" } else { "Converting" };
+        let line = format!("{verb} as it comes  ·  {}%", (fraction * 100.0) as u32);
+        canvas.text(rect.x + 18.0, rect.y + 29.0, Face::Small, Color::WHITE.alpha(0.65), &line);
+    }
+    download_bar(canvas, Rect::new(rect.x + 18.0, rect.bottom() - 14.0, rect.w - 36.0, 6.0), active, Color::WHITE.alpha(0.18), palette.light);
 }
 
 #[cfg(test)]

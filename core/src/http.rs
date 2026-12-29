@@ -3,21 +3,24 @@
 //! TLS (`xbox360-tls`), which is slow on the console: use it only where the
 //! address needs it.
 
-use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use xbox360_tls::TlsStream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a server's address is taken to stay the same.
+const ADDRESS: Duration = Duration::from_secs(600);
 /// The longest one request may take altogether.
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 const REDIRECTS: u32 = 3;
 /// Room for the headers, above the body's limit.
 const HEADERS: usize = 16 << 10;
 
-static TRACE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static TRACE: Mutex<String> = Mutex::new(String::new());
 
 /// Notes a step of a request, to be read with [`take_trace`] and logged: what
 /// the console's `boot.log` needs to say where a slow request spent its time.
@@ -70,6 +73,17 @@ impl Credentials {
 enum Link {
     Plain(TcpStream),
     Secure(Box<TlsStream>),
+}
+
+impl Link {
+    /// How long the server may now stay silent.
+    fn allow(&self, quiet: Duration) -> io::Result<()> {
+        let tcp = match self {
+            Link::Plain(stream) => stream,
+            Link::Secure(stream) => stream.tcp(),
+        };
+        tcp.set_read_timeout(Some(quiet))
+    }
 }
 
 impl Read for Link {
@@ -196,16 +210,39 @@ fn parse(received: &[u8], ended: bool) -> io::Result<Option<(u16, String, Vec<u8
     }
 }
 
-/// Connects to `url`'s server and, for `https`, starts TLS.
-fn dial(url: &str, note: &dyn Fn(&str)) -> io::Result<Link> {
+/// Where servers have been found to be, and when, so that many connections to
+/// one do not each ask. One that cannot be reached is asked for again.
+static ADDRESSES: Mutex<Vec<(String, SocketAddr, Instant)>> = Mutex::new(Vec::new());
+
+fn address(host: &str, port: u16) -> io::Result<SocketAddr> {
+    let lock = || ADDRESSES.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = {
+        let mut held = lock();
+        held.retain(|(_, _, when)| when.elapsed() < ADDRESS);
+        held.iter().find(|(name, at, _)| name == host && at.port() == port).map(|(_, at, _)| *at)
+    };
+    if let Some(at) = known {
+        return Ok(at);
+    }
+    let at = (host, port).to_socket_addrs()?.find(|a| a.is_ipv4()).ok_or_else(|| bad("no address"))?;
+    lock().push((host.to_string(), at, Instant::now()));
+    Ok(at)
+}
+
+/// Connects to `url`'s server and, for `https`, starts TLS. The server may
+/// leave the connection silent for `quiet`.
+fn dial(url: &str, quiet: Duration, note: &dyn Fn(&str)) -> io::Result<Link> {
     let (secure, host, port, _) = split(url).ok_or_else(|| bad("not an http address"))?;
     let say = |what: &str| note(&format!("{host} {what}"));
-    let address = (host, port).to_socket_addrs()?.find(|a| a.is_ipv4()).ok_or_else(|| bad("no address"))?;
+    let address = address(host, port)?;
     say("found");
-    let tcp = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).inspect_err(|e| say(&format!("connect failed: {:?} {e}", e.kind())))?;
+    let tcp = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).inspect_err(|e| {
+        ADDRESSES.lock().unwrap_or_else(PoisonError::into_inner).retain(|(_, at, _)| *at != address);
+        say(&format!("connect failed: {:?} {e}", e.kind()));
+    })?;
     say("connected");
-    tcp.set_read_timeout(Some(IDLE_TIMEOUT))?;
-    tcp.set_write_timeout(Some(IDLE_TIMEOUT))?;
+    tcp.set_read_timeout(Some(quiet))?;
+    tcp.set_write_timeout(Some(quiet))?;
     let link = if secure {
         Link::Secure(Box::new(TlsStream::connect(host, tcp).inspect_err(|e| say(&format!("handshake failed: {:?} {e}", e.kind())))?))
     } else {
@@ -251,7 +288,7 @@ fn send(url: &str, call: &Call) -> io::Result<Link> {
             trace(started, what);
         }
     };
-    let mut link = dial(url, &note)?;
+    let mut link = dial(url, IDLE_TIMEOUT, &note)?;
     ask(&mut link, url, call).inspect_err(|e| note(&format!("send failed: {:?} {e}", e.kind())))?;
     note("sent");
     Ok(link)
@@ -265,14 +302,16 @@ fn read_head(link: &mut Link) -> io::Result<(u16, String, Vec<u8>)> {
         if let Some(at) = head.windows(4).position(|w| w == b"\r\n\r\n") {
             break at;
         }
+        // Looked at only now: much of the body may have come with the last of
+        // the headers.
+        if head.len() > HEADERS {
+            return Err(bad("headers too long"));
+        }
         let read = link.read(&mut chunk)?;
         if read == 0 {
             return Err(bad("no headers"));
         }
         head.extend_from_slice(&chunk[..read]);
-        if head.len() > HEADERS {
-            return Err(bad("headers too long"));
-        }
     };
     let first = head.split_off(end + 4);
     let text = String::from_utf8_lossy(&head).into_owned();
@@ -423,10 +462,13 @@ pub fn open(url: &str, credentials: &Credentials, from: u64) -> io::Result<Body>
     Err(bad("too many redirects"))
 }
 
+/// What is read from a connection at a time: as much as TLS sends in one piece.
+const LOT: usize = 16 << 10;
+
 /// What a server made of being asked for a part of a file.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Part {
-    /// The part is in the buffer.
+    /// All of the part has come.
     Had,
     /// It sends the whole file whatever is asked for.
     Whole,
@@ -441,11 +483,36 @@ pub struct Ranges {
     url: String,
     credentials: Credentials,
     link: Option<Link>,
+    /// How long a reply may take to start, and to go on once it has.
+    quiet: [Duration; 2],
+}
+
+/// Whether a read ended because nothing came.
+fn silent(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
 }
 
 impl Ranges {
     pub fn new(url: &str, credentials: &Credentials) -> Ranges {
-        Ranges { url: url.to_string(), credentials: credentials.clone(), link: None }
+        Ranges { url: url.to_string(), credentials: credentials.clone(), link: None, quiet: [IDLE_TIMEOUT; 2] }
+    }
+
+    /// Gives a connection up once it has been silent for `answer` before a
+    /// reply, or for `gap` in the middle of one. It is never used after.
+    pub fn impatient(mut self, answer: Duration, gap: Duration) -> Ranges {
+        self.quiet = [answer, gap];
+        self
+    }
+
+    /// Where the file is, after any redirects so far.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Turns to the same file at another address.
+    pub fn turn_to(&mut self, url: &str) {
+        self.link = None;
+        self.url = url.to_string();
     }
 
     /// Lets the connection go, so that the next read makes a new one.
@@ -453,25 +520,39 @@ impl Ranges {
         self.link = None;
     }
 
-    /// Fills `into` with the file's bytes from `from`. `arrived` is told of
-    /// each lot as it comes, and ends it by answering `false`.
-    pub fn read(&mut self, from: u64, into: &mut [u8], arrived: &mut dyn FnMut(usize) -> bool) -> io::Result<Part> {
-        if into.is_empty() {
+    /// Fills `into` with the file's bytes from `from`.
+    pub fn read(&mut self, from: u64, into: &mut [u8]) -> io::Result<Part> {
+        let mut have = 0;
+        self.stream(from, into.len() as u64, &mut || {}, &mut |bytes| {
+            into[have..have + bytes.len()].copy_from_slice(bytes);
+            have += bytes.len();
+            true
+        })
+    }
+
+    /// Fetches `length` bytes of the file from `from`. `answered` is told once
+    /// the server starts to send them, and `arrived` is given each lot as it
+    /// comes, and ends it by answering `false`.
+    pub fn stream(&mut self, from: u64, length: u64, answered: &mut dyn FnMut(), arrived: &mut dyn FnMut(&[u8]) -> bool) -> io::Result<Part> {
+        if length == 0 {
             return Ok(Part::Had);
         }
-        let to = from + into.len() as u64 - 1;
+        let to = from + length - 1;
         let mut redirects = 0;
         loop {
             let kept = self.link.is_some();
             let mut link = match self.link.take() {
                 Some(link) => link,
-                None => dial(&self.url, &|_| {})?,
+                None => dial(&self.url, self.quiet[0], &|_| {})?,
             };
+            if kept {
+                link.allow(self.quiet[0])?;
+            }
             let call = Call { credentials: Some(&self.credentials), from, to: Some(to), keep: true, ..Call::default() };
             let (status, head, first) = match ask(&mut link, &self.url, &call).and_then(|()| read_head(&mut link)) {
                 Ok(reply) => reply,
                 // The server closed the connection while it waited.
-                Err(_) if kept => continue,
+                Err(error) if kept && !silent(&error) => continue,
                 Err(error) => return Err(error),
             };
             if let (true, Some(next)) = (matches!(status, 301 | 302 | 303 | 307 | 308), header(&head, "Location")) {
@@ -488,31 +569,103 @@ impl Ranges {
                 status => return Ok(Part::Refused(status)),
             }
             let starts = format!("bytes {from}-{to}/");
-            let length = header(&head, "Content-Length").and_then(|v| v.parse::<usize>().ok());
-            if length != Some(into.len()) || !header(&head, "Content-Range").is_some_and(|v| v.starts_with(&starts)) || first.len() > into.len() {
+            let sent = header(&head, "Content-Length").and_then(|v| v.parse::<u64>().ok());
+            if sent != Some(length) || !header(&head, "Content-Range").is_some_and(|v| v.starts_with(&starts)) || first.len() as u64 > length {
                 return Err(bad("not the part asked for"));
             }
-            into[..first.len()].copy_from_slice(&first);
-            let mut have = first.len();
-            let mut last = have;
-            loop {
-                if last > 0 && !arrived(last) {
-                    return Err(io::Error::other("stopped"));
-                }
-                if have == into.len() {
-                    break;
-                }
-                last = link.read(&mut into[have..])?;
-                if last == 0 {
+            link.allow(self.quiet[1])?;
+            answered();
+            let mut left = length - first.len() as u64;
+            if !first.is_empty() && !arrived(&first) {
+                return Err(io::Error::other("stopped"));
+            }
+            let mut lot = vec![0; LOT];
+            while left > 0 {
+                let most = left.min(LOT as u64) as usize;
+                let count = link.read(&mut lot[..most])?;
+                if count == 0 {
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the server stopped sending"));
                 }
-                have += last;
+                left -= count as u64;
+                if !arrived(&lot[..count]) {
+                    return Err(io::Error::other("stopped"));
+                }
             }
             if !header(&head, "Connection").is_some_and(|v| v.eq_ignore_ascii_case("close")) {
                 self.link = Some(link);
             }
             return Ok(Part::Had);
         }
+    }
+}
+
+/// The status a server answered in place of a file, inside an [`io::Error`].
+#[derive(Debug)]
+pub struct Refused(pub u16);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server said {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// A file on a server, read a lot at a time from wherever it is wanted.
+pub struct Remote {
+    ranges: Ranges,
+    length: u64,
+    at: u64,
+    /// What came last, and where it starts.
+    start: u64,
+    held: Vec<u8>,
+}
+
+impl Remote {
+    /// What is fetched at a time.
+    const LOT: u64 = 128 << 10;
+
+    /// The file is `length` bytes long.
+    pub fn new(ranges: Ranges, length: u64) -> Remote {
+        Remote { ranges, length, at: 0, start: 0, held: Vec::new() }
+    }
+
+    /// Where the file is, after any redirects.
+    pub fn url(&self) -> &str {
+        self.ranges.url()
+    }
+}
+
+impl Read for Remote {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.at >= self.length || out.is_empty() {
+            return Ok(0);
+        }
+        if !(self.start..self.start + self.held.len() as u64).contains(&self.at) {
+            let mut lot = vec![0; (self.length - self.at).min(Self::LOT) as usize];
+            match self.ranges.read(self.at, &mut lot)? {
+                Part::Had => (self.start, self.held) = (self.at, lot),
+                Part::Whole => return Err(io::Error::new(io::ErrorKind::Unsupported, "the server does not give parts of files")),
+                Part::Refused(status) => return Err(io::Error::other(Refused(status))),
+            }
+        }
+        let from = &self.held[(self.at - self.start) as usize..];
+        let take = from.len().min(out.len());
+        out[..take].copy_from_slice(&from[..take]);
+        self.at += take as u64;
+        Ok(take)
+    }
+}
+
+impl Seek for Remote {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+            SeekFrom::End(by) => self.length.checked_add_signed(by),
+        };
+        self.at = at.ok_or_else(|| bad("a seek to before the start"))?;
+        Ok(self.at)
     }
 }
 

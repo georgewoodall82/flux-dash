@@ -2,12 +2,13 @@
 //! before the next step begins. If the console stops, the last line says
 //! where.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::OnceLock;
 use std::time::Instant;
 
 const PATH: &str = r"game:\boot.log";
+const PREVIOUS: &str = r"game:\boot-previous.log";
 
 pub struct BootLog(Option<File>);
 
@@ -18,8 +19,11 @@ pub fn stamped(text: &str) -> String {
 }
 
 impl BootLog {
-    /// Starts the file again.
+    /// Starts the file again, keeping the last one: after a crash, it says
+    /// what was going on.
     pub fn create() -> Self {
+        let _ = fs::remove_file(PREVIOUS);
+        let _ = fs::rename(PATH, PREVIOUS);
         // The times are counted from here.
         stamped("");
         Self(File::create(PATH).ok())

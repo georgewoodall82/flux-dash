@@ -122,6 +122,11 @@ pub trait Platform {
     /// Records something worth knowing later.
     fn note(&mut self, _line: &str) {}
 
+    /// How much memory is left, in words for the log, where it is known.
+    fn memory(&self) -> Option<String> {
+        None
+    }
+
     /// Opens the console's sign-in screen.
     fn sign_in(&mut self) -> Result<(), String>;
 

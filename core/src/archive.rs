@@ -1,6 +1,6 @@
 //! Games from the Internet Archive: what its collection holds, signing in to
-//! it, and fetching one of its files. A file is downloaded to the drive, unpacked, and
-//! put where the console looks for its content.
+//! it, and fetching one of its files, which is unpacked as it comes and put
+//! where the console looks for its content.
 //!
 //! The archive wants HTTPS (`xbox360-tls`) and, for these files, an account.
 //! Signing in sends the email and password once, to `xauthn`, which answers
@@ -8,20 +8,21 @@
 //! password never is.
 
 use std::borrow::Cow;
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Write};
+use std::cell::Cell;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::covers::objects;
 use crate::discsets::{self, Sets};
 use crate::homebrew;
 use crate::http::{self, Credentials};
+use crate::intake::{self, Intake, Journal, Kept, Sink, Way};
 use crate::iso;
-use crate::pieces::{self, Pieces};
 use crate::library::read_start;
 use crate::parallel;
 
@@ -37,7 +38,7 @@ const DISC_BYTES: u64 = 8_800_000_000;
 /// of a dead console's games, so it does not change.
 const CATALOGUE: &[u8] = include_bytes!("../assets/games.bin");
 const LOGIN_URL: &str = "https://archive.org/services/xauthn/?op=login";
-/// Where, on the drive, what is being downloaded waits.
+/// Where, on the drive, what is being downloaded is worked with.
 pub(crate) const SCRATCH: &str = "Flux Downloads";
 const ACCOUNT_FILE: &str = "archive-account.txt";
 const INSTALLED_FILE: &str = "archive-installed.txt";
@@ -171,12 +172,10 @@ impl Title {
             // side. Few lists say a size at all.
             return Space { download: self.size, installed: self.size.saturating_mul(2), peak: self.size.saturating_mul(3) + (64 << 20) };
         }
-        let image = self.kind == Kind::Image;
-        let installed = if image { DISC_BYTES } else { self.size };
-        // The zip and what comes out of it are side by side for a while. For a
-        // folder, what is written out to take the files from stays until all
-        // of them are copied, when the zip has gone.
-        let beside = if image && extract { self.size.max(installed) } else { self.size };
+        let installed = if self.kind == Kind::Image { DISC_BYTES } else { self.size };
+        // The zip is never on the drive, but for a folder the disc is written
+        // out first, to take the files from.
+        let beside = if self.kind == Kind::Image && extract { installed } else { 0 };
         Space { download: self.size, installed, peak: installed.saturating_add(beside) + (64 << 20) }
     }
 
@@ -184,16 +183,12 @@ impl Title {
     pub(crate) fn discard(&self, root: &Path) {
         let scratch = root.join(SCRATCH);
         let stem = short_name(&self.file);
-        self.zip_pieces(&scratch).remove();
-        if self.kind == Kind::Image {
-            iso::forget(&scratch, &stem);
-            for folder in iso::working(&scratch, &stem) {
-                let _ = fs::remove_dir_all(folder);
-            }
-        } else {
-            let _ = fs::remove_file(scratch.join(format!("{stem}.zip")));
-            let _ = fs::remove_file(scratch.join(format!("{stem}.unpacked")));
+        discard_zip(&scratch, &stem);
+        Journal::new(&scratch, &stem, 0).remove();
+        for folder in iso::working(&scratch, &stem) {
+            let _ = fs::remove_dir_all(folder);
         }
+        let _ = fs::remove_file(unpacked(&scratch, &stem));
     }
 
     /// The bytes of an earlier attempt still on the drive at `root`.
@@ -201,9 +196,10 @@ impl Title {
         if let Some(package) = &self.brew {
             return homebrew::on_drive(package, root);
         }
-        let scratch = root.join(SCRATCH);
-        let zip = self.zip_pieces(&scratch).length();
-        if self.kind == Kind::Image { zip + iso::written(&scratch, &short_name(&self.file)) } else { zip }
+        let (scratch, stem) = (root.join(SCRATCH), short_name(&self.file));
+        let length = |path: &Path| fs::metadata(path).map_or(0, |found| found.len());
+        let folders = iso::working(&scratch, &stem).into_iter().filter_map(|folder| fs::read_dir(folder).ok());
+        folders.flatten().flatten().map(|entry| length(&entry.path())).sum::<u64>() + length(&unpacked(&scratch, &stem)) + Journal::new(&scratch, &stem, 0).length()
     }
 
     /// The name without what the tags added, for the installed game.
@@ -215,16 +211,6 @@ impl Title {
         let Some((base, tags)) = self.name.rsplit_once(" (") else { return self.name.to_string() };
         let disc = tags.trim_end_matches(')').split(", ").find(|tag| tag.starts_with("Disc "));
         disc.map_or_else(|| base.to_string(), |disc| format!("{base} ({disc})"))
-    }
-
-    /// Where its download waits: a disc image is bigger than the drive holds
-    /// in one file.
-    fn zip_pieces(&self, scratch: &Path) -> Pieces {
-        let stem = short_name(&self.file);
-        match self.kind {
-            Kind::Image => Pieces::new(scratch.join(format!("{stem}.zip")), pieces::PIECE),
-            _ => Pieces::whole(scratch.join(format!("{stem}.part"))),
-        }
     }
 }
 
@@ -362,11 +348,9 @@ fn titles(list: &'static str) -> Vec<Title> {
 pub fn catalogue() -> Vec<Title> {
     static LIST: OnceLock<String> = OnceLock::new();
     titles(LIST.get_or_init(|| {
-        let mut list = String::new();
         // It is part of the program: one that does not unpack is a broken
         // build, which the tests would have caught.
-        let _ = flate2::read::DeflateDecoder::new(CATALOGUE).read_to_string(&mut list);
-        list
+        miniz_oxide::inflate::decompress_to_vec(CATALOGUE).ok().and_then(|list| String::from_utf8(list).ok()).unwrap_or_default()
     }))
 }
 
@@ -527,6 +511,9 @@ pub enum Progress {
     Converting { done: u64, total: u64 },
     /// A disc's files being copied into its folder or the drive's content.
     Extracting { done: u64, total: u64 },
+    /// What downloads being unpacked, or converted, as it does: `done` is how
+    /// far into the download that has got, of `total` bytes.
+    Alongside { unpacking: bool, done: u64, total: u64 },
     /// Something to say of the install.
     Note(&'static str),
     /// Where the file was put, or why it was not. A download that stopped
@@ -613,188 +600,208 @@ fn place(unpacked: &Path, name: &str, root: &Path) -> Result<PathBuf, String> {
 /// What a download that was stopped says.
 pub const STOPPED: &str = "Stopped";
 
-/// Several connections at once, each asking for a chunk at a time: a server
-/// holds one connection to a speed, to as little as 50 KB/s, so there are many
-/// and their chunks are small enough not to take long at that.
-const PLAN: parallel::Plan = parallel::Plan { connections: 32, chunk: 512 << 10, window: 128, patience: Duration::from_secs(2) };
-/// How often the screen is told how much has come. By time, not by the share
-/// of the file: a share of a big game takes long enough for the speed shown to
-/// fall between one and the next.
-const TELL: Duration = Duration::from_millis(400);
+/// Several connections at once: a server, or the distance to it, holds one to a
+/// speed, 50 to 600 KB/s. As many as would get 9.5 MB/s are wanted, just under
+/// what the console's network port takes. More than that lose so much on the way
+/// that hardly anything comes, so `parallel` finds how many that is as it goes.
+/// The window is 80 MB, so that a late chunk can be had again, or the drive be
+/// busy, before anything has to stop.
+///
+/// Where the unpacking is gets kept every 128 MB, about twelve seconds: what a
+/// power cut loses.
+const WAY: Way = Way {
+    plan: parallel::Plan {
+        connections: 16,
+        at_most: 60,
+        enough: 9_500_000,
+        chunk: 512 << 10,
+        most: 4,
+        window: 160,
+        patience: Duration::from_secs(2),
+        silence: [Duration::from_secs(10), Duration::from_secs(4)],
+        give_up: Duration::from_secs(180),
+    },
+    kept: 128 << 20,
+    worth: 64 << 20,
+};
+/// Attempts at reading what a zip holds, over all the servers that have it.
+const LOOKS: usize = 6;
 
-/// What an answer that is not the file means.
-fn refusal(status: u16) -> String {
-    match status {
-        401 | 403 => "The archive turned the sign-in down: sign in again".to_string(),
-        404 => "The archive does not have that file".to_string(),
-        429 | 503 => "The archive is busy: try again in a minute".to_string(),
-        status => format!("The archive said {status}"),
-    }
+/// Where a file of a zip is unpacked to before it is known where it goes.
+fn unpacked(scratch: &Path, stem: &str) -> PathBuf {
+    scratch.join(format!("{stem}.unpacked"))
 }
 
-/// Parts of a download that may wait to be converted: past that, downloading
-/// waits for the converting.
-const FED: usize = 32;
-
-/// Where a download passes what comes of it, to be converted as it does.
-type Feed = Option<mpsc::SyncSender<Option<Vec<u8>>>>;
-
-/// The file a download goes to, what is written also going to its `feed`.
-struct Fed<'a> {
-    file: BufWriter<pieces::Writer>,
-    feed: &'a mut Feed,
-}
-
-impl<'a> Fed<'a> {
-    fn new(pieces: &Pieces, feed: &'a mut Feed) -> Fed<'a> {
-        // With a converter writing to the same drive, it moves between the two
-        // less often for being given more at a time.
-        let held = if feed.is_some() { 4 << 20 } else { 0 };
-        Fed { file: BufWriter::with_capacity(held, pieces.append()), feed }
+/// Deletes what earlier versions left of a download, which kept the zip and
+/// cannot be carried on from.
+fn discard_zip(scratch: &Path, stem: &str) {
+    for name in ["part", "zip", "vol-done"] {
+        let _ = fs::remove_file(scratch.join(format!("{stem}.{name}")));
     }
-
-    /// Sees that all of it is on the drive.
-    fn sync(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        self.file.get_mut().sync()
-    }
-}
-
-impl Write for Fed<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let taken = self.file.write(bytes)?;
-        // A converter that has given up is not waited for.
-        if let Some(feed) = self.feed
-            && feed.send(Some(bytes[..taken].to_vec())).is_err()
-        {
-            *self.feed = None;
-        }
-        Ok(taken)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn download(origin: &str, title: &Title, credentials: &Credentials, pieces: &Pieces, plan: parallel::Plan, places: &[fn()], stop: &AtomicBool, feed: &mut Feed, send: &Sender<Progress>) -> Result<(), String> {
-    let url = format!("{origin}/download/{ITEM}{}/{}", title.item, http::encode(&title.file));
-    let mut have = pieces.length();
-    if have > title.size {
-        pieces.remove();
-        have = 0;
-    }
-    let total = title.size;
-    // What is left of a small file goes over one connection.
-    if total - have > plan.chunk {
-        let mut file = Fed::new(pieces, feed);
-        let _ = send.send(Progress::Downloading { done: have, total });
-        let (mut told, mut when) = (have, Instant::now());
-        let fetched = parallel::fetch(&url, credentials, have, total, plan, places, stop, &mut |chunk| file.write_all(chunk), &mut |done| {
-            // It can go back, when part of a chunk has to be fetched again.
-            if done != told && (when.elapsed() >= TELL || done == total) {
-                (told, when) = (done, Instant::now());
-                return send.send(Progress::Downloading { done, total }).is_ok();
-            }
-            true
-        });
-        match fetched {
-            Ok(()) => return file.sync().map_err(io_text),
-            Err(failure) => {
-                let _ = file.sync();
-                match failure {
-                    parallel::Failure::Stopped => return Err(STOPPED.to_string()),
-                    parallel::Failure::Refused(status) => return Err(refusal(status)),
-                    parallel::Failure::Network(error) => return Err(explain(&error)),
-                    parallel::Failure::Write(error) => return Err(io_text(error)),
-                    parallel::Failure::Unranged => have = pieces.length(),
-                }
+    for kind in ["zip", "vol"] {
+        for piece in 0.. {
+            if fs::remove_file(scratch.join(format!("{stem}.{kind}.{piece:02}"))).is_err() {
+                break;
             }
         }
     }
-    let mut body = http::open(&url, credentials, have).map_err(|error| explain(&error))?;
-    match body.status {
-        200 | 206 => {}
-        status => return Err(refusal(status)),
+}
+
+/// The strings in the answer to a question put to the Archive's metadata.
+fn answers(text: &str) -> Vec<String> {
+    text.split_once("\"result\"").map_or("", |(_, rest)| rest).split('"').skip(1).step_by(2).map(|word| word.replace("\\/", "/")).collect()
+}
+
+/// The addresses of a file at each of the servers that have its item: there
+/// are mostly two, and they are not equally fast, nor always both there.
+fn copies(origin: &str, title: &Title) -> Vec<String> {
+    let ask = |what: &str| {
+        let url = format!("{origin}/metadata/{ITEM}{}/{what}", title.item);
+        let answer = http::get_within(&url, 64 << 10, Duration::from_secs(10)).ok().filter(|answer| answer.status == 200);
+        answer.map(|answer| answers(&String::from_utf8_lossy(&answer.body))).unwrap_or_default()
+    };
+    // The sign-in goes to these, so they must be the Archive's own.
+    let servers: Vec<_> = ask("workable_servers").into_iter().filter(|name| name.ends_with(&format!(".{SITE}")) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))).collect();
+    if servers.is_empty() {
+        return Vec::new();
     }
-    if !body.resumed {
-        have = 0;
-    }
-    if have == 0 {
-        // What a converter was given is coming again: that is off.
-        if pieces.length() > 0 {
-            *feed = None;
+    let Some(folder) = ask("dir").into_iter().find(|folder| folder.starts_with('/')) else { return Vec::new() };
+    servers.into_iter().map(|server| format!("https://{server}{folder}/{}", http::encode(&title.file))).collect()
+}
+
+/// Whether two addresses are of the same server.
+fn same_server(one: &str, other: &str) -> bool {
+    let host = |url: &str| url.split('/').nth(2).map(str::to_string);
+    host(one) == host(other)
+}
+
+/// Finds where the zip is and reads the list of what it holds, from its end.
+/// Answers with its address at each server, the files, and where they end.
+fn look(origin: &str, title: &Title, credentials: &Credentials, way: &Way, places: &[fn()], stop: &AtomicBool) -> Result<(Vec<String>, Vec<xbox360_zip::Entry>, u64), String> {
+    let mut urls = vec![format!("{origin}/download/{ITEM}{}/{}", title.item, http::encode(&title.file))];
+    // Asked meanwhile, since every question takes a connection of its own.
+    let (origin, of, place) = (origin.to_string(), title.clone(), places.first().copied());
+    let mut asking = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            if let Some(place) = place {
+                place();
+            }
+            copies(&origin, &of)
+        })
+        .ok();
+    let mut take = |urls: &mut Vec<String>| {
+        for url in asking.take().and_then(|asking| asking.join().ok()).unwrap_or_default() {
+            if !urls.iter().any(|known| same_server(known, &url)) {
+                urls.push(url);
+            }
         }
-        pieces.remove();
-    }
-    let mut file = Fed::new(pieces, feed);
-    let mut done = have;
-    let mut when = Instant::now();
-    let _ = send.send(Progress::Downloading { done, total });
-    let mut buffer = vec![0; 256 << 10];
-    loop {
+    };
+    let mut why = String::new();
+    for attempt in 0..LOOKS {
         if stop.load(Ordering::Relaxed) {
             return Err(STOPPED.to_string());
         }
-        let read = body.read(&mut buffer).map_err(|error| explain(&error))?;
-        if read == 0 {
-            break;
-        }
-        file.write_all(&buffer[..read]).map_err(io_text)?;
-        done += read as u64;
-        if when.elapsed() >= TELL || done == total {
-            when = Instant::now();
-            if send.send(Progress::Downloading { done, total }).is_err() {
-                return Err(STOPPED.to_string());
+        let at = attempt % urls.len();
+        let ranges = http::Ranges::new(&urls[at], credentials).impatient(way.plan.silence[0], way.plan.silence[1]);
+        let mut zip = http::Remote::new(ranges, title.size);
+        let read = xbox360_zip::listing(&mut zip);
+        // Where it was sent on to, so that the connections go there at once.
+        urls[at] = zip.url().to_string();
+        take(&mut urls);
+        match read {
+            Ok((entries, end)) => return Ok((urls, entries, end)),
+            Err(error) => {
+                why = intake::network(&error);
+                // Asking again will not make another zip of it.
+                if error.kind() == io::ErrorKind::InvalidData {
+                    break;
+                }
             }
         }
+        if attempt + 1 >= urls.len() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
-    file.sync().map_err(io_text)?;
-    if done != total {
-        return Err("The download stopped short: try again to carry on".to_string());
-    }
-    Ok(())
+    Err(why)
 }
 
-fn unpack(zip: &Path, root: &Path, scratch: &Path, stem: &str, stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
-    let mut file = File::open(zip).map_err(io_text)?;
-    let list = xbox360_zip::entries(&mut file).map_err(|error| format!("The zip is damaged: {error}"))?;
-    let files: Vec<_> = list.iter().filter(|entry| !entry.is_dir()).collect();
-    let total: u64 = files.iter().map(|entry| entry.size).sum();
-    let mut before = 0;
-    let mut placed = None;
-    for entry in files {
-        let temp = scratch.join(format!("{stem}.unpacked"));
-        let result = (|| {
-            let mut out = BufWriter::with_capacity(256 << 10, File::create(&temp)?);
-            let step = (total / 200).max(256 << 10);
-            let mut told = 0;
-            xbox360_zip::extract(&mut file, entry, &mut out, &mut |done| {
-                if done >= told + step {
-                    told = done;
-                    let _ = send.send(Progress::Unpacking { done: before + done, total });
-                }
-                !stop.load(Ordering::Relaxed)
-            })?;
-            out.flush()?;
-            out.into_inner().map_err(|error| error.into_error())?.sync_all()
-        })();
-        if let Err(error) = result {
-            let _ = fs::remove_file(&temp);
-            return Err(if error.kind() == io::ErrorKind::Interrupted { STOPPED.to_string() } else { io_text(error) });
-        }
-        placed = Some(place(&temp, &entry.name, root)?);
-        before += entry.size;
+/// Takes the files of a zip that are content of the console's, and puts each
+/// in its place.
+struct Files {
+    root: PathBuf,
+    temp: PathBuf,
+    names: Vec<String>,
+    /// The file being unpacked, which of them it is, and what there is of it.
+    file: Option<BufWriter<File>>,
+    at: usize,
+    length: u64,
+    /// Where the last one went.
+    placed: Option<PathBuf>,
+}
+
+impl Files {
+    fn new(root: &Path, temp: PathBuf, names: Vec<String>) -> Files {
+        Files { root: root.to_path_buf(), temp, names, file: None, at: 0, length: 0, placed: None }
     }
-    placed.ok_or_else(|| "The zip held no files".to_string())
+
+    /// Carries on from what [`Sink::save`] gave.
+    fn resume(mut self, state: &[u8]) -> Option<Files> {
+        let text = std::str::from_utf8(state).ok()?;
+        let mut lines = text.splitn(4, '\n');
+        let open = lines.next()? == "1";
+        self.at = lines.next()?.parse().ok()?;
+        self.length = lines.next()?.parse().ok()?;
+        self.placed = lines.next().filter(|path| !path.is_empty()).map(PathBuf::from);
+        if open {
+            let mut file = OpenOptions::new().write(true).open(&self.temp).ok()?;
+            if file.metadata().ok()?.len() < self.length {
+                return None;
+            }
+            file.set_len(self.length).ok()?;
+            file.seek(SeekFrom::End(0)).ok()?;
+            self.file = Some(BufWriter::with_capacity(1 << 20, file));
+        }
+        Some(self)
+    }
+}
+
+impl Sink for Files {
+    fn start(&mut self, file: usize) -> io::Result<()> {
+        (self.at, self.length) = (file, 0);
+        self.file = Some(BufWriter::with_capacity(1 << 20, File::create(&self.temp)?));
+        Ok(())
+    }
+
+    fn take(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.length += bytes.len() as u64;
+        self.file.as_mut().map_or(Ok(()), |file| file.write_all(bytes))
+    }
+
+    fn end(&mut self) -> io::Result<()> {
+        if let Some(file) = self.file.take() {
+            file.into_inner().map_err(|error| error.into_error())?.sync_all()?;
+            let name = self.names.get(self.at).map_or("", String::as_str);
+            self.placed = Some(place(&self.temp, name, &self.root).map_err(|why| io::Error::new(io::ErrorKind::InvalidData, why))?);
+        }
+        Ok(())
+    }
+
+    fn save(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if let Some(file) = &mut self.file {
+            file.flush()?;
+            file.get_ref().sync_all()?;
+        }
+        let placed = self.placed.as_ref().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok(Some(format!("{}\n{}\n{}\n{placed}", u8::from(self.file.is_some()), self.at, self.length).into_bytes()))
+    }
 }
 
 /// Gets `title` onto the drive at `root`. What fails is kept, to carry on
 /// from; what was stopped is deleted.
 #[allow(clippy::too_many_arguments)]
-fn run(origin: &str, title: &Title, root: &Path, extract: bool, install: &Install, credentials: &Credentials, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
-    let result = attempt(origin, title, root, extract, install, credentials, places, stop, send);
+fn run(origin: &str, title: &Title, root: &Path, extract: bool, install: &Install, credentials: &Credentials, way: Way, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
+    let result = attempt(origin, title, root, extract, install, credentials, way, places, stop, send);
     if stop.load(Ordering::Relaxed) && result.is_err() {
         title.discard(root);
         return Err(STOPPED.to_string());
@@ -803,137 +810,91 @@ fn run(origin: &str, title: &Title, root: &Path, extract: bool, install: &Instal
 }
 
 #[allow(clippy::too_many_arguments)]
-fn attempt(origin: &str, title: &Title, root: &Path, extract: bool, install: &Install, credentials: &Credentials, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
+fn attempt(origin: &str, title: &Title, root: &Path, extract: bool, install: &Install, credentials: &Credentials, way: Way, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
     let scratch = root.join(SCRATCH);
-    fs::create_dir_all(&scratch).map_err(io_text)?;
+    fs::create_dir_all(&scratch).map_err(intake::text)?;
     let stem = short_name(&title.file);
-    let pieces = title.zip_pieces(&scratch);
-    if title.kind == Kind::Image {
-        // What an attempt at a folder left behind is in a package's way.
-        if !extract {
-            iso::forget(&scratch, &stem);
-        }
-        // Written out for a folder already, the zip is not needed again.
-        let unpacked = extract && iso::unpacked(&scratch, &stem);
-        if !unpacked && pieces.length() != title.size {
-            // A package can be made of a disc as it comes, from its start.
-            if !extract && pieces.length() == 0 {
-                return fetch_and_convert(origin, title, root, &scratch, &stem, &pieces, install, credentials, places, stop, send);
-            }
-            download(origin, title, credentials, &pieces, PLAN, connections(places), stop, &mut None, send)?;
-        }
-        return install_image(install, root, &scratch, &stem, &pieces, extract, places, stop, send);
-    }
-    let zip = scratch.join(format!("{stem}.zip"));
-    if !zip.is_file() {
-        download(origin, title, credentials, &pieces, PLAN, connections(places), stop, &mut None, send)?;
-        fs::rename(scratch.join(format!("{stem}.part")), &zip).map_err(io_text)?;
-    }
-    let _ = send.send(Progress::Unpacking { done: 0, total: title.size });
-    let placed = unpack(&zip, root, &scratch, &stem, stop, send)?;
-    let _ = fs::remove_file(&zip);
-    Ok(placed)
-}
+    discard_zip(&scratch, &stem);
+    let image = title.kind == Kind::Image;
+    // A download carries on only if it is to be installed the same way.
+    let of = (title.size as u32 ^ (title.size >> 32) as u32) << 2 | u32::from(image && install.adds) << 1 | u32::from(image && extract);
+    let mut journal = Journal::new(&scratch, &stem, of);
+    let kept = journal.read();
 
-/// The places the connections' threads go, of those there are for a download.
-fn connections(places: &[fn()]) -> &[fn()] {
-    &places[..places.len().min(2)]
-}
+    // All of it may be here, and only the last step not have been possible.
+    let done = kept.as_ref().is_some_and(|kept| kept.mark.is_none());
+    let (urls, mut entries, end) = if done { (Vec::new(), Vec::new(), 0) } else { look(origin, title, credentials, &way, places, stop)? };
+    entries.retain(|entry| !entry.is_dir());
+    entries.sort_by_key(|entry| entry.offset);
+    if entries.is_empty() && !done {
+        return Err("The zip held no files".to_string());
+    }
+    let mut until = end;
+    if image && !done {
+        // The disc is the biggest file, and what follows it is not wanted.
+        let disc = entries.iter().enumerate().max_by_key(|(_, entry)| entry.size).map_or(0, |(number, _)| number);
+        until = entries.get(disc + 1).map_or(end, |next| next.offset);
+        entries = vec![entries.swap_remove(disc)];
+    }
+    let names = entries.iter().map(|entry| entry.name.clone()).collect();
+    let intake = Intake { urls: &urls, credentials, total: title.size, until, entries, way, connections: &places[..places.len().min(2)], writer: places.get(2).copied(), unpacking: !image || install.adds || extract, stop };
 
-/// Makes a game of the downloaded disc image, and lets the download go.
-#[allow(clippy::too_many_arguments)]
-fn install_image(install: &Install, root: &Path, scratch: &Path, stem: &str, zip: &Pieces, extract: bool, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
-    let job = iso::Job { zip, root, scratch, stem, name: &install.name, disk: install.disk, what: install.what, adds: install.adds, stop, place: places.get(2).copied(), read_place: places.get(1).copied() };
-    let placed = if extract {
-        iso::to_folder(
-            &job,
-            &mut |done, total| drop(send.send(Progress::Unpacking { done, total })),
-            &mut |done, total| drop(send.send(Progress::Extracting { done, total })),
-        )?
-    } else {
-        convert(&job, None, send)?
+    if !image {
+        let files = |names| Files::new(root, unpacked(&scratch, &stem), names);
+        let (files, mark) = match kept.and_then(|Kept { mark, state }| Some((files(Vec::clone(&names)).resume(&state)?, mark))) {
+            Some(kept) => kept,
+            None => (files(names), None),
+        };
+        let (files, journal) = if done && files.placed.is_some() { (files, journal) } else { intake::run(intake, files, mark, journal, send)? };
+        journal.remove();
+        return files.placed.ok_or_else(|| "The zip held no files".to_string());
+    }
+
+    let spent = Cell::new(false);
+    let job = iso::Job { root, scratch: &scratch, stem: &stem, name: &install.name, disk: install.disk, what: install.what, adds: install.adds, extract, stop, spent: &spent };
+    let kept = kept.and_then(|Kept { mark, state }| Some((iso::Incoming::resume(&job, &state).ok()?, mark)));
+    if done && kept.is_none() {
+        // What the journal is of has gone: from the start, then.
+        journal.remove();
+        return attempt(origin, title, root, extract, install, credentials, way, places, stop, send);
+    }
+    let (incoming, mark) = match kept {
+        Some(kept) => kept,
+        None => (iso::Incoming::new(&job).map_err(intake::text)?, None),
     };
-    Ok(finished(placed, zip, send))
-}
-
-/// Makes a package of the disc of `job`, from the zip as it comes if `live`
-/// gives it, saying how far it is.
-fn convert(job: &iso::Job, live: Option<iso::Live>, send: &Sender<Progress>) -> Result<iso::Installed, String> {
-    // A disc that installs is unpacked, not converted.
-    let adds = job.adds;
-    let told = &mut |done, total| drop(send.send(if adds { Progress::Unpacking { done, total } } else { Progress::Converting { done, total } }));
-    let copying = &mut |done, total| drop(send.send(Progress::Extracting { done, total }));
-    match live {
-        Some(live) => iso::to_package_live(job, live, true, told, copying),
-        None => iso::to_package(job, true, told, copying),
+    let (incoming, journal) = if done { (incoming, journal) } else { intake::run(intake, incoming, mark, journal, send)? };
+    let installed = iso::install(
+        &job,
+        incoming,
+        !cfg!(test),
+        &mut |done, total| drop(send.send(Progress::Converting { done, total })),
+        &mut |done, total| drop(send.send(Progress::Extracting { done, total })),
+    );
+    // What is left is of no use without what has gone from it.
+    if installed.is_ok() || spent.get() {
+        title.discard(root);
+        journal.remove();
     }
-}
-
-/// Lets go of the download of a disc now installed, and gives where it went.
-fn finished(placed: iso::Installed, zip: &Pieces, send: &Sender<Progress>) -> PathBuf {
-    zip.remove();
-    if placed.run_once {
+    let installed = installed?;
+    if installed.run_once {
         let _ = send.send(Progress::Note(iso::RUN_ONCE));
     }
-    placed.path
-}
-
-/// Downloads a disc and makes a package of it at the same time, so that the
-/// converting takes little time of its own. The zip is kept on the drive all
-/// the same: if the converting fails, or the zip cannot be followed, it is
-/// done again from there.
-#[allow(clippy::too_many_arguments)]
-fn fetch_and_convert(origin: &str, title: &Title, root: &Path, scratch: &Path, stem: &str, zip: &Pieces, install: &Install, credentials: &Credentials, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
-    let (feed, chunks) = mpsc::sync_channel(FED);
-    let fetched = Arc::new(AtomicBool::new(false));
-    let live = iso::Live::new(chunks, fetched.clone());
-    // The disc is unpacked on the processor that otherwise writes it, away from
-    // the connections' decrypting, and written beside them.
-    let job = iso::Job { zip, root, scratch, stem, name: &install.name, disk: install.disk, what: install.what, adds: install.adds, stop, place: places.first().copied(), read_place: places.get(1).copied() };
-    let (unpacking, told) = (places.get(2).copied(), send.clone());
-    std::thread::scope(|scope| {
-        let job = &job;
-        let converter = std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, move || {
-            if let Some(place) = unpacking {
-                place();
-            }
-            convert(job, Some(live), &told)
-        });
-        let mut feed = Some(feed);
-        let downloaded = download(origin, title, credentials, zip, PLAN, connections(places), stop, &mut feed, send);
-        if downloaded.is_ok() {
-            fetched.store(true, Ordering::Relaxed);
-            if let Some(feed) = &feed {
-                let _ = feed.send(None);
-            }
-        }
-        drop(feed);
-        let converted = converter.map_err(|_| "A thread could not be started".to_string()).and_then(|thread| thread.join().map_err(|_| "Converting the disc failed".to_string())?);
-        downloaded?;
-        match converted {
-            Ok(placed) => Ok(finished(placed, zip, send)),
-            // All of it is there to be converted the usual way.
-            Err(why) if !stop.load(Ordering::Relaxed) && zip.length() == title.size => {
-                http::remember(&format!("archive: not converted as it came ({why}): converting it now"));
-                install_image(install, root, scratch, stem, zip, false, places, stop, send)
-            }
-            Err(why) => Err(why),
-        }
-    })
+    Ok(installed.path)
 }
 
 /// Downloads `title` to `root`, a drive, on a thread of its own, saying how it
-/// goes. Setting `stop` ends it and deletes what it has. The thread, and each
-/// connection's, first runs one of the first two `places`, which puts it on a
-/// processor; the thread writing a converted disc runs the third.
+/// goes. Setting `stop` ends it and deletes what it has. The connections'
+/// threads each first run one of the first two `places`, which puts them on a
+/// processor; the thread that unpacks what they bring and the one that writes
+/// it run the third, out of the way of their decrypting.
 pub fn start(title: Title, root: PathBuf, extract: bool, install: Option<Install>, credentials: Credentials, places: [fn(); 3], stop: Arc<AtomicBool>) -> Option<Receiver<Progress>> {
     let (send, progress) = mpsc::channel();
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(move || {
-            places[0]();
+            places[2]();
             let install = install.unwrap_or_else(|| Install { name: title.plain_name(), ..Install::default() });
-            let result = run(&format!("https://{SITE}"), &title, &root, extract, &install, &credentials, &places, &stop, &send);
+            let result = run(&format!("https://{SITE}"), &title, &root, extract, &install, &credentials, WAY, &places, &stop, &send);
             let _ = send.send(Progress::Finished(result));
         })
         .ok()?;
@@ -1072,324 +1033,241 @@ digital_part7\t70\tZeta Update (World) (Title Update).zip
         bytes
     }
 
-    #[test]
-    fn unpacks_into_the_content_folder_by_the_packages_own_header() {
-        use std::io::Cursor;
-        let root = std::env::temp_dir().join(format!("flux-archive-unpack-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let scratch = root.join(SCRATCH);
-        fs::create_dir_all(&scratch).unwrap();
-        // A zip of one package, stored.
-        let data = package(0x5841_09C6, 0x000D_0000);
-        let mut zip = Vec::new();
-        let crc = crc32fast::hash(&data);
-        let name = b"ABCDEF0123";
-        let offset = 0u32;
-        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        zip.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        zip.extend_from_slice(&crc.to_le_bytes());
-        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        zip.extend_from_slice(&[0, 0]);
-        zip.extend_from_slice(name);
-        zip.extend_from_slice(&data);
-        let list_at = zip.len() as u32;
-        let mut list = Vec::new();
-        list.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        list.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        list.extend_from_slice(&crc.to_le_bytes());
-        list.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        list.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        list.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        list.extend_from_slice(&[0; 12]);
-        list.extend_from_slice(&offset.to_le_bytes());
-        list.extend_from_slice(name);
-        zip.extend_from_slice(&list);
-        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        zip.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
-        zip.extend_from_slice(&(list.len() as u32).to_le_bytes());
-        zip.extend_from_slice(&list_at.to_le_bytes());
-        zip.extend_from_slice(&[0, 0]);
-        assert_eq!(xbox360_zip::entries(&mut Cursor::new(zip.clone())).unwrap().len(), 1);
-        let zip_path = scratch.join("one.zip");
-        fs::write(&zip_path, &zip).unwrap();
+    use crate::parallel::tests::{Manner, Server, noise, serve};
 
+    /// The console's way, small enough for the discs here.
+    const SMALL: Way = Way {
+        plan: parallel::Plan { connections: 6, at_most: 6, enough: 0, chunk: 20_000, most: 2, window: 24, patience: Duration::from_millis(300), silence: [Duration::from_millis(1500), Duration::from_millis(500)], give_up: Duration::from_millis(1200) },
+        kept: 200_000,
+        worth: 300_000,
+    };
+
+    fn title(file: &str, kind: Kind, zip: &[u8]) -> Title {
+        Title { file: file.to_string().into(), name: file.trim_end_matches(".zip").to_string().into(), kind, item: "digital_part1".into(), size: zip.len() as u64, game: None, brew: None }
+    }
+
+    /// A folder to install to, empty and removed after.
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new(name: &str) -> Root {
+            let root = std::env::temp_dir().join(format!("flux-archive-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            Root(root)
+        }
+
+        /// What is left where downloads are worked with.
+        fn left(&self) -> usize {
+            fs::read_dir(self.0.join(SCRATCH)).map_or(0, Iterator::count)
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Installs `title` from `server`, answering also with what was said.
+    fn get(server: &Server, title: &Title, root: &Root, extract: bool, adds: bool, stop: bool) -> (Result<PathBuf, String>, Vec<Progress>) {
         let (send, progress) = mpsc::channel();
-        let stop = AtomicBool::new(false);
-        let placed = unpack(&zip_path, &root, &scratch, "one", &stop, &send).unwrap();
-        assert_eq!(placed, root.join("Content/0000000000000000/584109C6/000D0000/ABCDEF0123"));
-        assert_eq!(fs::read(&placed).unwrap(), data);
-        assert!(!scratch.join("one.unpacked").exists());
+        let install = Install { name: "Some Disc".to_string(), adds, ..Install::default() };
+        let result = run(&server.origin, title, &root.0, extract, &install, &Credentials::default(), SMALL, &[], &AtomicBool::new(stop), &send);
         drop(send);
-        let _ = progress.try_iter().count();
-
-        // Stopped, it leaves nothing half done.
-        stop.store(true, Ordering::Relaxed);
-        let (send, _progress) = mpsc::channel();
-        assert_eq!(unpack(&zip_path, &root, &scratch, "one", &stop, &send).unwrap_err(), STOPPED);
-        assert!(!scratch.join("one.unpacked").exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// Serves `body` for any path, honouring `Range`, and says what ranges
-    /// were asked for.
-    fn serve(body: Vec<u8>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let record = asked.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut head = Vec::new();
-                let mut byte = [0u8; 1];
-                while !head.ends_with(b"\r\n\r\n") {
-                    if stream.read(&mut byte).unwrap_or(0) == 0 {
-                        break;
-                    }
-                    head.push(byte[0]);
-                }
-                let text = String::from_utf8_lossy(&head).into_owned();
-                let from = text.lines().find_map(|l| l.strip_prefix("Range: bytes=")).and_then(|r| r.trim_end_matches('-').parse::<usize>().ok());
-                record.lock().unwrap().push(format!("{from:?}"));
-                let reply = match from {
-                    Some(from) => format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\nConnection: close\r\n\r\n", body.len() - from, body.len() - 1, body.len()),
-                    None => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()),
-                };
-                let _ = stream.write_all(reply.as_bytes());
-                let _ = stream.write_all(&body[from.unwrap_or(0)..]);
-            }
-        });
-        (address, asked)
-    }
-
-    /// A zip of one stored package, as bytes.
-    fn zip_of(name: &[u8], data: &[u8]) -> Vec<u8> {
-        let crc = crc32fast::hash(data);
-        let mut zip = Vec::new();
-        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        zip.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        zip.extend_from_slice(&crc.to_le_bytes());
-        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        zip.extend_from_slice(&[0, 0]);
-        zip.extend_from_slice(name);
-        zip.extend_from_slice(data);
-        let list_at = zip.len() as u32;
-        let mut list = Vec::new();
-        list.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        list.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        list.extend_from_slice(&crc.to_le_bytes());
-        list.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        list.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        list.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        list.extend_from_slice(&[0; 12]);
-        list.extend_from_slice(&0u32.to_le_bytes());
-        list.extend_from_slice(name);
-        zip.extend_from_slice(&list);
-        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        zip.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
-        zip.extend_from_slice(&(list.len() as u32).to_le_bytes());
-        zip.extend_from_slice(&list_at.to_le_bytes());
-        zip.extend_from_slice(&[0, 0]);
-        zip
-    }
-
-    /// A download big enough for several connections still goes over one when
-    /// the server will not give parts of the file.
-    #[test]
-    fn falls_back_to_one_connection() {
-        let dir = std::env::temp_dir().join(format!("flux-archive-one-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let body: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
-        // It honours only a range with no end, as a resume sends.
-        let (origin, asked) = serve(body.clone());
-        let title = Title { file: "Big (World) (XBLA).zip".into(), name: "Big".into(), kind: Kind::Arcade, item: "digital_part1".into(), size: body.len() as u64, game: None, brew: None };
-        let part = dir.join("big.part");
-        let pieces = Pieces::whole(part.clone());
-        let (send, _progress) = mpsc::channel();
-        let plan = parallel::Plan { connections: 2, chunk: 10_000, window: 4, patience: Duration::from_secs(3) };
-        download(&origin, &title, &Credentials::default(), &pieces, plan, &[], &AtomicBool::new(false), &mut None, &send).unwrap();
-        assert_eq!(fs::read(&part).unwrap(), body);
-        assert_eq!(asked.lock().unwrap().last().unwrap(), "None");
-        let _ = fs::remove_dir_all(dir);
+        (result, progress.try_iter().collect())
     }
 
     #[test]
-    fn downloads_unpacks_installs_and_carries_on_where_it_left_off() {
-        let root = std::env::temp_dir().join(format!("flux-archive-run-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    fn unpacks_packages_into_the_content_folder_by_their_own_headers() {
+        let root = Root::new("content");
+        let mut first = package(0x4D53_07E6, 0x000D_0000);
+        first.extend(noise(900_000));
+        let second = package(0x5841_09C6, 0x0000_0002);
+        let zip = zip_files(&[("A5B3C1D2", &first, false), ("empty/", b"", false), ("ABCDEF0123", &second, true)]);
+        let title = title("Some Game (World) (XBLA).zip", Kind::Arcade, &zip);
+        let server = serve(zip, Manner::Good);
+        let (placed, seen) = get(&server, &title, &root, false, false, false);
+        assert_eq!(placed.unwrap(), root.0.join("Content/0000000000000000/584109C6/00000002/ABCDEF0123"));
+        assert!(fs::read(root.0.join("Content/0000000000000000/4D5307E6/000D0000/A5B3C1D2")).unwrap() == first);
+        assert_eq!(root.left(), 0);
+        assert!(seen.iter().any(|p| matches!(p, Progress::Downloading { done, total } if done == total)));
+        assert!(seen.iter().any(|p| matches!(p, Progress::Alongside { unpacking: true, done, total } if done == total)));
+
+        // Stopped, it leaves nothing.
+        let _ = fs::remove_dir_all(root.0.join("Content"));
+        assert_eq!(get(&server, &title, &root, false, false, true).0.unwrap_err(), STOPPED);
+        assert!(!root.0.join("Content").exists());
+        assert_eq!(root.left(), 0);
+    }
+
+    /// Downloads cut off at several places, each carried on from where it was.
+    #[test]
+    fn carries_on_where_it_left_off() {
         let mut data = package(0x4D53_07E6, 0x000D_0000);
-        data.extend((0..300_000u32).map(|i| (i * 7 % 251) as u8));
-        let zip = zip_of(b"A5B3C1D2", &data);
-        let (origin, asked) = serve(zip.clone());
-        let title = Title { file: "Some Game (World) (XBLA).zip".into(), name: "Some Game".into(), kind: Kind::Arcade, item: "digital_part1".into(), size: zip.len() as u64, game: None, brew: None };
-        let none = Credentials::default();
+        data.extend(noise(2_500_000));
+        let (partition, pack) = crate::iso::tests::installing_disc(2_500_000);
+        let (game, big) = crate::iso::tests::disc(2_500_000);
+        let cases: [(&str, Kind, Vec<u8>, bool, bool, &str, &[u8]); 4] = [
+            ("Arcade.zip", Kind::Arcade, zip_files(&[("A5B3C1D2", &data, true)]), false, false, "Content/0000000000000000/4D5307E6/000D0000/A5B3C1D2", &data),
+            ("Installs.zip", Kind::Image, zip_files(&[("Game.iso", &partition, false)]), false, true, "Content/0000000000000000/4D5307E6/00000002/PACK", &pack),
+            ("Folder.zip", Kind::Image, zip_files(&[("Game.iso", &game, true)]), true, false, "Games/Some Disc/data/big.bin", &big),
+            ("Package.zip", Kind::Image, zip_files(&[("Game.iso", &game, false)]), false, false, "Content/0000000000000000/4D5307E6/00007000/1234ABCD.data/Data0000", &[]),
+        ];
+        for (file, kind, zip, extract, adds, at, holds) in cases {
+            let (root, whole) = (Root::new("again"), Root::new("whole"));
+            let title = title(file, kind, &zip);
+            get(&serve(zip.clone(), Manner::Good), &title, &whole, extract, adds, false).0.unwrap();
+            let wanted = fs::read(whole.0.join(at)).unwrap();
+            assert!(holds.is_empty() || wanted == holds, "{file}");
 
-        // A download cut off half way left its part behind.
-        let scratch = root.join(SCRATCH);
-        fs::create_dir_all(&scratch).unwrap();
-        let part = scratch.join(format!("{}.part", short_name(&title.file)));
-        fs::write(&part, &zip[..100_000]).unwrap();
-
-        let (send, progress) = mpsc::channel();
-        let stop = AtomicBool::new(false);
-        let placed = run(&origin, &title, &root, false, &Install::default(), &none, &[], &stop, &send).unwrap();
-        assert_eq!(placed, root.join("Content/0000000000000000/4D5307E6/000D0000/A5B3C1D2"));
-        assert_eq!(fs::read(&placed).unwrap(), data);
-        // It asked only for the rest, and nothing is left behind.
-        assert_eq!(*asked.lock().unwrap(), ["Some(100000)"]);
-        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
-        drop(send);
-        let seen: Vec<_> = progress.try_iter().collect();
-        assert!(seen.iter().any(|p| matches!(p, Progress::Downloading { done, .. } if *done == 100_000)));
-        assert!(seen.iter().any(|p| matches!(p, Progress::Unpacking { .. })));
-
-        // A server that ignores the range sends it all again.
-        let _ = fs::remove_dir_all(root.join("Content"));
-        fs::write(&part, &zip[..50_000]).unwrap();
-        let (send, _progress) = mpsc::channel();
-        let (plain, _) = {
-            use std::net::TcpListener;
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = format!("http://{}", listener.local_addr().unwrap());
-            let whole = zip.clone();
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { return };
-                    let mut byte = [0u8; 1];
-                    let mut head = Vec::new();
-                    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
-                        head.push(byte[0]);
-                    }
-                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", whole.len()).as_bytes());
-                    let _ = stream.write_all(&whole);
+            let mut from = 0;
+            for reached in [200_000, 600_000] {
+                let server = serve(zip.clone(), Manner::GoneAfter(900_000));
+                assert!(get(&server, &title, &root, extract, adds, false).0.is_err(), "{file}");
+                assert!(!root.0.join(at).exists());
+                assert!(title.on_drive(&root.0) > 0);
+                if from > 0 {
+                    // Nothing far before where it had got to was asked for.
+                    assert!(server.least_asked() >= from, "{file}: {} < {from}", server.least_asked());
                 }
-            });
-            (address, ())
-        };
-        let placed = run(&plain, &title, &root, false, &Install::default(), &none, &[], &stop, &send).unwrap();
-        assert_eq!(fs::read(&placed).unwrap(), data);
+                from = reached;
+            }
+            let server = serve(zip.clone(), Manner::Good);
+            get(&server, &title, &root, extract, adds, false).0.unwrap();
+            assert!(server.least_asked() >= from, "{file}: {} < {from}", server.least_asked());
+            assert!(fs::read(root.0.join(at)).unwrap() == wanted, "{file}");
+            assert_eq!(root.left(), 0, "{file}");
+        }
+    }
 
-        // A stopped download leaves nothing behind.
-        let _ = fs::remove_dir_all(root.join("Content"));
-        fs::write(&part, &zip[..50_000]).unwrap();
-        stop.store(true, Ordering::Relaxed);
-        let (send, _progress) = mpsc::channel();
-        assert_eq!(run(&origin, &title, &root, false, &Install::default(), &none, &[], &stop, &send).unwrap_err(), STOPPED);
-        assert!(!root.join("Content").exists());
-        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
-        let _ = fs::remove_dir_all(&root);
+    #[test]
+    fn what_an_earlier_version_left_is_cleared_away() {
+        let root = Root::new("earlier");
+        let (partition, _) = crate::iso::tests::disc(200_000);
+        let zip = zip_files(&[("Game.iso", &partition, true)]);
+        let title = title("Some Disc (USA).zip", Kind::Image, &zip);
+        let (scratch, stem) = (root.0.join(SCRATCH), short_name(&title.file));
+        fs::create_dir_all(&scratch).unwrap();
+        for name in ["zip.00", "zip.01", "vol.00", "vol-done"] {
+            fs::write(scratch.join(format!("{stem}.{name}")), b"half").unwrap();
+        }
+        get(&serve(zip, Manner::Good), &title, &root, false, false, false).0.unwrap();
+        assert_eq!(root.left(), 0);
     }
 
     #[test]
     fn stopping_a_disc_deletes_all_it_had() {
-        let root = std::env::temp_dir().join(format!("flux-archive-stop-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let title = Title { file: "Big Disc (USA).zip".into(), name: "Big Disc (USA)".into(), kind: Kind::Image, item: "s_part1".into(), size: 3 << 30, game: None, brew: None };
-        let scratch = root.join(SCRATCH);
-        let stem = short_name(&title.file);
+        let root = Root::new("stop");
+        let title = title("Big Disc (USA).zip", Kind::Image, b"");
+        let (scratch, stem) = (root.0.join(SCRATCH), short_name(&title.file));
         fs::create_dir_all(scratch.join(format!("{stem}.god"))).unwrap();
-        // Pieces of the download, what was written out, and parts converted.
-        for name in [".zip.00", ".zip.01", ".vol.00", ".vol-done", ".god/Data0000"] {
+        for name in [".zip.00", ".vol.00", ".vol-done", ".god/Data0000", ".log0", ".log1"] {
             fs::write(scratch.join(format!("{stem}{name}")), b"half").unwrap();
         }
-        let (send, _progress) = mpsc::channel();
-        let stop = AtomicBool::new(true);
-        // No server is there: it is stopped before one is needed, or fails.
-        assert_eq!(run("http://127.0.0.1:9", &title, &root, false, &Install::default(), &Credentials::default(), &[], &stop, &send).unwrap_err(), STOPPED);
-        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
-        let _ = fs::remove_dir_all(&root);
+        assert_eq!(get(&serve(Vec::new(), Manner::Good), &title, &root, false, false, true).0.unwrap_err(), STOPPED);
+        assert_eq!(root.left(), 0);
     }
 
     #[test]
-    fn converts_a_disc_as_it_downloads() {
-        let root = std::env::temp_dir().join(format!("flux-archive-live-{}", std::process::id()));
-        let (partition, _) = crate::iso::tests::disc(3_000_000);
-        let title = |zip: &[u8]| Title { file: "Some Disc (USA).zip".into(), name: "Some Disc (USA)".into(), kind: Kind::Image, item: "s_part1".into(), size: zip.len() as u64, game: None, brew: None };
-        let package = root.join("Content/0000000000000000/4D5307E6/00007000/1234ABCD");
+    fn a_disc_becomes_a_package_however_it_was_zipped() {
+        let root = Root::new("package");
+        let (partition, _) = crate::iso::tests::disc(1_500_000);
+        let at = root.0.join("Content/0000000000000000/4D5307E6/00007000/1234ABCD");
         let mut parts = Vec::new();
-        // Deflated, as the archive's are, it is followed; stored, it cannot
-        // be, and is converted from the drive once it is all there.
-        for (zip, followed) in [(crate::iso::tests::deflated_zip(&partition), true), (zip_of(b"Game.iso", &partition), false)] {
-            let _ = fs::remove_dir_all(&root);
-            let (origin, _) = serve(zip.clone());
-            let title = title(&zip);
-            let (send, progress) = mpsc::channel();
-            let install = Install { name: title.plain_name(), ..Install::default() };
-            let placed = run(&origin, &title, &root, false, &install, &Credentials::default(), &[], &AtomicBool::new(false), &send).unwrap();
-            assert_eq!(placed, package);
-            assert_eq!(fs::read_dir(root.join(SCRATCH)).unwrap().count(), 0, "followed: {followed}");
-            parts.push(fs::read(package.with_file_name("1234ABCD.data").join("Data0000")).unwrap());
-            drop(send);
-            assert!(progress.try_iter().any(|p| matches!(p, Progress::Downloading { done, total } if done == total)));
+        // The disc is not always the first in the zip, nor the last.
+        for packed in [true, false] {
+            let _ = fs::remove_dir_all(&root.0);
+            let zip = zip_files(&[("read me.txt", b"hello", true), ("Game.iso", &partition, packed), ("Game.dvd", b"LayerBreak", false)]);
+            let title = title("Some Disc (USA).zip", Kind::Image, &zip);
+            assert_eq!(get(&serve(zip, Manner::Good), &title, &root, false, false, false).0.unwrap(), at);
+            assert_eq!(root.left(), 0);
+            parts.push(fs::read(at.with_file_name("1234ABCD.data").join("Data0000")).unwrap());
         }
         assert!(parts[0] == parts[1]);
 
         // A zip that does not hold what it says is not installed.
-        let _ = fs::remove_dir_all(&root);
-        let mut zip = crate::iso::tests::deflated_zip(&partition);
-        let middle = zip.len() - 100_000;
+        let _ = fs::remove_dir_all(&root.0);
+        let mut zip = zip_files(&[("Game.iso", &partition, false)]);
+        let middle = zip.len() / 2;
         zip[middle] ^= 1;
-        let (origin, _) = serve(zip.clone());
-        let (send, _progress) = mpsc::channel();
-        let why = run(&origin, &title(&zip), &root, false, &Install::default(), &Credentials::default(), &[], &AtomicBool::new(false), &send).unwrap_err();
+        let title = title("Some Disc (USA).zip", Kind::Image, &zip);
+        let why = get(&serve(zip, Manner::Good), &title, &root, false, false, false).0.unwrap_err();
         assert!(why.contains("checksum"), "{why}");
-        assert!(!root.join("Content").exists());
-
-        // An install disc's content goes to its place in the same way.
-        let _ = fs::remove_dir_all(&root);
-        let (partition, pack) = crate::iso::tests::installing_disc(2_000_000);
-        let zip = crate::iso::tests::deflated_zip(&partition);
-        let (origin, _) = serve(zip.clone());
-        let install = Install { name: "Some Disc".to_string(), adds: true, ..Install::default() };
-        let (send, _progress) = mpsc::channel();
-        let placed = run(&origin, &title(&zip), &root, false, &install, &Credentials::default(), &[], &AtomicBool::new(false), &send).unwrap();
-        assert!(fs::read(placed).unwrap() == pack);
-        assert_eq!(fs::read_dir(root.join(SCRATCH)).unwrap().count(), 0);
-
-        // Cut off, what came is kept and nothing is installed.
-        let _ = fs::remove_dir_all(&root);
-        let (origin, _) = serve(zip[..zip.len() / 2].to_vec());
-        let (send, _progress) = mpsc::channel();
-        assert!(run(&origin, &title(&zip), &root, false, &install, &Credentials::default(), &[], &AtomicBool::new(false), &send).is_err());
-        assert!(!root.join("Content").exists());
-        assert_eq!(title(&zip).on_drive(&root), zip.len() as u64 / 2);
-        assert!(!iso::working(&root.join(SCRATCH), &short_name(&title(&zip).file)).iter().any(|folder| folder.exists()));
-
-        // Stopped, nothing is left at all.
-        let _ = fs::remove_dir_all(&root);
-        let (send, _progress) = mpsc::channel();
-        assert_eq!(run(&origin, &title(&zip), &root, false, &install, &Credentials::default(), &[], &AtomicBool::new(true), &send).unwrap_err(), STOPPED);
-        assert_eq!(fs::read_dir(root.join(SCRATCH)).unwrap().count(), 0);
-        let _ = fs::remove_dir_all(&root);
+        assert!(!root.0.join("Content").exists());
     }
 
     #[test]
-    fn downloads_a_disc_in_pieces_and_extracts_it() {
-        let root = std::env::temp_dir().join(format!("flux-archive-disc-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let (partition, contents) = crate::iso::tests::disc(200_000);
-        let zip = zip_of(b"Game.iso", &partition);
-        let (origin, asked) = serve(zip.clone());
-        let title = Title { file: "Some Disc (USA).zip".into(), name: "Some Disc (USA)".into(), kind: Kind::Image, item: "s_part1".into(), size: zip.len() as u64, game: None, brew: None };
-        // A download cut off part way left its first piece behind.
-        let scratch = root.join(SCRATCH);
-        fs::create_dir_all(&scratch).unwrap();
-        fs::write(scratch.join(format!("{}.zip.00", short_name(&title.file))), &zip[..90_000]).unwrap();
-        assert_eq!(title.on_drive(&root), 90_000);
+    fn what_only_fills_a_disc_up_is_not_downloaded() {
+        let (mut partition, big) = crate::iso::tests::disc(1_000_000);
+        partition.extend(noise(6_000_000));
+        let zip = zip_files(&[("Game.iso", &partition, true)]);
+        let title = title("Small Game (USA).zip", Kind::Image, &zip);
+        for (extract, at) in [(false, "Content/0000000000000000/4D5307E6/00007000/1234ABCD"), (true, "Games/Some Disc/default.xex")] {
+            let root = Root::new("filler");
+            let server = serve(zip.clone(), Manner::Good);
+            let (placed, seen) = get(&server, &title, &root, extract, false, false);
+            assert_eq!(placed.unwrap(), root.0.join(at));
+            assert!(server.sent() < zip.len() as u64 * 2 / 3, "{} of {}", server.sent(), zip.len());
+            // The screen is told of less to come, once that is known.
+            assert!(seen.iter().any(|p| matches!(p, Progress::Downloading { done, total } if done == total)));
+            if extract {
+                assert!(fs::read(root.0.join("Games/Some Disc/data/big.bin")).unwrap() == big);
+            } else {
+                let part = fs::metadata(root.0.join(at).with_file_name("1234ABCD.data").join("Data0000")).unwrap().len();
+                assert!(part.is_multiple_of(4096) && part < 5_000_000, "{part}");
+            }
+            assert_eq!(root.left(), 0);
+        }
+    }
 
-        let (send, progress) = mpsc::channel();
-        let placed = run(&origin, &title, &root, true, &Install { name: title.plain_name(), ..Install::default() }, &Credentials::default(), &[], &AtomicBool::new(false), &send).unwrap();
-        assert_eq!(placed, root.join("Games/Some Disc/default.xex"));
-        assert!(fs::read(root.join("Games/Some Disc/data/big.bin")).unwrap() == contents);
-        assert_eq!(*asked.lock().unwrap(), ["Some(90000)"]);
-        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
-        drop(send);
-        assert!(progress.try_iter().any(|p| matches!(p, Progress::Extracting { done, total } if done == total)));
-        let _ = fs::remove_dir_all(&root);
+    #[test]
+    fn a_server_that_refuses_is_believed() {
+        let root = Root::new("refused");
+        let title = title("Some Game (World) (XBLA).zip", Kind::Arcade, &[0; 100_000]);
+        let why = get(&serve(vec![0; 100_000], Manner::Refusing), &title, &root, false, false, false).0.unwrap_err();
+        assert!(why.contains("sign in again"), "{why}");
+    }
+
+    #[test]
+    fn reads_what_the_metadata_answers() {
+        assert_eq!(answers(r#"{"result":["ia800406.us.archive.org","ia600406.us.archive.org"]}"#), ["ia800406.us.archive.org", "ia600406.us.archive.org"]);
+        assert_eq!(answers(r#"{"result":"\/33\/items\/some_item"}"#), ["/33/items/some_item"]);
+        assert!(answers(r#"{"error":"no such item"}"#).is_empty());
+        assert!(same_server("https://a.archive.org/1/x", "https://a.archive.org/2/y"));
+        assert!(!same_server("https://a.archive.org/1/x", "https://b.archive.org/1/x"));
+    }
+
+    /// A zip of these files, each deflated or stored.
+    fn zip_files(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let (mut zip, mut list) = (Vec::new(), Vec::new());
+        for (name, data, deflate) in files {
+            let packed = if *deflate { miniz_oxide::deflate::compress_to_vec(data, 1) } else { data.to_vec() };
+            let offset = zip.len() as u32;
+            let mut shared = vec![20, 0, 0, 0, if *deflate { 8 } else { 0 }, 0, 0, 0, 0, 0];
+            for number in [crc32fast::hash(data), packed.len() as u32, data.len() as u32] {
+                shared.extend_from_slice(&number.to_le_bytes());
+            }
+            shared.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            shared.extend_from_slice(&[0, 0]);
+            zip.extend_from_slice(b"PK\x03\x04");
+            zip.extend_from_slice(&shared);
+            zip.extend_from_slice(name.as_bytes());
+            zip.extend_from_slice(&packed);
+            list.extend_from_slice(b"PK\x01\x02\x14\x00");
+            list.extend_from_slice(&shared);
+            list.extend_from_slice(&[0; 10]);
+            list.extend_from_slice(&offset.to_le_bytes());
+            list.extend_from_slice(name.as_bytes());
+        }
+        let at = zip.len() as u32;
+        zip.extend_from_slice(&list);
+        zip.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+        for count in [files.len() as u16; 2] {
+            zip.extend_from_slice(&count.to_le_bytes());
+        }
+        zip.extend_from_slice(&(list.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&at.to_le_bytes());
+        zip.extend_from_slice(&[0, 0]);
+        zip
     }
 }

@@ -366,6 +366,14 @@ fn main() {
         let title = preview.app.model.store.chosen().cloned().expect("a title");
         preview.app.model.store.pretend(title, "Hard drive", flux_core::store::Phase::Downloading, 0.42, 4.1e6);
         preview.shot("store-downloading");
+        // A disc converted as it comes.
+        if let Some(active) = &mut preview.app.model.store.active {
+            active.beside = Some(flux_core::store::Beside { unpacking: false, done: active.total * 3 / 10, total: active.total });
+        }
+        preview.shot("store-converting-too");
+        if let Some(active) = &mut preview.app.model.store.active {
+            active.beside = None;
+        }
         preview.app.model.store.trouble = Some(("Abyss Odyssey".to_string(), "The archive is busy: try again in a minute".to_string()));
         preview.app.model.store.active = None;
         preview.shot("store-trouble");

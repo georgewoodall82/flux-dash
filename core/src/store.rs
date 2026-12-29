@@ -164,12 +164,23 @@ pub enum Phase {
     Extracting,
 }
 
+/// The unpacking or converting of a disc that is still downloading.
+#[derive(Clone, Copy)]
+pub struct Beside {
+    /// Its files are unpacked to where they go; otherwise it is converted.
+    pub unpacking: bool,
+    /// How far into the download it has got.
+    pub done: u64,
+    pub total: u64,
+}
+
 /// The download under way.
 pub struct Active {
     pub title: Title,
     pub phase: Phase,
     pub done: u64,
     pub total: u64,
+    pub beside: Option<Beside>,
     /// The drive it is going to.
     pub drive: String,
     extract: bool,
@@ -201,6 +212,12 @@ impl Active {
 
     pub fn fraction(&self) -> f32 {
         if self.total == 0 { 0.0 } else { (self.done as f32 / self.total as f32).min(1.0) }
+    }
+
+    /// How much of the download the unpacking or converting beside it has
+    /// been through.
+    pub fn beside_fraction(&self) -> Option<f32> {
+        self.beside.map(|beside| (beside.done as f32 / beside.total.max(1) as f32).min(self.fraction()))
     }
 
     /// Seconds left of the download, if it has gone long enough to tell.
@@ -747,7 +764,7 @@ impl Store {
             match started {
                 Some(progress) => {
                     let total = next.title.size;
-                    self.active = Some(Active { title: next.title, phase: Phase::Starting, done: 0, total, drive: next.drive, extract: next.extract, root: next.root, install: next.install, speed: 0.0, sample: (Instant::now(), 0), started: Instant::now(), progress, stop, _kept: None });
+                    self.active = Some(Active { title: next.title, phase: Phase::Starting, done: 0, total, beside: None, drive: next.drive, extract: next.extract, root: next.root, install: next.install, speed: 0.0, sample: (Instant::now(), 0), started: Instant::now(), progress, stop, _kept: None });
                     break;
                 }
                 None => {
@@ -765,7 +782,7 @@ impl Store {
         let (send, progress) = mpsc::channel();
         let total = title.size;
         let sample = (Instant::now(), 0);
-        self.active = Some(Active { title, phase, done: (total as f32 * fraction) as u64, total, drive: drive.to_string(), extract: false, root: PathBuf::new(), install: None, speed, sample, started: Instant::now(), progress, stop: Arc::default(), _kept: Some(send) });
+        self.active = Some(Active { title, phase, done: (total as f32 * fraction) as u64, total, beside: None, drive: drive.to_string(), extract: false, root: PathBuf::new(), install: None, speed, sample, started: Instant::now(), progress, stop: Arc::default(), _kept: Some(send) });
     }
 
     /// Stops what is under way and forgets what waits.
@@ -854,17 +871,24 @@ impl Store {
                         (active.done, active.total) = (done, total);
                         moved = true;
                     }
+                    Ok(Progress::Alongside { unpacking, done, total }) => {
+                        active.beside = (total > 0).then_some(Beside { unpacking, done, total });
+                        moved = true;
+                    }
                     Ok(Progress::Unpacking { done, total }) => {
+                        active.beside = None;
                         active.phase = Phase::Unpacking;
                         (active.done, active.total) = (done, total);
                         moved = true;
                     }
                     Ok(Progress::Converting { done, total }) => {
+                        active.beside = None;
                         active.phase = Phase::Converting;
                         (active.done, active.total) = (done, total);
                         moved = true;
                     }
                     Ok(Progress::Extracting { done, total }) => {
+                        active.beside = None;
                         active.phase = Phase::Extracting;
                         (active.done, active.total) = (done, total);
                         moved = true;
@@ -1383,11 +1407,11 @@ mod tests {
         assert_eq!(store.press(Button::Down), Ask::Nothing);
         assert_eq!(store.press(Button::X), Ask::NextDrive);
         assert_eq!(store.press(Button::A), Ask::Confirm);
-        let volume = Volume { name: "Hard drive".into(), root: PathBuf::new(), total: 100 << 30, free: 10 << 30 };
+        let volume = Volume { name: "Hard drive".into(), root: PathBuf::new(), total: 100 << 30, free: 5 << 30 };
         let room = store.room(&volume).unwrap();
         assert!(room.short() > 0 && !room.allows());
         // What is here already need not be found room for again.
-        store.offer.as_mut().unwrap().have = 9 << 30;
+        store.offer.as_mut().unwrap().have = 2 << 30;
         assert_eq!(store.room(&volume).unwrap().short(), 0);
         assert_eq!(store.press(Button::B), Ask::Moved);
         assert!(store.offer.is_none() && store.room(&volume).is_none());

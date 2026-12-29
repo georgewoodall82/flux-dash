@@ -1,6 +1,8 @@
 //! Flux on the console.
 
 #![no_main]
+#![feature(alloc_error_hook)]
+#![feature(xbox360_ext)]
 
 mod avatar;
 mod bootlog;
@@ -453,6 +455,14 @@ fn dashboard() -> Result<Leave, String> {
 fn run() {
     BootLog::create().line("Flux started");
     std::panic::set_hook(Box::new(|info| BootLog::append().line(&format!("panic: {info}"))));
+    // Running out of memory ends the program without a panic.
+    std::alloc::set_alloc_error_hook(|layout| {
+        let left = console::memory().unwrap_or_default();
+        BootLog::append().line(&format!("out of memory: {} bytes could not be had; {left}", layout.size()));
+    });
+    if let Some(memory) = console::memory() {
+        BootLog::append().line(&format!("memory: {memory}"));
+    }
     let ran = std::thread::Builder::new()
         .stack_size(STACK)
         // The display and GPU are gone by the time anything is started, and

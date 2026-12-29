@@ -412,6 +412,10 @@ impl Platform for Console {
         [|| move_to(WORKER_MASK), || move_to(SECOND_LOADER_MASK)]
     }
 
+    fn memory(&self) -> Option<String> {
+        memory()
+    }
+
     /// Written off the drawing loop: making a line stick waits for all else
     /// that is being written to the drive, which during downloads is seconds.
     fn note(&mut self, line: &str) {
@@ -484,4 +488,16 @@ fn address() -> Option<[u8; 4]> {
     let _ = unsafe { xam::NetDll_XNetGetTitleXnAddr(XnCaller::Title, xnaddr.as_mut_ptr()) };
     let address = [xnaddr[0], xnaddr[1], xnaddr[2], xnaddr[3]];
     (address != [0; 4]).then_some(address)
+}
+
+/// What is left of the console's memory, and what the kernel's pool, where
+/// all of Flux's own comes from, has of it.
+pub fn memory() -> Option<String> {
+    let mut statistics = xboxkrnl::MmStatistics::new();
+    // SAFETY: the structure says its own size, and is the kernel's to fill.
+    let status = unsafe { xboxkrnl::MmQueryStatistics(&mut statistics) };
+    // How much a connection is given room to receive bounds its speed.
+    let (first, now) = std::os::xbox360::tcp_receive_buffers();
+    // Pages of 4 KB.
+    (status.0 >= 0).then(|| format!("{} MB free, {} MB in the pool; receive buffers of {} KB, at first {}", statistics.title.available_pages / 256, statistics.title.pool_pages / 256, now >> 10, first >> 10))
 }

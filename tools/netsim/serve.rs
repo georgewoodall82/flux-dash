@@ -1,0 +1,6 @@
+// serve <length>: ranges of a made-up file on port 80, each answer after 300 ms.
+use std::{net::*,io::*,time::Duration};
+fn main(){ let len:u64=std::env::args().nth(1).unwrap().parse().unwrap(); let l=TcpListener::bind("0.0.0.0:80").unwrap();
+ for s in l.incoming(){ let mut s=s.unwrap(); std::thread::spawn(move||{ let block=vec![7u8;65536]; let slow=std::env::var("SLOW").is_ok() && s.local_addr().unwrap().ip().to_string()=="10.9.0.3"; let mut r=BufReader::new(s.try_clone().unwrap()); loop{ let (mut a,mut b)=(0,len-1); let mut n=0; loop{ let mut t=String::new(); if r.read_line(&mut t).unwrap_or(0)==0 {return} n+=1; if t.trim().is_empty(){break} if let Some(x)=t.to_lowercase().trim().strip_prefix("range: bytes=").map(str::to_string){ let (p,q)=x.split_once('-').unwrap(); a=p.parse().unwrap(); b=q.parse().unwrap_or(len-1);} } let _=n;
+  std::thread::sleep(Duration::from_millis(300)); let mut left=b-a+1; if write!(s,"HTTP/1.1 206 Partial Content\r\nContent-Length: {left}\r\nContent-Range: bytes {a}-{b}/{len}\r\n\r\n").is_err(){return}
+  while left>0 { let k=left.min(65536) as usize; if slow {std::thread::sleep(Duration::from_millis(900))} if s.write_all(&block[..k]).is_err(){return} left-=k as u64; } } }); } }

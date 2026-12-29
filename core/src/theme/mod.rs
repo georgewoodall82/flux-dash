@@ -649,6 +649,17 @@ fn bar(canvas: &mut Canvas, track: Rect, fraction: f32, empty: Color, filled: Co
     }
 }
 
+/// The bar of a download. Where a disc is unpacked or converted as it
+/// comes, what has come is fainter, and what that has been through fills it
+/// from behind.
+fn download_bar(canvas: &mut Canvas, track: Rect, active: &crate::store::Active, empty: Color, filled: Color) {
+    let Some(beside) = active.beside_fraction() else {
+        return bar(canvas, track, active.fraction(), empty, filled);
+    };
+    bar(canvas, track, active.fraction(), empty, filled.alpha(0.42));
+    bar(canvas, track, beside, Color::WHITE.alpha(0.0), filled);
+}
+
 /// The update being downloaded, where its line in the list cannot be seen.
 fn update_download(canvas: &mut Canvas, model: &Model) {
     let Some(download) = &model.download else { return };
