@@ -6,7 +6,7 @@
 # Usage: tools/netsim/push.sh <connections> <at most> <silence in seconds>
 #
 # Environment: BUFFER=65536 (the port's, in bytes), TRIP=110 (round trip, ms),
-# and WAIT, LOSS, RATE and ORDER as in push.rs.
+# and WAIT, LOSS, RATE, ORDER, EVERY and OUT as in push.rs.
 set -eu
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 work=${NETSIM_WORK:-}

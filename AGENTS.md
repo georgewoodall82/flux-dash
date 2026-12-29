@@ -200,6 +200,16 @@ the CPU driver.
   none lost, but for one dip to 6.4. Before that it had climbed to 46, and all fell
   silent: once near enough comes, it now goes no higher than that calls for, and
   began at 9.8 MB/s with 28.
+- Now and then every connection falls silent for some seconds though there are not
+  too many (28 had held 9.8 MB/s for a minute). Flux then had 12 and added one at
+  a time, and took two and a half minutes to get 9 again. So a number that did
+  well for a while is gone back to 5 s after the silence (`Crowd::proven`), and a
+  server left in it is tried again after 20 s. `EVERY=25 OUT=3
+  tools/netsim/push.sh 16 60 4` shows it. On the console Portal 2 was then
+  downloaded and installed whole in 534 s, at 10.4 MB/s with 31 to 37 connections;
+  a silence took 10 s to get over.
+- The speed on the screen is measured by `store::Meter` between one word of the
+  download and another, over 5 s. The log's lines are over 10 s, in KB of 1024.
 - While a download runs, `boot.log` has two lines every 10 s. The first is the
   network: speed, connections at each server, decrypting, late chunks, lost
   connections, and the longest wait for the next chunk. The second is the rest:

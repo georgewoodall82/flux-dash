@@ -72,6 +72,16 @@ const REST: Duration = Duration::from_secs(8);
 /// their falling silent is taken to mean that there are.
 const BETTER: f64 = 1.2;
 const SURE: Duration = Duration::from_secs(40);
+/// As many connections as got nearly enough for this many times running are known
+/// to be all right. When they then fall silent it is something passing: they are
+/// made fewer only once in so long, and all but a twelfth are back at work soon.
+const STEADY: u32 = 3;
+const PASSING: Duration = Duration::from_secs(12);
+const BACK: Duration = Duration::from_secs(5);
+/// Falling silent again this soon after shows that they were not all right.
+const AGAIN: Duration = Duration::from_secs(20);
+/// A server nobody has been at for this long may have got better.
+const RETRY: Duration = Duration::from_secs(20);
 /// How long it is left at that when more connections proved no faster.
 const CONTENT: Duration = Duration::from_secs(12);
 /// There are never fewer at work than this.
@@ -237,6 +247,11 @@ struct Crowd {
     /// many, and how many times running it has been far less since.
     best: (usize, f64),
     fallen: u32,
+    /// Times running that nearly enough came, how many connections last got it
+    /// for long, with what came a second, and when they were put back to work.
+    steady: u32,
+    proven: Option<(usize, f64)>,
+    back: Option<Instant>,
     /// How many proved too many.
     ceiling: usize,
     /// When there were last too many.
@@ -254,7 +269,7 @@ struct Crowd {
 
 impl Crowd {
     fn new(allowed: usize) -> Crowd {
-        Crowd { allowed, since: Instant::now(), heard: 0, before: None, best: (allowed, 0.0), fallen: 0, ceiling: usize::MAX, cut: None, cuts: 0, warm: false, rest: Instant::now(), doubt: None, sure: None }
+        Crowd { allowed, since: Instant::now(), heard: 0, before: None, best: (allowed, 0.0), fallen: 0, steady: 0, proven: None, back: None, ceiling: usize::MAX, cut: None, cuts: 0, warm: false, rest: Instant::now(), doubt: None, sure: None }
     }
 
     /// Decides anew, `heard` bytes having come in all: of the connections in the
@@ -262,12 +277,25 @@ impl Crowd {
     /// whether there is any to ask for more in. Says whether it changed.
     fn steer(&mut self, now: Instant, heard: u64, quiet: usize, busy: usize, room: bool, plan: &Plan) -> bool {
         if quiet >= SEVERAL.max(busy.div_ceil(4)) {
-            if self.cut.is_some_and(|cut| now - cut < EASE) {
+            if self.back.is_some_and(|back| now - back < AGAIN) {
+                (self.proven, self.back) = (None, None);
+            }
+            let ease = if self.proven.is_some() { PASSING } else { EASE };
+            if self.cut.is_some_and(|cut| now - cut < ease) {
                 return false;
             }
             let rate = (heard - self.heard) as f64 / (now - self.since).as_secs_f64().max(0.1);
             (self.since, self.heard) = (now, heard);
             return self.fewer(now, self.allowed * 2 / 3, rate);
+        }
+        if let Some((with, came)) = self.proven.filter(|(with, _)| self.allowed < with - with / 12 && quiet == 0) {
+            if self.cut.is_some_and(|cut| now - cut >= BACK) {
+                (self.allowed, self.best, self.fallen) = (with - with / 12, (with, came), 0);
+                (self.back, self.before, self.doubt) = (Some(now), None, None);
+                // They take a while to get up to speed again.
+                (self.since, self.heard, self.warm) = (now, heard, false);
+                return true;
+            }
         }
         let elapsed = now - self.since;
         if elapsed < GROW {
@@ -280,6 +308,10 @@ impl Crowd {
         if !room || !self.warm {
             (self.warm, self.before) = (true, None);
             return false;
+        }
+        self.steady = if rate >= plan.enough as f64 * KNOWN { self.steady + 1 } else { 0 };
+        if self.steady >= STEADY {
+            self.proven = Some((self.allowed, rate));
         }
         if rate > self.best.1 {
             self.best = (self.allowed, rate);
@@ -295,6 +327,7 @@ impl Crowd {
         self.fallen = if !sure && rate < self.best.1 * FALLEN { self.fallen + 1 } else { 0 };
         if self.fallen >= 2 {
             let was = self.best.0.min(self.allowed);
+            self.proven = None;
             return self.fewer(now, was - was / 8, rate);
         }
         if let Some((fewer, was)) = self.before.take() {
@@ -339,7 +372,7 @@ impl Crowd {
             self.cuts += 1;
             self.doubt = Some(rate);
         }
-        (self.allowed, self.best, self.fallen, self.before) = (allowed, (allowed, 0.0), 0, None);
+        (self.allowed, self.best, self.fallen, self.before, self.steady) = (allowed, (allowed, 0.0), 0, None, 0);
         (self.cut, self.rest) = (Some(now), now + REST);
         changed
     }
@@ -472,8 +505,8 @@ impl Shared {
     }
 
     /// What a connection to the server `to` is to fetch next, waiting for there
-    /// to be something.
-    fn take(&self, number: usize, to: usize) -> Option<Task> {
+    /// to be something. It may be turned to another server meanwhile.
+    fn take(&self, number: usize, to: &mut usize) -> Option<Task> {
         let mut state = self.lock();
         loop {
             if self.over.load(Ordering::Relaxed) || state.fatal.is_some() {
@@ -481,11 +514,15 @@ impl Shared {
             }
             // The later connections work only while they are wanted.
             if number >= state.crowd.allowed {
-                state.sources[to].on -= 1;
+                state.sources[*to].on -= 1;
                 while number >= state.crowd.allowed && !self.over.load(Ordering::Relaxed) && state.fatal.is_none() {
                     state = self.wait(state);
                 }
-                state.sources[to].on += 1;
+                // It may be wanted at another server by now.
+                if let Some(better) = state.choose(None, self.plan.most).filter(|_| state.fatal.is_none()) {
+                    *to = better;
+                }
+                state.sources[*to].on += 1;
                 continue;
             }
             // One nobody is fetching goes first: it is among the next wanted.
@@ -506,7 +543,7 @@ impl Shared {
                 return Some(Task { at, length, bytes: Pieces::default(), rescue: fetchers > 1 });
             }
             if state.next < self.total && state.next < state.written + self.window() {
-                let (at, length) = (state.next, self.length(&state, to));
+                let (at, length) = (state.next, self.length(&state, *to));
                 state.next += length;
                 state.out.insert(at, Out { since: Instant::now(), waiting: true, fetchers: 1, length });
                 return Some(Task { at, length, bytes: Pieces::default(), rescue: false });
@@ -597,6 +634,11 @@ impl Shared {
 
     /// Sees to there being as many connections at work as is best.
     fn steer(&self, state: &mut State) {
+        for source in &mut state.sources {
+            if source.on == 0 && source.judged() && source.heard.is_some_and(|heard| heard.elapsed() > RETRY) {
+                (source.seen, source.waits) = (0, 0);
+            }
+        }
         let (now, busy) = (Instant::now(), state.sending.iter().flatten().count());
         let quiet = state.sending.iter().flatten().filter(|last| now.saturating_duration_since(**last) > QUIET).count();
         let room = state.next < state.written + self.window();
@@ -634,7 +676,13 @@ impl Shared {
         };
         let mut ranges = Ranges::new(&url, &self.credentials).impatient(self.plan.silence[0], self.plan.silence[1]);
         let mut failed = 0;
-        while let Some(Task { at, length, mut bytes, rescue }) = self.take(number, to) {
+        loop {
+            let was = to;
+            let Some(Task { at, length, mut bytes, rescue }) = self.take(number, &mut to) else { break };
+            if to != was {
+                let url = self.lock().sources[to].url.clone();
+                ranges.turn_to(&url);
+            }
             // Where a second try was no better either, a new connection may be.
             if rescue {
                 ranges.reconnect();
@@ -1414,6 +1462,21 @@ pub(crate) mod tests {
             ((on as f64 * 315e3).min(9.3e6) * luck, if on > 40 { on / 2 } else { 0 })
         });
         assert!((26..=37).contains(&most) && cuts == 0, "{most} after {cuts} cuts");
+    }
+
+    #[test]
+    fn they_are_back_soon_after_a_silence() {
+        // As on the console: 28 did well for a minute, all fell silent for some
+        // seconds, and it took minutes to have as many again.
+        for spell in [20, 40, 60] {
+            let tenths = std::cell::Cell::new(0);
+            let line = |on: usize| {
+                tenths.set(tenths.get() + 1);
+                if (800..800 + spell).contains(&tenths.get()) { (0.0, on) } else { (on as f64 * 360e3, 0) }
+            };
+            let (most, cuts) = settles(80 + 14, line);
+            assert!((22..=30).contains(&most) && cuts == 1, "{most} after {cuts} cuts");
+        }
     }
 
     #[test]

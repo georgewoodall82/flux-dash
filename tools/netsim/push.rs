@@ -7,6 +7,7 @@
 // WAIT=300 is the milliseconds before each answer, LOSS=0.01 the share of
 // packets lost besides, RATE=100 the port's megabits. ORDER=1 has the console
 // throw away what comes after a lost packet, so that it is all sent again.
+// EVERY=20 OUT=3 loses everything for 3 s in each 20.
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -41,7 +42,7 @@ fn sum(parts: &[&[u8]]) -> u16 {
 }
 
 /// The port: what does not fit its buffer is gone.
-struct Port { free: Instant, rate: f64, buffer: f64, loss: f64, seed: u64, sent: u64, dropped: u64, order: bool, out: Sender<(Instant, Vec<u8>)> }
+struct Port { free: Instant, rate: f64, buffer: f64, loss: f64, seed: u64, sent: u64, dropped: u64, order: bool, dead: [f64; 2], begun: Instant, out: Sender<(Instant, Vec<u8>)> }
 
 impl Port {
     fn pass(&mut self, packet: Vec<u8>) -> bool { self.carry(packet, true) }
@@ -53,7 +54,8 @@ impl Port {
         self.seed ^= self.seed << 13; self.seed ^= self.seed >> 7; self.seed ^= self.seed << 17;
         self.free = self.free.max(now);
         let queued = (self.free - now).as_secs_f64() * self.rate;
-        if queued + packet.len() as f64 > self.buffer || ((self.seed >> 11) as f64 / 9007199254740992.0) < self.loss {
+        let dead = self.dead[0] > 0.0 && self.begun.elapsed().as_secs_f64() % self.dead[0] > self.dead[0] - self.dead[1];
+        if dead || queued + packet.len() as f64 > self.buffer || ((self.seed >> 11) as f64 / 9007199254740992.0) < self.loss {
             self.dropped += 1;
             return false;
         }
@@ -179,7 +181,7 @@ fn main() {
     });
     let (heard, inbox) = channel::<(Instant, Vec<u8>)>();
     std::thread::spawn(move || { let mut packet = [0; 2000]; loop { let n = from.read(&mut packet).unwrap(); heard.send((Instant::now() + trip, packet[..n].to_vec())).unwrap(); } });
-    let mut port = Port { free: Instant::now(), rate: setting("RATE", 100.0) * 1e6 / 8.0, buffer: argument(1), loss: setting("LOSS", 0.0), seed: 88172645463325252, sent: 0, dropped: 0, order: setting("ORDER", 0.0) > 0.0, out };
+    let mut port = Port { free: Instant::now(), rate: setting("RATE", 100.0) * 1e6 / 8.0, buffer: argument(1), loss: setting("LOSS", 0.0), seed: 88172645463325252, sent: 0, dropped: 0, order: setting("ORDER", 0.0) > 0.0, dead: [setting("EVERY", 0.0), setting("OUT", 0.0)], begun: Instant::now(), out };
     let mut conns: HashMap<Key, Conn> = HashMap::new();
     let (mut coming, mut told) = (VecDeque::new(), Instant::now());
     let mut due = Instant::now();

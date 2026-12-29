@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::archive::{self, Account, Install, Progress, Section, Space, Title};
 use crate::discsets::Sets;
@@ -188,14 +188,57 @@ pub struct Active {
     root: PathBuf,
     /// What a disc is installed as.
     pub install: Option<Install>,
-    /// Bytes a second, smoothed.
+    /// Bytes a second, over the last few seconds.
     pub speed: f32,
-    sample: (Instant, u64),
+    meter: Meter,
     started: Instant,
     progress: Receiver<Progress>,
     stop: Arc<AtomicBool>,
     /// Keeps a made-up download's channel open.
     _kept: Option<mpsc::Sender<Progress>>,
+}
+
+/// Tells how fast a download goes from how far it was at each word of it. Those
+/// come unevenly, so it is measured from one to another and not by the clock.
+#[derive(Default)]
+struct Meter {
+    heard: VecDeque<(Instant, u64)>,
+    /// When it was last read.
+    read: Option<Instant>,
+}
+
+impl Meter {
+    /// What it is measured over, and how often there is a new reading.
+    const SPAN: Duration = Duration::from_secs(5);
+    const EVERY: Duration = Duration::from_secs(1);
+    /// Without word for this long, nothing is coming.
+    const QUIET: Duration = Duration::from_secs(2);
+
+    fn note(&mut self, now: Instant, done: u64) {
+        // What a download carried on from was not fetched just now: the first
+        // word of it is only where it starts.
+        self.heard.push_back((now, done));
+        while self.heard.get(1).is_some_and(|(when, _)| now - *when >= Self::SPAN) {
+            self.heard.pop_front();
+        }
+    }
+
+    /// Bytes a second, when there is a new reading.
+    fn read(&mut self, now: Instant) -> Option<f32> {
+        let (&(first, from), &(last, to)) = (self.heard.front()?, self.heard.back()?);
+        let quiet = now - last > Self::QUIET;
+        let end = if quiet { now } else { last };
+        if end - first < Self::EVERY || self.read.is_some_and(|read| now - read < Self::EVERY) {
+            return None;
+        }
+        self.read = Some(now);
+        if now - last >= Self::SPAN {
+            // It starts again from here once more comes.
+            self.heard = VecDeque::from([(now, to)]);
+            return Some(0.0);
+        }
+        Some(to.saturating_sub(from) as f32 / (end - first).as_secs_f32())
+    }
 }
 
 impl Active {
@@ -764,7 +807,7 @@ impl Store {
             match started {
                 Some(progress) => {
                     let total = next.title.size;
-                    self.active = Some(Active { title: next.title, phase: Phase::Starting, done: 0, total, beside: None, drive: next.drive, extract: next.extract, root: next.root, install: next.install, speed: 0.0, sample: (Instant::now(), 0), started: Instant::now(), progress, stop, _kept: None });
+                    self.active = Some(Active { title: next.title, phase: Phase::Starting, done: 0, total, beside: None, drive: next.drive, extract: next.extract, root: next.root, install: next.install, speed: 0.0, meter: Meter::default(), started: Instant::now(), progress, stop, _kept: None });
                     break;
                 }
                 None => {
@@ -781,8 +824,7 @@ impl Store {
     pub fn pretend(&mut self, title: Title, drive: &str, phase: Phase, fraction: f32, speed: f32) {
         let (send, progress) = mpsc::channel();
         let total = title.size;
-        let sample = (Instant::now(), 0);
-        self.active = Some(Active { title, phase, done: (total as f32 * fraction) as u64, total, beside: None, drive: drive.to_string(), extract: false, root: PathBuf::new(), install: None, speed, sample, started: Instant::now(), progress, stop: Arc::default(), _kept: Some(send) });
+        self.active = Some(Active { title, phase, done: (total as f32 * fraction) as u64, total, beside: None, drive: drive.to_string(), extract: false, root: PathBuf::new(), install: None, speed, meter: Meter::default(), started: Instant::now(), progress, stop: Arc::default(), _kept: Some(send) });
     }
 
     /// Stops what is under way and forgets what waits.
@@ -868,6 +910,11 @@ impl Store {
                 match active.progress.try_recv() {
                     Ok(Progress::Downloading { done, total }) => {
                         active.phase = Phase::Downloading;
+                        // A disc is done with before all of its zip has come:
+                        // what was left out was not fetched at any speed.
+                        if done < total || active.total != total {
+                            active.meter.note(Instant::now(), done);
+                        }
                         (active.done, active.total) = (done, total);
                         moved = true;
                     }
@@ -902,12 +949,10 @@ impl Store {
                     }
                 }
             }
-            let (then, was) = active.sample;
-            let seconds = then.elapsed().as_secs_f32();
-            if seconds >= 1.0 && active.phase == Phase::Downloading {
-                let rate = active.done.saturating_sub(was) as f32 / seconds;
-                active.speed = if active.speed == 0.0 { rate } else { active.speed * 0.6 + rate * 0.4 };
-                active.sample = (Instant::now(), active.done);
+            if active.phase == Phase::Downloading
+                && let Some(speed) = active.meter.read(Instant::now())
+            {
+                active.speed = speed;
                 moved = true;
             }
             if moved {
@@ -1220,6 +1265,43 @@ mod tests {
         assert!(store.first <= store.at && store.at < store.first + ROWS);
         store.press(Button::Rt);
         assert_eq!(store.at, 20);
+    }
+
+    #[test]
+    fn the_speed_is_what_comes_a_second() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut meter = Meter::default();
+        // Carried on from 3 GB, at 10 MB a second, told of at uneven times.
+        let (mut ms, mut step) = (0, 0);
+        let mut readings = Vec::new();
+        let mut next = 0;
+        while ms < 20_000 {
+            if ms >= next {
+                meter.note(at(ms), 3_000_000_000 + ms * 10_000);
+                step += 1;
+                next = ms + [400, 900, 410, 650, 1200][step % 5];
+            }
+            readings.extend(meter.read(at(ms)));
+            ms += 16;
+        }
+        assert!(readings.len() >= 15, "{}", readings.len());
+        assert!(readings.iter().all(|speed| (9.9e6..10.1e6).contains(speed)), "{readings:?}");
+        // It falls while nothing comes, to nothing at all.
+        let mut fallen = Vec::new();
+        while ms < 28_000 {
+            fallen.extend(meter.read(at(ms)));
+            ms += 16;
+        }
+        assert!(fallen.windows(2).all(|pair| pair[1] <= pair[0] * 1.02), "{fallen:?}");
+        assert_eq!(fallen.last(), Some(&0.0));
+        // And says how fast it is again once it goes on.
+        for _ in 0..20 {
+            ms += 400;
+            meter.note(at(ms), 3_200_000_000 + (ms - 28_000) * 5_000);
+            readings.extend(meter.read(at(ms)));
+        }
+        assert!((4.9e6..5.1e6).contains(readings.last().unwrap()), "{:?}", readings.last());
     }
 
     #[test]
