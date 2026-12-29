@@ -4,18 +4,19 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use xbox360_draw::draw::{DrawList, TextureId};
 use xbox360_draw::texture::TextureStore;
 
 use crate::anim::Smooth;
-use crate::archive;
+use crate::archive::{self, Kind, Title};
 use crate::art::{Art, Picture};
 use crate::assets::{Assets, Icon};
 use crate::canvas::Canvas;
 use crate::card_art::CardArt;
+use crate::coming::{self, Coming, Stage};
 use crate::config::{BESIDE_FLUX, GameList, BoxStyle, Config, ThemeKind};
 use crate::covers::{self, Downloader, Folders, Want, Wrap};
 use crate::details;
@@ -153,6 +154,12 @@ pub enum Action {
     StoreSignOut,
     /// Stops the downloads and deletes what they had got.
     StoreStop,
+    /// The same for those of these files only.
+    CancelDownload(Vec<String>),
+    /// Has these files downloaded before what else waits.
+    HurryDownload(Vec<String>),
+    /// The sign-in form, for what waits for it.
+    StoreSignIn,
     /// The drive games are downloaded to, this many on.
     StepStoreDrive(isize),
     /// The drive updates are downloaded to, this many on.
@@ -355,6 +362,10 @@ impl Model {
         if !self.config.hidden.is_empty() {
             games.retain(|&i| !self.config.is_hidden(&self.games[i].key()));
         }
+        // What is being downloaded comes before what is here.
+        if filter != Filter::Recent {
+            games.sort_by_key(|&i| !self.games[i].is_awaited() && !matches!(self.disc, Some(InDrive { at, added: true }) if at == i));
+        }
         // A disc that is only in the drive is kept last among the games, and
         // listed first.
         if let Some(InDrive { at, added: true }) = self.disc
@@ -406,7 +417,7 @@ impl Model {
             ],
             MenuKind::Settings => vec![
                 item(Icon::Palette, "Appearance", "", Action::Menu(MenuKind::Appearance)),
-                item(Icon::Grid, "Library", format!("{} games", self.games.len()), Action::Menu(MenuKind::Library)),
+                item(Icon::Grid, "Library", format!("{} games", self.games.iter().filter(|game| !game.is_awaited()).count()), Action::Menu(MenuKind::Library)),
                 item(
                     Icon::Clock,
                     "Rest when idle",
@@ -658,6 +669,10 @@ pub struct App<P: Platform> {
     asking: Option<Receiver<updates::Answer>>,
     ftp: Option<ftp::Server>,
     fetching_update: Option<Receiver<updates::Answer>>,
+    /// What is being downloaded may have changed: the library is to show it.
+    coming_stale: bool,
+    /// Downloads that are done, being looked at for the games they brought.
+    landings: Vec<Landing>,
     /// Seconds until the downloads left unfinished are taken up again.
     resume_in: Option<f32>,
     /// An update being moved into or out of use.
@@ -686,11 +701,26 @@ pub struct App<P: Platform> {
     memory_noted: Option<Instant>,
 }
 
+/// A download that is done, until it is known what game it brought.
+struct Landing {
+    /// It as the library shows it meanwhile, unless it is part of a game that
+    /// was here already.
+    game: Option<Game>,
+    name: String,
+    /// Where it went.
+    path: PathBuf,
+    /// All drives are to be scanned should no game be found there.
+    expected: bool,
+    answer: Receiver<library::Found>,
+}
+
 /// The title ids the store may know, each once. Homebrew carries made-up ids,
 /// which would find other games.
 fn store_ids(games: &[Game]) -> Vec<u32> {
     let mut ids = Vec::new();
-    for game in games {
+    // What is being downloaded is what will be looked at next.
+    let (coming, here): (Vec<&Game>, Vec<&Game>) = games.iter().partition(|game| game.is_awaited());
+    for game in coming.into_iter().chain(here) {
         let Some(id) = game.title_id.filter(|&id| id != 0) else { continue };
         if matches!(game.category, Category::Xbox360 | Category::Arcade | Category::Originals) && !ids.contains(&id) {
             ids.push(id);
@@ -738,7 +768,7 @@ impl<P: Platform> App<P> {
         // Copies of pictures are saved by it as well as downloads.
         drive::start(platform.worker());
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
-        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false, memory_noted: None };
+        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, coming_stale: true, landings: Vec::new(), resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false, memory_noted: None };
         app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
         app.rescan();
         app.resume_in = (app.model.store.restore(&home) > 0).then_some(RESUME_AFTER);
@@ -855,9 +885,268 @@ impl<P: Platform> App<P> {
             self.place_disc(store);
             // Menus that name games by position are stale now.
             self.close_pages(0);
+            self.coming_stale = true;
+            self.sync_coming(store);
             self.fetch_missing();
         }
         true
+    }
+
+    /// Changes which games there are, and has all that names one by its
+    /// position follow it. `renamed` is of keys, from the old to the new.
+    fn reshape(&mut self, renamed: Option<(&str, &str)>, change: impl FnOnce(&mut Vec<Game>)) {
+        let follow = |key: String| match renamed {
+            Some((old, new)) if old == key => new.to_string(),
+            _ => key,
+        };
+        let model = &mut self.model;
+        let before: Vec<String> = model.games.iter().map(|game| follow(game.key())).collect();
+        let at: Vec<usize> = theme::cursors(model).0.to_vec();
+        let chosen: Vec<Option<String>> = Filter::ALL.iter().zip(&at).map(|(&filter, &at)| Some(before[*model.games_in(filter).get(at)?].clone())).collect();
+
+        // A game that is only in the drive stays the last.
+        let added = if matches!(model.disc, Some(InDrive { added: true, .. })) { model.games.pop() } else { None };
+        change(&mut model.games);
+        model.games.extend(added);
+
+        let to: Vec<Option<usize>> = before.iter().map(|key| model.games.iter().position(|game| game.key() == *key)).collect();
+        let now = |at: usize| to.get(at).copied().flatten();
+        model.disc = model.disc.and_then(|disc| Some(InDrive { at: now(disc.at)?, ..disc }));
+        prism::renumber(&mut model.prism, &now);
+        for (i, &filter) in Filter::ALL.iter().enumerate() {
+            let Some(key) = &chosen[i] else { continue };
+            let games = model.games_in(filter);
+            let Some(place) = games.iter().position(|&game| model.games[game].key() == *key) else { continue };
+            // Whoever is still at the start of it stays there, and sees what
+            // is being downloaded.
+            if at[i] == 0 && !model.games[games[place]].is_awaited() && games[..place].iter().all(|&game| model.games[game].is_awaited()) {
+                continue;
+            }
+            let (cursors, row) = theme::cursors(model);
+            let old = std::mem::replace(&mut cursors[i], place);
+            // The row is moved with it, so that nothing seems to happen.
+            if let Some((showing, pos)) = row
+                && showing == i
+            {
+                pos.value += place as f32 - old as f32;
+                pos.target = place as f32;
+            }
+        }
+        let moved = to.iter().enumerate().any(|(old, new)| *new != Some(old));
+        let gone = model.overlays.iter_mut().position(|overlay| match overlay {
+            Overlay::Page(page) => match now(page.game) {
+                Some(at) => {
+                    page.game = at;
+                    false
+                }
+                None => true,
+            },
+            // These name a game by its position, and are soon opened again.
+            Overlay::Menu { kind: MenuKind::Discs(_) | MenuKind::Swap(..), .. } => moved,
+            Overlay::Menu { kind: MenuKind::Confirm { action, .. }, .. } => moved && matches!(**action, Action::Delete(_)),
+            _ => false,
+        });
+        if let Some(first) = gone {
+            model.overlays.truncate(first);
+        }
+        self.art.renumber(&self.model.games);
+    }
+
+    /// Whether covers or details are being fetched.
+    pub fn online_work(&self) -> bool {
+        self.downloads.is_some()
+    }
+
+    /// The store was changed from outside, as the preview does.
+    pub fn store_changed(&mut self) {
+        self.coming_stale = true;
+    }
+
+    /// Has the library show the games being downloaded as they now are. True
+    /// when anything changed.
+    fn sync_coming(&mut self, store: &mut dyn TextureStore) -> bool {
+        // A scan makes the list anew, and comes back here.
+        if self.model.scanning.is_some() || !std::mem::take(&mut self.coming_stale) {
+            return false;
+        }
+        let mut awaited: Vec<Game> = Vec::new();
+        let mut parts: Vec<(usize, Coming)> = Vec::new();
+        for entry in coming::entries(&self.model.store, &self.model.volumes) {
+            // More of a game that is here: another of its discs, or it again.
+            let known = entry.title_id.filter(|&id| id != 0 && matches!(entry.category, Category::Xbox360 | Category::Arcade));
+            let here = known.and_then(|id| self.model.games.iter().position(|game| !game.is_awaited() && game.volume == entry.volume && game.title_id == Some(id)));
+            match here {
+                Some(at) => parts.push((at, entry.coming)),
+                None if entry.adds => {}
+                None => awaited.push(entry.game()),
+            }
+        }
+        for game in self.landings.iter().filter_map(|landing| landing.game.as_ref()) {
+            if !awaited.iter().any(|other| other.path == game.path) {
+                awaited.push(game.clone());
+            }
+        }
+        for game in self.model.games.iter_mut().filter(|game| !game.is_awaited()) {
+            game.coming = None;
+        }
+        for (at, coming) in parts {
+            self.model.games[at].coming = Some(coming);
+        }
+
+        let home = self.platform.home_dir();
+        let old: Vec<Game> = self.model.games.iter().filter(|game| game.is_awaited()).cloned().collect();
+        let mut asked = false;
+        let mut changed_covers = Vec::new();
+        for game in &mut awaited {
+            match old.iter().find(|old| old.path == game.path) {
+                Some(old) if old.title_id == game.title_id => game.cover = old.cover.clone(),
+                old => {
+                    game.cover = library::cover_of(&home, game);
+                    if old.is_some_and(|old| old.cover != game.cover) {
+                        changed_covers.push(game.key());
+                    }
+                    asked |= page::published(game).is_some();
+                }
+            }
+        }
+        if old.iter().map(|game| &game.path).eq(awaited.iter().map(|game| &game.path)) {
+            for game in awaited {
+                if let Some(place) = self.model.games.iter_mut().find(|old| old.path == game.path) {
+                    *place = game;
+                }
+            }
+        } else {
+            for gone in old.iter().filter(|old| !awaited.iter().any(|game| game.path == old.path)) {
+                // One that was cancelled is no favourite any more.
+                self.model.config.favourites.retain(|key| *key != gone.key());
+                self.art.forget(&gone.key(), store);
+            }
+            self.reshape(None, |games| {
+                games.retain(|game| !game.is_awaited());
+                games.extend(awaited);
+            });
+            self.apply_names();
+        }
+        // Its page may have fewer buttons than it had.
+        for at in 0..self.model.overlays.len() {
+            if let Overlay::Page(page) = &self.model.overlays[at] {
+                let last = page::choices(&self.model, page.game).len().saturating_sub(1);
+                if let Overlay::Page(page) = &mut self.model.overlays[at] {
+                    page.at = page.at.min(last);
+                }
+            }
+        }
+        for key in changed_covers {
+            if let Some(at) = self.model.games.iter().position(|game| game.key() == key) {
+                self.reload_cover(at, store);
+            }
+        }
+        if asked {
+            // Its cover and details are fetched while the game itself is.
+            self.prepare_screenshots();
+            if self.downloads.is_some() {
+                self.fetch_again = true;
+            } else {
+                self.fetch_missing();
+            }
+        }
+        true
+    }
+
+    /// Looks, away from the drawing, at what game a download brought.
+    fn land(&mut self, title: &Title, path: &Path) {
+        let Some(volume) = self.model.volumes.iter().find(|volume| path.starts_with(&volume.root)).cloned() else {
+            self.rescan();
+            return;
+        };
+        let shown = self.model.games.iter().find(|game| game.coming.as_ref().is_some_and(|coming| coming.files.iter().any(|file| *file == title.file)));
+        let name = shown.map_or_else(|| title.plain_name(), |game| game.name.clone());
+        let game = shown.filter(|game| game.is_awaited()).cloned().map(|mut game| {
+            if let Some(coming) = &mut game.coming {
+                (coming.stage, coming.fraction, coming.beside, coming.installed, coming.disc) = (Stage::Installing, 1.0, 1.0, 1.0, None);
+            }
+            game
+        });
+        // A disc that only adds to a game brings none.
+        let expected = game.is_some();
+        let (send, answer) = mpsc::channel();
+        let (home, at, worker) = (self.platform.home_dir(), path.to_path_buf(), self.platform.worker());
+        let started = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
+            worker();
+            let _ = send.send(library::look_at(&home, &volume, &at));
+        });
+        if started.is_err() {
+            self.rescan();
+            return;
+        }
+        self.landings.push(Landing { game, name, path: path.to_path_buf(), expected, answer });
+    }
+
+    /// Puts the games that downloads brought in their places. True when the
+    /// screen changed.
+    fn take_landings(&mut self, store: &mut dyn TextureStore) -> bool {
+        if self.model.scanning.is_some() {
+            return false;
+        }
+        let mut answers = Vec::new();
+        self.landings.retain_mut(|landing| match landing.answer.try_recv() {
+            Ok(found) => {
+                answers.push((landing.game.take(), std::mem::take(&mut landing.name), std::mem::take(&mut landing.path), landing.expected, Some(found)));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => {
+                answers.push((landing.game.take(), String::new(), PathBuf::new(), true, None));
+                false
+            }
+        });
+        let changed = !answers.is_empty();
+        for (shown, name, path, expected, found) in answers {
+            self.coming_stale = true;
+            let Some(found) = found.filter(|found| !found.games.is_empty()) else {
+                // It may be somewhere Flux did not think of.
+                if expected {
+                    self.rescan();
+                }
+                continue;
+            };
+            let holds = |game: &&Game| game.path.starts_with(&path) || game.discs.iter().any(|disc| disc.path == path);
+            let game = found.games.iter().find(holds).unwrap_or(&found.games[0]);
+            let (key, title_id, cover) = (game.key(), game.title_id, game.cover.clone());
+            if let Some(id) = title_id.filter(|&id| id != 0) {
+                self.model.store.learn_of(&name, id);
+            }
+            let old = shown.map(|game| (game.key(), game.cover));
+            if let Some((old, had)) = &old {
+                if self.model.config.is_favourite(old) {
+                    self.model.config.toggle_favourite(old);
+                    if !self.model.config.is_favourite(&key) {
+                        self.model.config.toggle_favourite(&key);
+                    }
+                    self.save();
+                }
+                if *had == cover && cover.is_some() {
+                    self.art.rename(old, &key);
+                }
+            }
+            self.reshape(old.as_ref().map(|(old, _)| (old.as_str(), key.as_str())), |games| {
+                let mut coming: Vec<Game> = games.extract_if(.., |game| game.is_awaited()).collect();
+                coming.retain(|game| Some(game.key()) != old.as_ref().map(|(old, _)| old.clone()));
+                library::merge(games, found);
+                games.extend(coming);
+            });
+            self.apply_names();
+            // The disc in the drive may be of it.
+            if self.drive.as_ref().is_some_and(|disc| disc.title_id.is_some() && disc.title_id == title_id) {
+                self.place_disc(store);
+            }
+            if self.downloads.is_some() {
+                self.fetch_again = true;
+            } else {
+                self.fetch_missing();
+            }
+        }
+        changed
     }
 
     /// Takes in a change of disc. True when the screen changed.
@@ -905,7 +1194,7 @@ impl<P: Platform> App<P> {
         let name = disc.name.or_else(|| details::title(&home.join("Details"), disc.title_id?)).unwrap_or_else(|| "Game Disc".into());
         let category = if disc.kind == LaunchKind::Xbe { Category::Originals } else { Category::Xbox360 };
         self.model.disc = Some(InDrive { at: self.model.games.len(), added: true });
-        let mut game = Game { name, path: disc.path, kind: disc.kind, category, title_id: disc.title_id, cover: None, thumbnail: disc.thumbnail, volume: DISC_VOLUME.into(), discs: Vec::new() };
+        let mut game = Game { name, path: disc.path, kind: disc.kind, category, title_id: disc.title_id, cover: None, thumbnail: disc.thumbnail, volume: DISC_VOLUME.into(), discs: Vec::new(), coming: None };
         game.cover = library::cover_of(&home, &game);
         self.model.games.push(game);
         self.apply_names();
@@ -1251,7 +1540,7 @@ impl<P: Platform> App<P> {
 
     /// Has the Marketplace find out what there is and what is installed.
     fn ready_store(&mut self) {
-        let games = self.model.games.iter().map(|game| game.name.clone()).collect();
+        let games = self.model.games.iter().filter(|game| !game.is_awaited()).map(|game| game.name.clone()).collect();
         self.model.store.open(self.platform.home_dir(), games, self.platform.worker());
     }
 
@@ -1293,6 +1582,7 @@ impl<P: Platform> App<P> {
     /// What a button does on the screen for getting games. True when it did
     /// something.
     fn store_press(&mut self, button: Button) -> bool {
+        self.coming_stale = true;
         match self.model.store.press(button) {
             Ask::Nothing => return false,
             Ask::Moved => {}
@@ -1421,6 +1711,7 @@ impl<P: Platform> App<P> {
             (name, 1)
         };
         self.model.store.start_next(download_places(&self.platform));
+        self.coming_stale = true;
         let discs = if count > 1 { format!(", {count} discs") } else { String::new() };
         self.model.show(if later { format!("{name} is added to the list{discs}") } else { format!("Getting {name}{discs}") });
     }
@@ -1468,6 +1759,7 @@ impl<P: Platform> App<P> {
         }
         for event in self.model.store.poll() {
             changed = true;
+            self.coming_stale = true;
             let home = self.platform.home_dir();
             match event {
                 Event::Progress => {}
@@ -1483,13 +1775,15 @@ impl<P: Platform> App<P> {
                     // What was offered is still there, to be accepted.
                     self.model.store.form = None;
                     self.model.show(format!("Signed in as {}", account.name));
+                    // Nor does what waited for this wait any longer.
+                    self.model.store.start_next(download_places(&self.platform));
                 }
                 Event::Done(title, Ok(path), seconds) => {
                     let speed = size_per_second(title.size, seconds);
                     self.platform.note(&format!("archive: {} installed at {} in {seconds} s{speed}", title.file, path.display()));
                     match &title.brew {
                         Some(package) => {
-                            let record = homebrew::Installed { key: package.key.clone(), version: package.version.clone(), folder: path };
+                            let record = homebrew::Installed { key: package.key.clone(), version: package.version.clone(), folder: path.clone() };
                             homebrew::mark_installed(&home, &record);
                             self.model.store.brew_installed.retain(|old| old.key != record.key);
                             self.model.store.brew_installed.push(record);
@@ -1498,13 +1792,14 @@ impl<P: Platform> App<P> {
                         }
                         None => {
                             archive::mark_installed(&home, &title.file, &path);
-                            self.model.store.installed.push(title.file.into_owned());
+                            self.model.store.installed.push(title.file.to_string());
                         }
                     }
                     self.model.show(format!("{} is installed", title.name));
                     self.model.store.start_next(download_places(&self.platform));
-                    // The games are looked for again once all are here.
-                    if self.model.store.active.is_none() {
+                    if coming::category(&title).is_some() {
+                        self.land(&title, &path);
+                    } else if self.model.store.active.is_none() && !matches!(title.kind, Kind::AddOn | Kind::Update) {
                         self.rescan();
                     }
                 }
@@ -1795,11 +2090,14 @@ impl<P: Platform> App<P> {
     }
 
     pub fn perform(&mut self, action: Action) {
+        self.coming_stale = true;
         let model = &mut self.model;
         let step = |v: &mut u8, count: usize| *v = (usize::from(*v) + 1).rem_euclid(count) as u8;
         let mut changed = false;
         let mut fetch = false;
         match action {
+            // There is nothing to start yet: what there is, is its page.
+            Action::Launch(index) if model.games.get(index).is_some_and(Game::is_awaited) => return self.perform(Action::Details(index)),
             Action::Launch(index) => {
                 if let Some(game) = model.games.get(index) {
                     // Of several discs, one is chosen: the last is offered.
@@ -1851,6 +2149,22 @@ impl<P: Platform> App<P> {
             Action::StoreStop => {
                 model.store.stop_all();
                 model.show("Stopping and deleting");
+            }
+            Action::CancelDownload(files) => {
+                // It may have finished while this was being asked.
+                let stopped = model.store.stop_these(&files);
+                model.store.start_next(download_places(&self.platform));
+                model.show(if stopped { "Download stopped" } else { "It has finished downloading" });
+            }
+            Action::HurryDownload(files) => {
+                model.store.hurry(&files);
+                model.store.start_next(download_places(&self.platform));
+                let under_way = model.store.active.as_ref().is_some_and(|active| files.iter().any(|file| *file == active.title.file));
+                model.show(if under_way { "Downloading" } else { "It is next to download" });
+            }
+            Action::StoreSignIn => {
+                self.open_store_page(store::Page::Games);
+                self.model.store.show_form();
             }
             Action::StepStoreDrive(by) => self.step_store_drive(by),
             Action::Details(index) => {
@@ -2278,6 +2592,10 @@ impl<P: Platform> App<P> {
             redraw = Redraw::Yes;
         }
         if self.resume_downloads(dt) {
+            self.coming_stale = true;
+            redraw = Redraw::Yes;
+        }
+        if self.take_landings(store) | self.sync_coming(store) {
             redraw = Redraw::Yes;
         }
         self.time_loading();
@@ -2376,6 +2694,7 @@ impl<P: Platform> App<P> {
         let mut canvas = Canvas::new(list, &self.assets);
         canvas.fit_screen(width as f32, height as f32);
         canvas.smoothed = self.smoothed;
+        canvas.progress = theme::progress::Look::new(self.model.config.theme, self.model.config.accent, theme::colours(&self.model));
         let page = self.model.overlays.iter().find_map(|o| match o {
             Overlay::Page(page) => Some(page),
             _ => None,

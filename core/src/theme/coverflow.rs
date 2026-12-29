@@ -34,6 +34,16 @@ impl State {
     }
 }
 
+/// The library that is showing, and the place of the game chosen in it.
+pub fn showing(state: &State) -> Option<(Filter, usize)> {
+    Some((Filter::ALL[state.filter], state.cursors[state.filter]))
+}
+
+/// The game chosen in each library, and how far along the one showing it is.
+pub fn cursors(state: &mut State) -> (&mut [usize], Option<(usize, &mut Smooth)>) {
+    (&mut state.cursors, Some((state.filter, &mut state.pos)))
+}
+
 /// The library showing and the card selected in it.
 pub fn whereabouts(model: &Model) -> (usize, bool, usize) {
     (model.flow.filter, false, model.flow.cursors[model.flow.filter])
@@ -325,7 +335,7 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         let name = canvas.fit(Face::Title, &game.name, 1100.0);
         // The list says all this itself.
         if list == GameList::List {
-            legend(canvas, list, dim_white);
+            legend(canvas, list, dim_white, game.is_awaited());
             return;
         }
         if list != GameList::Aisle {
@@ -333,6 +343,11 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         }
         canvas.text_center(WIDTH / 2.0, 558.0, Face::Title, Color::BLACK.alpha(0.55), &name);
         canvas.text_center(WIDTH / 2.0, 556.0, Face::Title, Color::WHITE, &name);
+        if let Some(coming) = game.coming.as_ref().filter(|coming| game.is_awaited() || coming.moving()) {
+            theme::progress::caption(canvas, coming, WIDTH / 2.0 - 230.0, 619.0, 460.0, true, dim_white);
+            legend(canvas, list, dim_white, game.is_awaited());
+            return;
+        }
         let mut detail = format!("{}  ·  {}", game.category.name(), game.volume);
         if let Some(discs) = game.disc_count() {
             detail.push_str(&format!("  ·  {discs}"));
@@ -356,17 +371,17 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         canvas.text_center(WIDTH / 2.0, 436.0, Face::Body, dim_white, hint);
     }
 
-    legend(canvas, list, dim_white);
+    legend(canvas, list, dim_white, false);
 }
 
-fn legend(canvas: &mut Canvas, list: GameList, colour: Color) {
+/// `awaited` is of a chosen game that is still being downloaded.
+fn legend(canvas: &mut Canvas, list: GameList, colour: Color, awaited: bool) {
     // Up and down move along a list, and do the choosing of one otherwise.
     let upright = if list == GameList::List { "Game" } else { "List" };
-    theme::legend(
-        canvas,
-        232.0,
-        680.0,
-        colour,
-        &[(Key::A, "Play"), (Key::Y, "Details"), (Key::X, "Favourite"), (Key::Bumpers, "Jump"), (Key::UpDown, upright), (Key::Start, "Menu")],
-    );
+    let mut keys = vec![(Key::A, "Play"), (Key::Y, "Details"), (Key::X, "Favourite"), (Key::Bumpers, "Jump"), (Key::UpDown, upright), (Key::Start, "Menu")];
+    if awaited {
+        keys.remove(0);
+        keys[0] = (Key::A, "Details");
+    }
+    theme::legend(canvas, 232.0, 680.0, colour, &keys);
 }

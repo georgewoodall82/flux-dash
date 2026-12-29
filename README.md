@@ -344,6 +344,20 @@ or waiting is remembered too: a few seconds after Flux next starts, after a game
 or a restart, it carries on. A download that failed is tried again then. Back
 stops all of them and deletes what they had got.
 
+**In your library while it downloads.** A game is listed from the moment you ask
+for it, before the games that are here, in every theme and layout. Its cover is
+dark and fills from the foot as the game arrives, with a bar under the name for
+how much has come, how fast and how long is left. Those in line show a clock,
+one that failed says why, and the discs of one game are one entry. Its cover,
+description and picture are fetched at once, if **Download game art** is on.
+
+It cannot be played yet, so A opens its page, which has buttons to stop it,
+download it next, try again or sign in. You can make it a favourite meanwhile.
+When it is done it becomes a normal game where it belongs in the list, with no
+new scan of your drives. A few obscure titles are not known by their ID until
+part of the disc is here, and get their cover then. A disc that is still coming
+for a game already here is shown on that game, which stays playable.
+
 The zip is unpacked as it comes and never written to the drive, so a title is
 ready moments after the last of it arrives, in the `Content` folder of the chosen
 drive. Titles installed from here are marked for as long as they are still on the

@@ -182,6 +182,7 @@ fn main() {
         std::fs::write(root.join("home").join("flux.ini"), settings.into_encoded_bytes()).expect("settings");
     }
 
+    let hdd = root.join("hdd");
     let mut renderer = SoftwareRenderer::new();
     let app = App::new(Host { root, avatar: None }, &mut renderer);
     let size = NonZeroU32::new(WIDTH * HEIGHT).expect("pixels").get() as usize;
@@ -337,7 +338,7 @@ fn main() {
         preview.app.model.store.at = 0;
         preview.app.model.store.refilter();
         let title = preview.app.model.store.chosen().cloned().expect("a disc");
-        preview.app.model.store.pretend(title, "Hard drive", flux_core::store::Phase::Converting, 0.37, 0.0);
+        preview.app.model.store.pretend(title, &hdd, flux_core::store::Phase::Converting, 0.37, 0.0);
         preview.shot("store-converting");
         preview.app.model.store.active = None;
         preview.app.model.store.account = None;
@@ -364,7 +365,7 @@ fn main() {
         preview.press(&[pad::B, pad::B, pad::B]);
         // A download under way.
         let title = preview.app.model.store.chosen().cloned().expect("a title");
-        preview.app.model.store.pretend(title, "Hard drive", flux_core::store::Phase::Downloading, 0.42, 4.1e6);
+        preview.app.model.store.pretend(title, &hdd, flux_core::store::Phase::Downloading, 0.42, 4.1e6);
         preview.shot("store-downloading");
         // A disc converted as it comes.
         if let Some(active) = &mut preview.app.model.store.active {
@@ -378,9 +379,81 @@ fn main() {
         preview.app.model.store.active = None;
         preview.shot("store-trouble");
         let title = preview.app.model.store.chosen().cloned().expect("a title");
-        preview.app.model.store.pretend(title, "Hard drive", flux_core::store::Phase::Unpacking, 0.8, 0.0);
+        preview.app.model.store.pretend(title, &hdd, flux_core::store::Phase::Unpacking, 0.8, 0.0);
         preview.press(&[pad::B]);
         preview.shot("store-card");
+        return;
+    }
+    // `FLUX_PREVIEW_ONLY=coming` pictures the library while games download. With
+    // `FLUX_PREVIEW_ONLINE` their covers are fetched as they would be.
+    if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "coming") {
+        use flux_core::config::ThemeKind;
+        use flux_core::store::{Beside, Phase};
+        let titles = flux_core::archive::catalogue();
+        let find = |name: &str| titles.iter().find(|title| title.name.starts_with(name) && flux_core::coming::category(title).is_some()).cloned().unwrap_or_else(|| panic!("no {name}"));
+        preview.settle();
+        let store = &mut preview.app.model.store;
+        store.account = Some(flux_core::archive::Account { email: String::new(), name: "someone".into(), credentials: flux_core::http::Credentials { domain: String::new(), cookie: String::new() } });
+        store.pretend(find("Portal 2 ("), &hdd, Phase::Downloading, 0.62, 10.2e6);
+        if let Some(active) = &mut store.active {
+            active.beside = Some(Beside { unpacking: false, done: active.total / 2, total: active.total });
+        }
+        store.pretend_waiting(find("Fable III"), &hdd, None);
+        store.pretend_waiting(find("Limbo"), &hdd, None);
+        store.pretend_waiting(find("Bayonetta"), &hdd, Some("The drive is full"));
+        preview.app.store_changed();
+        for _ in 0..1500 {
+            preview.frame(0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if !preview.app.online_work() {
+                break;
+            }
+        }
+        preview.settle();
+        preview.shot("coming-home");
+        match preview.app.model.config.theme {
+            // Into the library of all games.
+            ThemeKind::Nxe => preview.press(&[pad::RIGHT, pad::RIGHT, pad::A]),
+            ThemeKind::Blades => preview.press(&[pad::RIGHT, pad::A]),
+            _ => {}
+        }
+        let next = if std::env::var("FLUX_PREVIEW_KEYS").is_ok_and(|keys| keys == "down") { pad::DOWN } else { pad::RIGHT };
+        preview.shot("coming-first");
+        preview.press(&[next]);
+        preview.shot("coming-waiting");
+        preview.press(&[next, next]);
+        preview.shot("coming-stopped");
+        preview.press(&[next]);
+        preview.shot("coming-here");
+        let back = if next == pad::DOWN { pad::UP } else { pad::LEFT };
+        preview.press(&[back, back, back, back, pad::A]);
+        preview.shot("coming-page");
+        preview.press(&[pad::B, next, pad::A]);
+        preview.shot("coming-page-waiting");
+        preview.press(&[pad::RIGHT, pad::RIGHT, pad::A]);
+        preview.shot("coming-cancel");
+        // Every button of it, until it is cancelled and gone.
+        preview.press(&[pad::DOWN, pad::A]);
+        preview.shot("coming-cancelled");
+        // The first is done: the game takes its place, still the chosen one.
+        let game = hdd.join("Games").join("Portal 2");
+        let other = preview.app.model.games.iter().find(|game| !game.is_awaited() && game.path.starts_with(&hdd) && game.path.extension().is_some_and(|kind| kind == "xex")).expect("a game").path.clone();
+        std::fs::create_dir_all(&game).expect("a folder");
+        std::fs::copy(other, game.join("default.xex")).expect("a game");
+        preview.press(&[back, pad::X]);
+        // Signed out, so that the next in line is not really asked for.
+        preview.app.model.store.account = None;
+        preview.app.model.store.pretend_done(game.clone());
+        for _ in 0..50 {
+            preview.frame(0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        preview.shot("coming-done");
+        let model = &preview.app.model;
+        let landed = model.games.iter().find(|other| other.path.starts_with(&game)).expect("the game is in the library");
+        assert!(landed.coming.is_none() && model.config.is_favourite(&landed.key()), "{landed:?}");
+        assert!(!model.games.iter().any(|game| game.is_awaited() && game.name == "Portal 2"));
+        assert!(flux_core::theme::chosen(model).is_some_and(|at| model.games[at].path == landed.path), "it is not the chosen one");
         return;
     }
     // `FLUX_PREVIEW_ONLY=page` presses the buttons in `FLUX_PREVIEW_KEYS` to

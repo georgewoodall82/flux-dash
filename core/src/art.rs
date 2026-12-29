@@ -975,6 +975,39 @@ impl Art {
         self.queue.retain(|(queued, _)| queued != key);
     }
 
+    /// Has the picture of the game at `old` be that of the one at `new`, which
+    /// is the same game under another key.
+    pub fn rename(&mut self, old: &str, new: &str) {
+        if !self.entries.contains_key(new)
+            && let Some(entry @ Entry::Ready { .. }) = self.entries.remove(old)
+        {
+            self.entries.insert(new.to_string(), entry);
+        }
+    }
+
+    /// The games have moved about: those whose pictures are still to be loaded
+    /// are found again among them.
+    pub fn renumber(&mut self, games: &[Game]) {
+        let entries = &mut self.entries;
+        self.queue.retain_mut(|(key, index)| {
+            if *index == usize::MAX {
+                return true;
+            }
+            match games.iter().position(|game| game.key() == *key) {
+                Some(at) => {
+                    *index = at;
+                    true
+                }
+                None => {
+                    if matches!(entries.get(key), Some(Entry::Wanted { .. })) {
+                        entries.remove(key);
+                    }
+                    false
+                }
+            }
+        });
+    }
+
     /// Makes room for one more, by forgetting the picture longest unseen. One
     /// on screen is never forgotten, or it would be loaded over and over.
     fn evict(&mut self, store: &mut dyn TextureStore) {
@@ -1072,7 +1105,7 @@ mod tests {
             levels(Image::new(size, size, vec![Rgba8::new(9, 9, 9, 255); (side * side) as usize]).unwrap())
         };
         let cover = PathBuf::from("Covers/58550EA6.jpg");
-        let game = Game { name: "Climb".into(), path: "climb".into(), kind: LaunchKind::Package, category: Category::Arcade, title_id: None, cover: Some(cover.clone()), thumbnail: Some(Vec::new()), volume: "Hard drive".into(), discs: Vec::new() };
+        let game = Game { name: "Climb".into(), path: "climb".into(), kind: LaunchKind::Package, category: Category::Arcade, title_id: None, cover: Some(cover.clone()), thumbnail: Some(Vec::new()), volume: "Hard drive".into(), discs: Vec::new(), coming: None };
         let (games, key) = ([game.clone()], game.key());
         let mut store = xbox360_raster::SoftwareRenderer::new();
         let mut art = Art::default();

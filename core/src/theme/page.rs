@@ -1,6 +1,6 @@
 //! Drawing a game's page, over whichever theme it was opened from.
 
-use super::{Key, case, colours as colours_of, legend, prism, wrap};
+use super::{Key, case, colours as colours_of, legend, prism, progress, wrap};
 use crate::app::Model;
 use crate::art::Art;
 use crate::assets::{Face, Icon};
@@ -154,7 +154,13 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, page: &Page) {
         "No description. It is fetched at startup when Download game art is on.".to_string()
     };
     let mut y = 274.0;
-    for line in wrap(canvas, Face::Body, &about, room, 8) {
+    let mut lines = 8;
+    if let Some(coming) = &game.coming {
+        progress::panel(canvas, coming, x, y, room);
+        y += progress::PANEL + 14.0;
+        lines = 5;
+    }
+    for line in wrap(canvas, Face::Body, &about, room, lines) {
         canvas.text(x, y, Face::Body, Color::WHITE.alpha(0.90), &line);
         y += 31.0;
     }

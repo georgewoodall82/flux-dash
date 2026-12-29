@@ -8,7 +8,7 @@ mod blades;
 mod modern;
 mod nxe;
 
-use super::{Key, bar, download_bar, card_place, colours, legend, size_text, wrap};
+use super::{Key, bar, card_place, clock, colours, download_bar, legend, size_text, wrap};
 use crate::app::{HEIGHT, Model, Overlay, WIDTH};
 use crate::archive::{Kind, Title};
 use crate::homebrew::Package;
@@ -169,11 +169,6 @@ fn split_name(name: &str) -> (&str, Option<&str>) {
         Some((base, tags)) if !base.is_empty() => (base, Some(tags)),
         _ => (name, None),
     }
-}
-
-/// "1:05", "1:02:03".
-fn clock(seconds: u32) -> String {
-    if seconds >= 3600 { format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60) } else { format!("{}:{:02}", seconds / 60, seconds % 60) }
 }
 
 /// "about 35 minutes", "about 2 hours 10 minutes".
@@ -1258,6 +1253,11 @@ pub(super) fn market_card_blade(canvas: &mut Canvas, model: &Model, card: Rect, 
 pub fn card(canvas: &mut Canvas, model: &Model) {
     let Some(active) = &model.store.active else { return };
     if matches!(model.overlays.last(), Some(Overlay::Store)) || model.overlays.iter().any(|o| matches!(o, Overlay::Page(_))) {
+        return;
+    }
+    // The library that is showing says it all itself, if it has the game.
+    let listed = |at: usize| model.games[at].coming.as_ref().is_some_and(|coming| coming.files.iter().any(|file| *file == active.title.file));
+    if model.overlays.is_empty() && super::library(model).into_iter().any(listed) {
         return;
     }
     let palette = colours(model);

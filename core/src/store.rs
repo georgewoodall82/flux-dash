@@ -4,13 +4,13 @@
 //! is asked of the app by what a button returns.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use crate::archive::{self, Account, Install, Progress, Section, Space, Title};
+use crate::archive::{self, Account, Install, Kind, Progress, Section, Space, Title};
 use crate::discsets::Sets;
 use crate::pick::{self, Pick, Response};
 use crate::anim::Smooth;
@@ -162,6 +162,24 @@ pub enum Phase {
     Unpacking,
     Converting,
     Extracting,
+}
+
+/// Whether a download is under way, in line, or kept to be tried again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    Active,
+    Waiting,
+    Held,
+}
+
+/// One of the downloads there are to make.
+#[derive(Clone, Copy)]
+pub struct Wanted<'a> {
+    pub title: &'a Title,
+    /// The drive's folder it goes to.
+    pub root: &'a Path,
+    pub install: Option<&'a Install>,
+    pub standing: Standing,
 }
 
 /// The unpacking or converting of a disc that is still downloading.
@@ -358,6 +376,8 @@ pub struct Store {
     pub installed: Vec<String>,
     /// Downloads that did not finish, to be tried again the next time.
     held: Vec<Waiting>,
+    /// Why those that failed did, by their files.
+    whys: Vec<(String, String)>,
     /// Where the downloads still to be made are kept, and what was last
     /// written there.
     kept: Option<(PathBuf, String)>,
@@ -401,6 +421,7 @@ impl Store {
             pace: 0.0,
             installed,
             held: Vec::new(),
+            whys: Vec::new(),
             kept: None,
             active: None,
             waiting: VecDeque::new(),
@@ -725,6 +746,7 @@ impl Store {
     pub fn enqueue(&mut self, title: Title, root: PathBuf, drive: String, extract: bool, install: Option<Install>) {
         self.trouble = None;
         self.held.retain(|held| held.title.file != title.file);
+        self.whys.retain(|(file, _)| *file != title.file);
         self.waiting.push_back(Waiting { title, root, drive, extract, install });
         self.keep();
     }
@@ -779,13 +801,98 @@ impl Store {
         let pick = self.pick.take()?;
         let name = self.sets.get(pick.set)?.name.to_string();
         let mut count = 0;
+        // Should its own name not be known, that of another release may be.
+        let set = self.sets.get(pick.set)?;
+        let versions = self.sets.versions(set);
+        let first = versions.get(pick.version).into_iter().chain(versions);
+        let id = first.flat_map(|version| self.sets.discs(version)).find_map(|disc| self.titles.get(disc.title as usize)?.game);
         for item in pick.chosen() {
-            let title = self.titles.get(item.disc.title as usize)?.clone();
+            let mut title = self.titles.get(item.disc.title as usize)?.clone();
+            title.game = title.game.or(id);
             let install = pick::install(&name, &pick.items, item);
             self.enqueue(title, root.to_path_buf(), drive.to_string(), pick.extract, Some(install));
             count += 1;
         }
         Some((name, count))
+    }
+
+    /// All there are to make: the one under way, those in line, those held.
+    pub fn downloads(&self) -> impl Iterator<Item = Wanted<'_>> {
+        let active = self.active.iter().filter(|active| !active.stop.load(Ordering::Relaxed));
+        let active = active.map(|active| Wanted { title: &active.title, root: &active.root, install: active.install.as_ref(), standing: Standing::Active });
+        let waiting = self.waiting.iter().map(|waiting| waiting.wanted(Standing::Waiting));
+        active.chain(waiting).chain(self.held.iter().map(|held| held.wanted(Standing::Held)))
+    }
+
+    /// Why the download of `file` failed, if it did.
+    pub fn why(&self, file: &str) -> Option<&str> {
+        self.whys.iter().find(|(of, _)| of == file).map(|(_, why)| why.as_str())
+    }
+
+    /// Stops the downloads of `files`, and deletes what they had got. False if
+    /// none was still to come.
+    pub fn stop_these(&mut self, files: &[String]) -> bool {
+        let wanted = |waiting: &Waiting| files.iter().any(|file| *file == waiting.title.file);
+        let (gone, left): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.waiting).into_iter().partition(wanted);
+        self.waiting = left;
+        let (also, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held).into_iter().partition(wanted);
+        self.held = left;
+        let mut any = !gone.is_empty() || !also.is_empty();
+        for Waiting { title, root, .. } in gone.into_iter().chain(also) {
+            drive::later(move || title.discard(&root));
+        }
+        if let Some(active) = self.active.as_ref().filter(|active| files.iter().any(|file| *file == active.title.file)) {
+            active.stop.store(true, Ordering::Relaxed);
+            any = true;
+        }
+        self.forgive(files);
+        self.keep();
+        any
+    }
+
+    /// Puts the downloads of `files` first in line, those that failed too.
+    pub fn hurry(&mut self, files: &[String]) {
+        let wanted = |waiting: &Waiting| files.iter().any(|file| *file == waiting.title.file);
+        let (first, left): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.waiting).into_iter().partition(wanted);
+        let (again, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held).into_iter().partition(wanted);
+        self.held = held;
+        self.waiting = again.into_iter().chain(first).chain(left).collect();
+        self.forgive(files);
+        self.keep();
+    }
+
+    /// Forgets that the downloads of `files` failed.
+    fn forgive(&mut self, files: &[String]) {
+        self.whys.retain(|(of, _)| !files.contains(of));
+        self.trouble = None;
+    }
+
+    /// Notes the title id of the game called `name`, one disc of which is here
+    /// to say, for those still to come.
+    pub fn learn_of(&mut self, name: &str, id: u32) {
+        let active = self.active.as_mut().map(|active| (&mut active.title, &active.install));
+        let others = self.waiting.iter_mut().chain(&mut self.held).map(|other| (&mut other.title, &other.install));
+        for (title, install) in active.into_iter().chain(others) {
+            if install.as_ref().is_some_and(|install| install.name == name) {
+                title.game = Some(id);
+            }
+        }
+        self.keep();
+    }
+
+    /// Notes the title id a download turned out to have, for the other discs
+    /// of its game too.
+    fn learn(&mut self, id: u32) {
+        let Some(active) = &mut self.active else { return };
+        // An add-on says which game it is for, which is as well known.
+        if active.title.game == Some(id) || matches!(active.title.kind, Kind::AddOn | Kind::Update) {
+            return;
+        }
+        active.title.game = Some(id);
+        match active.install.as_ref().map(|install| install.name.clone()) {
+            Some(name) => self.learn_of(&name, id),
+            None => self.keep(),
+        }
     }
 
     /// Starts the next download if none is under way.
@@ -821,10 +928,38 @@ impl Store {
 
     /// Shows a download that is not happening, `fraction` of the way, for
     /// pictures of the screen.
-    pub fn pretend(&mut self, title: Title, drive: &str, phase: Phase, fraction: f32, speed: f32) {
+    pub fn pretend(&mut self, title: Title, root: &Path, phase: Phase, fraction: f32, speed: f32) {
         let (send, progress) = mpsc::channel();
         let total = title.size;
-        self.active = Some(Active { title, phase, done: (total as f32 * fraction) as u64, total, beside: None, drive: drive.to_string(), extract: false, root: PathBuf::new(), install: None, speed, meter: Meter::default(), started: Instant::now(), progress, stop: Arc::default(), _kept: Some(send) });
+        self.active = Some(Active { title, phase, done: (total as f32 * fraction) as u64, total, beside: None, drive: "Hard drive".to_string(), extract: false, root: root.to_path_buf(), install: None, speed, meter: Meter::default(), started: Instant::now(), progress, stop: Arc::default(), _kept: Some(send) });
+    }
+
+    /// Has the one pretended end, with the game at `path`.
+    pub fn pretend_done(&mut self, path: PathBuf) {
+        if let Some(send) = self.active.as_ref().and_then(|active| active._kept.as_ref()) {
+            let _ = send.send(Progress::Finished(Ok(path)));
+        }
+    }
+
+    /// The same of one that waits, or that stopped for the reason given.
+    pub fn pretend_waiting(&mut self, title: Title, root: &Path, stopped: Option<&str>) {
+        let file = title.file.to_string();
+        let waiting = Waiting { title, root: root.to_path_buf(), drive: "Hard drive".to_string(), extract: false, install: None };
+        match stopped {
+            Some(why) => {
+                self.whys.push((file, why.to_string()));
+                self.held.push(waiting);
+            }
+            None => self.waiting.push_back(waiting),
+        }
+    }
+
+    /// Says what the last one pretended to wait is a disc of.
+    #[cfg(test)]
+    pub(crate) fn pretend_install(&mut self, install: Option<Install>) {
+        if let Some(waiting) = self.waiting.back_mut() {
+            waiting.install = install;
+        }
     }
 
     /// Stops what is under way and forgets what waits.
@@ -903,7 +1038,7 @@ impl Store {
                 }
             }
         }
-        let mut finished = None;
+        let (mut finished, mut learnt) = (None, None);
         if let Some(active) = &mut self.active {
             let mut moved = false;
             loop {
@@ -940,6 +1075,10 @@ impl Store {
                         (active.done, active.total) = (done, total);
                         moved = true;
                     }
+                    Ok(Progress::Title(id)) => {
+                        learnt = Some(id);
+                        moved = true;
+                    }
                     Ok(Progress::Note(note)) => events.push(Event::Note(active.name(), note)),
                     Ok(Progress::Finished(result)) => finished = Some(result),
                     Err(TryRecvError::Empty) => break,
@@ -959,6 +1098,9 @@ impl Store {
                 events.push(Event::Progress);
             }
         }
+        if let Some(id) = learnt {
+            self.learn(id);
+        }
         if let Some(result) = finished
             && let Some(active) = self.active.take()
         {
@@ -969,6 +1111,8 @@ impl Store {
                 && why != archive::STOPPED
             {
                 self.trouble = Some((active.title.name.to_string(), why.clone()));
+                self.whys.retain(|(file, _)| *file != active.title.file);
+                self.whys.push((active.title.file.to_string(), why.clone()));
                 // The network may be back another time.
                 self.held.push(Waiting { title: active.title.clone(), root: active.root, drive: active.drive, extract: active.extract, install: active.install });
             }
@@ -1329,7 +1473,7 @@ mod tests {
     fn a_pretended_download_stays_until_stopped() {
         let mut store = store();
         let title = store.chosen().cloned().unwrap();
-        store.pretend(title, "Hard drive", Phase::Downloading, 0.5, 1e6);
+        store.pretend(title, Path::new("hdd"), Phase::Downloading, 0.5, 1e6);
         assert!(store.poll().is_empty());
         assert!(store.active.is_some());
         assert!((store.active.as_ref().unwrap().fraction() - 0.5).abs() < 0.01);
@@ -1516,5 +1660,24 @@ mod tests {
         store.show_form();
         store.submit(|| {});
         assert!(store.form.as_ref().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn downloads_are_hurried_and_stopped_one_by_one() {
+        let mut store = Store::new(None, Vec::new());
+        let root = std::env::temp_dir().join(format!("flux-hurry-{}", std::process::id()));
+        for name in ["A", "B", "C"] {
+            store.pretend_waiting(title(&format!("{name}.zip"), name, Kind::Arcade), &root, None);
+        }
+        store.pretend_waiting(title("D.zip", "D", Kind::Arcade), &root, Some("The drive is full"));
+        let order = |store: &Store| store.downloads().map(|wanted| (wanted.title.name.to_string(), wanted.standing == Standing::Held)).collect::<Vec<_>>();
+        assert_eq!(store.why("D.zip"), Some("The drive is full"));
+        store.hurry(&["C.zip".into()]);
+        store.hurry(&["D.zip".into()]);
+        assert_eq!(order(&store), [("D", false), ("C", false), ("A", false), ("B", false)].map(|(name, held)| (name.to_string(), held)));
+        assert_eq!(store.why("D.zip"), None);
+        assert!(store.stop_these(&["A.zip".into(), "D.zip".into()]));
+        assert!(!store.stop_these(&["A.zip".into()]));
+        assert_eq!(order(&store).len(), 2);
     }
 }

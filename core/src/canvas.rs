@@ -3,6 +3,8 @@
 use xbox360_draw::draw::{ClipRect, DrawList, DrawState, Rgba8, TextureId, Vertex};
 
 use crate::assets::{Assets, Face, Icon};
+use crate::config::ThemeKind;
+use crate::theme::progress::Look;
 
 /// A straight (not premultiplied) color with components in 0..=1.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -268,6 +270,8 @@ pub struct Canvas<'a> {
     /// How much of the light caught on the film over a case's front is drawn.
     /// It pales what is under it, so a case looked at closely goes without.
     pub film: f32,
+    /// How the theme shows progress on covers and under names.
+    pub progress: Look,
     /// How long drawing the aisle of games took, where one was drawn.
     pub aisle: Option<std::time::Duration>,
     /// The renderer smooths the edges of triangles itself, so flat shapes are
@@ -300,6 +304,7 @@ impl<'a> Canvas<'a> {
             shade: 0.0,
             soft: false,
             film: 1.0,
+            progress: Look { theme: ThemeKind::Nxe, light: Color::WHITE, base: Color::WHITE },
             aisle: None,
             smoothed: false,
             text_scale: 1.0,

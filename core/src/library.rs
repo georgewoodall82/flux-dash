@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::coming::Coming;
 use crate::drive;
 use crate::formats::{self, content_type};
 use crate::platform::{LaunchKind, Volume};
@@ -46,6 +47,8 @@ pub struct Game {
     /// Of a game on several discs, each installed by itself: all of those
     /// here, in order, the first of them being `path`. Empty for any other.
     pub discs: Vec<Disc>,
+    /// How its download goes, for one still coming or of which more is.
+    pub coming: Option<Coming>,
 }
 
 /// One of the discs of a game that came on several.
@@ -85,7 +88,20 @@ fn without_disc(title: &str) -> (&str, &str) {
 /// Where a game that is only on the disc in the drive says it is.
 pub const DISC_VOLUME: &str = "Disc drive";
 
+/// What the path of a game not here yet starts with. No drive's does.
+const AWAITED: &str = "download:";
+
 impl Game {
+    /// One that is only a download so far. `what` tells it from all others.
+    pub fn awaited(what: &str, name: String, category: Category, title_id: Option<u32>, volume: String, coming: Coming) -> Game {
+        Game { name, path: PathBuf::from(format!("{AWAITED}{what}")), kind: LaunchKind::Package, category, title_id, cover: None, thumbnail: None, volume, discs: Vec::new(), coming: Some(coming) }
+    }
+
+    /// Whether there is nothing of it to play yet.
+    pub fn is_awaited(&self) -> bool {
+        self.path.to_str().is_some_and(|path| path.starts_with(AWAITED))
+    }
+
     /// "4 discs", of a game played from several.
     pub fn disc_count(&self) -> Option<String> {
         (self.discs.len() > 1).then(|| format!("{} discs", self.discs.len()))
@@ -331,7 +347,7 @@ impl Scanner {
             {
                 let header = read_start(&path, formats::HEADER_BYTES).unwrap_or_default();
                 let cover = own_cover(&entries).or_else(|| self.shared_cover(name, None));
-                self.add(Game { name: name.to_string(), path, kind: LaunchKind::Xex, category, title_id: formats::xex_title_id(&header), cover, thumbnail: None, volume: volume.name.clone(), discs: Vec::new() });
+                self.add(Game { name: name.to_string(), path, kind: LaunchKind::Xex, category, title_id: formats::xex_title_id(&header), cover, thumbnail: None, volume: volume.name.clone(), discs: Vec::new(), coming: None });
             }
             return;
         };
@@ -347,7 +363,7 @@ impl Scanner {
         };
         let name = title.unwrap_or_else(|| name.to_string());
         let cover = own_cover(&entries).or_else(|| self.shared_cover(&name, title_id));
-        self.add(Game { name, path, kind, category, title_id, cover, thumbnail: None, volume: volume.name.clone(), discs: Vec::new() });
+        self.add(Game { name, path, kind, category, title_id, cover, thumbnail: None, volume: volume.name.clone(), discs: Vec::new(), coming: None });
     }
 
     /// Takes a folder of `disk1`, `disk2` and so on as one game, and says
@@ -370,7 +386,7 @@ impl Scanner {
         if discs.len() < 2 {
             discs.clear();
         }
-        self.add(Game { name: name.to_string(), path: first, kind: LaunchKind::Xex, category: category.unwrap_or(Category::Xbox360), title_id, cover, thumbnail: None, volume: volume.name.clone(), discs });
+        self.add(Game { name: name.to_string(), path: first, kind: LaunchKind::Xex, category: category.unwrap_or(Category::Xbox360), title_id, cover, thumbnail: None, volume: volume.name.clone(), discs, coming: None });
         true
     }
 
@@ -416,6 +432,7 @@ impl Scanner {
             cover,
             thumbnail: header.thumbnail,
             volume: volume.name.clone(),
+            coming: None,
         });
     }
 
@@ -491,6 +508,62 @@ impl Scanner {
         self.games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.key().to_lowercase()));
         self.games
     }
+}
+
+/// What there is where a download was put.
+pub struct Found {
+    pub games: Vec<Game>,
+    /// The file or folder looked in: any other game from it has gone.
+    pub from: PathBuf,
+}
+
+/// Looks at what a download left at `path`, on `volume`, as a scan of the
+/// whole drive would.
+pub fn look_at(home: &Path, volume: &Volume, path: &Path) -> Found {
+    let mut scanner = Scanner::new(home);
+    let inside = path.strip_prefix(&volume.root).unwrap_or(path);
+    let top = inside.components().next().map(|part| part.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+    let category = FOLDERS.iter().find(|(folder, _)| folder.eq_ignore_ascii_case(&top)).and_then(|(_, category)| *category);
+    let mut from = path.to_path_buf();
+    if path.is_dir() || path.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("xex") || kind.eq_ignore_ascii_case("xbe")) {
+        if !path.is_dir() {
+            from.pop();
+            // One disc of several, in folders side by side.
+            if from.file_name().is_some_and(|name| disc_folder(&name.to_string_lossy()).is_some()) {
+                from.pop();
+            }
+        }
+        let name = from.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        // A whole drive is no game.
+        if from != volume.root {
+            scanner.folder(volume, &name, &from, category, DEPTH, false);
+        }
+    } else {
+        // The other discs of the game are beside it.
+        let discs = path.parent().filter(|folder| {
+            let kind = folder.file_name().and_then(|name| u32::from_str_radix(name.to_str()?, 16).ok());
+            matches!(kind, Some(content_type::GAMES_ON_DEMAND | content_type::INSTALLED_GAME))
+        });
+        match discs {
+            Some(folder) => {
+                from = folder.to_path_buf();
+                for (_, package, is_dir) in list(folder).unwrap_or_default() {
+                    if !is_dir {
+                        scanner.package(volume, &package, None);
+                    }
+                }
+            }
+            None => scanner.package(volume, path, category),
+        }
+    }
+    Found { games: scanner.finish(), from }
+}
+
+/// Puts what was `found` among `games`, in place of what was there before.
+pub fn merge(games: &mut Vec<Game>, found: Found) {
+    games.retain(|game| !game.path.starts_with(&found.from) && !found.games.iter().any(|new| new.key().eq_ignore_ascii_case(&game.key())));
+    games.extend(found.games);
+    games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.key().to_lowercase()));
 }
 
 /// Makes one game of the packages that are discs of the same one. Only those
@@ -713,7 +786,7 @@ mod tests {
     fn deleting_takes_a_games_own_folder_and_nothing_that_holds_more() {
         let volumes = [Volume { name: "Drive".into(), root: "/d".into(), total: 0, free: 0 }];
         let chosen = ["/d/Mine".to_string()];
-        let game = |path: &str, kind| Game { name: "G".into(), path: path.into(), kind, category: Category::Xbox360, title_id: None, cover: None, thumbnail: None, volume: "Drive".into(), discs: Vec::new() };
+        let game = |path: &str, kind| Game { name: "G".into(), path: path.into(), kind, category: Category::Xbox360, title_id: None, cover: None, thumbnail: None, volume: "Drive".into(), discs: Vec::new(), coming: None };
         let removes = |path: &str| removable(&game(path, LaunchKind::Xex), &volumes, &chosen, Path::new("/d/Apps/flux"));
         assert_eq!(removes("/d/Games/Halo/default.xex"), Some(vec![PathBuf::from("/d/Games/Halo")]));
         assert_eq!(removes("/d/Halo/default.xex"), Some(vec![PathBuf::from("/d/Halo")]));
@@ -722,5 +795,34 @@ mod tests {
         }
         let package = game("/d/Content/0/A/00007000/ABCD", LaunchKind::Package);
         assert_eq!(removable(&package, &volumes, &chosen, Path::new("/h")), Some(vec!["/d/Content/0/A/00007000/ABCD".into(), "/d/Content/0/A/00007000/ABCD.data".into()]));
+    }
+
+    #[test]
+    fn a_download_is_looked_at_alone_and_put_among_the_games() {
+        let root = std::env::temp_dir().join(format!("flux-landing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write(&root, "Games/Alpha/default.xex", &xex(1));
+        write(&root, "Games/Zeta/default.xex", &xex(3));
+        let volume = Volume { name: "Test".into(), root: root.clone(), total: 0, free: 0 };
+        let scan = || {
+            let mut scanner = Scanner::new(&root);
+            scanner.volume(&volume, &[]);
+            scanner.finish()
+        };
+        let mut games = scan();
+        write(&root, "Games/Middle/default.xex", &xex(2));
+        let folder = root.join("Games/Middle");
+        // However its place is given, it is the one game a scan would find.
+        for path in [folder.clone(), folder.join("default.xex")] {
+            let found = look_at(&root, &volume, &path);
+            assert_eq!((found.games.len(), found.games[0].title_id, &found.from), (1, Some(2), &folder));
+            merge(&mut games, found);
+            let keys = |games: &[Game]| games.iter().map(Game::key).collect::<Vec<_>>();
+            assert_eq!(keys(&games), keys(&scan()));
+        }
+        // A drive is not taken for a game, nor what is not there.
+        assert!(look_at(&root, &volume, &root).games.is_empty());
+        assert!(look_at(&root, &volume, &root.join("Games/None")).games.is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 }

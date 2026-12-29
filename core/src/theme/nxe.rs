@@ -205,6 +205,17 @@ impl State {
     }
 }
 
+/// The library that is showing, and the place of the game chosen in it.
+pub fn showing(state: &State) -> Option<(Filter, usize)> {
+    let filter = state.open?;
+    Some((filter, state.game_cursors[filter_index(filter)]))
+}
+
+/// The game chosen in each library, and how far along the one showing it is.
+pub fn cursors(state: &mut State) -> (&mut [usize], Option<(usize, &mut Smooth)>) {
+    (&mut state.game_cursors, state.open.map(|filter| (filter_index(filter), &mut state.pos)))
+}
+
 fn current_cards(model: &Model) -> Vec<Card> {
     match model.nxe.open {
         Some(filter) => library_cards(model, filter),
@@ -874,6 +885,11 @@ fn line_caption(canvas: &mut Canvas, model: &Model, games: &[usize], depth: f32)
     let name = canvas.fit(Face::Heading, &game.name, 760.0);
     let width = canvas.measure(Face::Heading, &name);
     canvas.text_shadowed(cx - width / 2.0, y, Face::Heading, Color::WHITE, &name);
+    if let Some(coming) = game.coming.as_ref().filter(|coming| game.is_awaited() || coming.moving()) {
+        theme::progress::caption(canvas, coming, cx - 210.0, y + 38.0, 420.0, true, Color::WHITE.alpha(0.80));
+        canvas.opacity = 1.0;
+        return;
+    }
     let count = format!("{} of {}", cursor + 1, games.len());
     canvas.sized(1.12, |canvas| canvas.text_center(cx, y + 36.0, Face::Small, Color::WHITE.alpha(0.80), &count));
     canvas.opacity = 1.0;
@@ -892,6 +908,12 @@ fn row_caption(canvas: &mut Canvas, model: &Model, cards: &[Card], offset: [f32;
         let name = canvas.fit(Face::Heading, &game.name, 620.0);
         canvas.text_shadowed(x, y, Face::Heading, Color::WHITE, &name);
         y += 34.0;
+        if let Some(coming) = game.coming.as_ref().filter(|coming| game.is_awaited() || coming.moving()) {
+            // The buttons are just below: there is one line for it.
+            theme::progress::line(canvas, coming, x, y + 6.0, 300.0, 860.0);
+            canvas.opacity = 1.0;
+            return;
+        }
     }
     // How much of it there is, on the Marketplace.
     let count = match cards.get(cursor) {
@@ -1038,7 +1060,13 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         hints.push((Key::B, "Back"));
     }
     if on_game {
-        hints.extend([(Key::Y, "Details"), (Key::X, "Favourite")]);
+        // One that is not here yet can only be looked at.
+        if theme::chosen(model).is_some_and(|at| model.games[at].is_awaited()) {
+            hints[0] = (Key::A, "Details");
+        } else {
+            hints.push((Key::Y, "Details"));
+        }
+        hints.push((Key::X, "Favourite"));
     }
     let cards = current_cards(model);
     if matches!(cards.get(model.nxe.cursor().min(cards.len().saturating_sub(1))), Some(Card::Disc(_))) {

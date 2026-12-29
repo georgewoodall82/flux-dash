@@ -42,6 +42,7 @@ In `core/src/`:
 | `intake.rs` | A zip unpacked as it downloads, never kept, and the journal it carries on from |
 | `discsets.rs` | Which of the Archive's disc images are one game: releases, discs and what each is for |
 | `pick.rs` | The window that asks which release and discs to get |
+| `coming.rs`, `theme/progress.rs` | Games in the library that are still downloading: what is said of them, and each theme's bar and covers |
 | `queue.rs` | The downloads not finished, kept in `download-queue.txt` to carry on with |
 | `homebrew.rs` | ConsoleMods' homebrew lists, install (`xbox360-7z`) and updates |
 | `store.rs`, `theme/store.rs` | The Marketplace (hub, Games, DLC, Homebrew): its state, and what every theme draws of it |
@@ -100,7 +101,7 @@ dashboard can move and delete files in the library, so give it a throwaway copy.
 | `FLUX_PREVIEW_INI` | Text to start `flux.ini` with, such as `theme=blades` |
 | `FLUX_PREVIEW_ONLINE` | Allow downloads |
 | `FLUX_PREVIEW_DISC` | Folder to stand in for the disc drive |
-| `FLUX_PREVIEW_ONLY` | One scenario: `page`, `disc`, `download`, `blades`, `prism` or `covers` |
+| `FLUX_PREVIEW_ONLY` | One scenario: `page`, `disc`, `download`, `blades`, `prism`, `covers`, `store` or `coming` (games on their way, in the theme and layout of `FLUX_PREVIEW_INI`; `FLUX_PREVIEW_KEYS=down` for lists) |
 | `FLUX_PREVIEW_KEYS` | For `page` and `covers`: buttons that reach a game, such as `right,right` |
 | `FLUX_PREVIEW_UPDATE` | For `page`: also download a title update and use it |
 
@@ -150,7 +151,19 @@ the CPU driver.
 - `core/assets/games.bin` is what the digital parts 1 to 7 and the 38 disc image
   items hold, made by `python3 tools/gen_games.py` from the Archive's metadata
   (no sign-in needed). Run it again only if the collection changes. `Title::item`
-  names the item a file is downloaded from.
+  names the item a file is downloaded from. Its third field is the title id, put
+  there from `tools/title_ids.tsv` (`gen_games.py --ids` does only that, with no
+  network). The ids were matched by name against XboxUnity and Microsoft's store,
+  so a game's art can be fetched before any of it is here: about 1370 of 1870
+  disc names, 600 of 720 arcade ones and nearly all indie ones have one.
+- A download says its real id as soon as it can (`Progress::Title`): from the
+  paths in a digital zip, or from `default.xex` once a disc's tables are read.
+  That corrects a wrong one, and the cover and details are fetched anew.
+- A game being downloaded is a `Game` with `coming` set and a path of
+  `download:...` (`is_awaited`), never to be launched, deleted or renamed. Games
+  move about when one is added or done: change the list through `App::reshape`,
+  which has cursors, the open page and queued pictures follow. A download that is
+  done is looked at alone (`library::look_at`), not by scanning the drives.
 - A zip from the Archive never touches the drive. It goes from the network to
   memory, is unzipped, and `PackageWriter` (or `iso::Segments`, or a plain file)
   writes what comes out: every byte is written once. Before, the zip was written

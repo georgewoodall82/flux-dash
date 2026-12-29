@@ -392,6 +392,8 @@ pub struct Incoming {
     /// Where in the partition the last thing on the disc ends, once the lists
     /// of its files have all come. The rest only fills the disc up.
     used: Option<u64>,
+    /// Its title id, which is known then too.
+    title: Option<u32>,
     length: u64,
     hashing: Option<Arc<AtomicU32>>,
 }
@@ -400,7 +402,7 @@ impl Incoming {
     fn with(image: Image, used: Option<u64>, found: bool) -> Incoming {
         let hashing = if let Image::Package(writer) = &image { Some(writer.hashing()) } else { None };
         let length = image.length();
-        Incoming { locator: if found { Locator::resume(image) } else { Locator::new(image) }, used, length, hashing }
+        Incoming { locator: if found { Locator::resume(image) } else { Locator::new(image) }, used, title: None, length, hashing }
     }
 
     /// One to begin with, in place of whatever an earlier attempt left.
@@ -451,7 +453,10 @@ impl Sink for Incoming {
                 Image::Package(writer) => Disc::read_any(&mut writer.so_far(), u64::MAX),
                 Image::Cut(segments) => Disc::read_any(&mut segments.so_far().read(), u64::MAX),
             };
-            self.used = read.ok().map(|disc| disc.used);
+            if let Ok(disc) = read {
+                self.used = Some(disc.used);
+                self.title = Some(disc.execution.title_id).filter(|&id| disc.bootable && id != 0);
+            }
         }
         let mut all = self.used.unwrap_or(0).to_le_bytes().to_vec();
         all.extend_from_slice(&state);
@@ -467,6 +472,10 @@ impl Sink for Incoming {
         if let (Some(used), Some(Image::Package(writer))) = (self.used, self.locator.found()) {
             writer.trim(used);
         }
+    }
+
+    fn title(&self) -> Option<u32> {
+        self.title
     }
 
     fn hashing(&self) -> Option<Arc<AtomicU32>> {

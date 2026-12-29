@@ -5,6 +5,7 @@
 
 use crate::app::{Action, MenuKind, Model};
 use crate::assets::Icon;
+use crate::coming::Stage;
 use crate::input::Button;
 use crate::library::{Category, DISC_VOLUME, Game};
 
@@ -43,12 +44,36 @@ pub fn choices(model: &Model, index: usize) -> Vec<Choice> {
     };
     let only_disc = game.volume == DISC_VOLUME;
     let choice = |icon, label, action| Choice { icon, label, action };
+    let star = || {
+        let favourite = model.config.is_favourite(&game.key());
+        choice(Icon::Star, if favourite { "Unfavourite" } else { "Favourite" }, Action::ToggleFavourite(index))
+    };
+    // What there is to do with a download: of a game not here, all there is.
+    let mut fetching = Vec::new();
+    if let Some(coming) = &game.coming {
+        match coming.stage {
+            Stage::Stopped => fetching.push(choice(Icon::Refresh, "Try Again", Action::HurryDownload(coming.files.clone()))),
+            Stage::SignIn => fetching.push(choice(Icon::Person, "Sign In", Action::StoreSignIn)),
+            Stage::Waiting(ahead) if ahead > 1 || model.store.active.is_none() => fetching.push(choice(Icon::Clock, "Download Next", Action::HurryDownload(coming.files.clone()))),
+            _ => {}
+        }
+        let question = if coming.fraction > 0.0 { "Stop this download and delete what has come?" } else { "Stop this download?" };
+        let label = if game.is_awaited() { "Stop" } else { "Stop Disc" };
+        let action = Box::new(Action::CancelDownload(coming.files.clone()));
+        fetching.push(choice(Icon::Trash, label, Action::Menu(MenuKind::Confirm { question: question.to_string(), action })));
+        if game.is_awaited() {
+            fetching.insert(fetching.len() - 1, star());
+            if published(game).is_some() {
+                fetching.insert(fetching.len() - 1, choice(Icon::Grid, "Cover", Action::ChooseCover(index)));
+            }
+            return fetching;
+        }
+    }
     let mut list = vec![choice(Icon::Play, "Play", Action::Launch(index))];
     if model.disc.is_some_and(|disc| disc.at == index) {
         list.push(choice(Icon::Eject, "Eject", Action::Eject));
     }
-    let favourite = model.config.is_favourite(&game.key());
-    list.push(choice(Icon::Star, if favourite { "Unfavourite" } else { "Favourite" }, Action::ToggleFavourite(index)));
+    list.push(star());
     list.push(choice(Icon::File, "Rename", Action::Rename(index)));
     if published(game).is_some() {
         list.push(choice(Icon::Grid, "Cover", Action::ChooseCover(index)));
@@ -57,7 +82,11 @@ pub fn choices(model: &Model, index: usize) -> Vec<Choice> {
     if published(game).is_some() && game.category != Category::Originals {
         list.push(choice(Icon::Refresh, "Updates", Action::Updates(index)));
     }
-    if !only_disc {
+    // Another of its discs is on its way to the same place, so that is to be
+    // stopped before the game can go.
+    if !fetching.is_empty() {
+        list.extend(fetching);
+    } else if !only_disc {
         list.push(choice(Icon::Ring, "Hide", Action::Hide(index)));
         let question = match game.discs.len() {
             0 => "Delete this game and its files?".to_string(),

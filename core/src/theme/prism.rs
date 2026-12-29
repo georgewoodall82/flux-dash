@@ -13,7 +13,7 @@ use crate::config::{GameList, ThemeKind};
 use crate::input::Button;
 use crate::library::{Category, Game};
 use crate::page;
-use crate::theme::{self, Palette, WRAP_SPINE};
+use crate::theme::{self, Palette, WRAP_SPINE, progress};
 
 const FILTERS: usize = Filter::ALL.len();
 /// The left edge everything lines up on, and the right one.
@@ -90,6 +90,23 @@ fn neighbour(model: &Model, by: isize) -> usize {
     let tabs = libraries(model);
     let at = tabs.iter().position(|&tab| tab == model.prism.filter).unwrap_or(0);
     tabs[(at as isize + by).rem_euclid(tabs.len() as isize) as usize]
+}
+
+/// The library that is showing, and the place of the game chosen in it.
+pub fn showing(state: &State) -> Option<(Filter, usize)> {
+    Some((Filter::ALL[state.filter], state.cursors[state.filter]))
+}
+
+/// The game chosen in each library, and how far along the one showing it is.
+pub fn cursors(state: &mut State) -> (&mut [usize], Option<(usize, &mut Smooth)>) {
+    (&mut state.cursors, Some((state.filter, &mut state.pos)))
+}
+
+/// The games have moved about: `to` says where each is now.
+pub fn renumber(state: &mut State, to: &dyn Fn(usize) -> Option<usize>) {
+    for game in [&mut state.chosen, &mut state.shown, &mut state.before] {
+        *game = game.and_then(to);
+    }
 }
 
 /// The library showing and the game selected in it.
@@ -331,8 +348,14 @@ fn card(canvas: &mut Canvas, picture: Picture, texture: TextureId, left: f32, re
     }
 }
 
-/// The front of a game's cover in `rect`, its corners rounded.
+/// The front of a game's cover in `rect`, its corners rounded, and over it how
+/// far its download has got.
 fn front(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, radius: f32) {
+    picture(canvas, art, index, game, rect, radius);
+    progress::on_cover(canvas, game, rect, radius);
+}
+
+fn picture(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, radius: f32) {
     // The whole picture is taller than what is shown of it.
     let (width, height) = (rect.w * canvas.scale(), rect.h / (1.0 - BANNER) * canvas.scale());
     let across = width / (1.0 - WRAP_SPINE[1]);
@@ -349,7 +372,9 @@ fn front(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Re
     // carries or a sign for what it is.
     let colour = theme::plastic(game.category);
     canvas.smooth_round(rect, radius, colour.mix(Color::BLACK, 0.35), colour.mix(Color::BLACK, 0.80));
-    let middle = rect.y + rect.h * 0.40;
+    // Clear of how far it has got.
+    let lift = if game.is_awaited() { rect.w * 0.26 } else { 0.0 };
+    let middle = rect.y + rect.h * 0.40 - lift * 0.4;
     match picture {
         Some(picture) => {
             let side = rect.w * 0.56;
@@ -362,7 +387,7 @@ fn front(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Re
     canvas.sized(scale, |canvas| {
         let line = canvas.assets.line_height(Face::Label) * scale;
         let lines = theme::wrap(canvas, Face::Label, &game.name, rect.w - 16.0, 2);
-        let mut y = rect.bottom() - 10.0 - line * lines.len() as f32;
+        let mut y = rect.bottom() - 10.0 - lift - line * lines.len() as f32;
         for text in &lines {
             canvas.text_center(rect.cx(), y, Face::Label, Color::WHITE, text);
             y += line;
@@ -479,7 +504,12 @@ fn words(canvas: &mut Canvas, art: &mut Art, model: &Model, index: usize, x: f32
     } else {
         info.about.clone()
     };
-    let mut about = theme::wrap(canvas, Face::Body, &about, width.min(600.0), 3);
+    // The name, as large as it goes on two lines.
+    let lines = theme::wrap(canvas, Face::Hero, &game.name, width, 2);
+    // How far it has got takes the place of some of what it is about.
+    let coming = game.coming.as_ref().filter(|coming| game.is_awaited() || coming.moving());
+    let room = if coming.is_none() { 3 } else if lines.len() > 1 { 1 } else { 2 };
+    let mut about = theme::wrap(canvas, Face::Body, &about, width.min(600.0), room);
     // Cut at the end of a word, not through one.
     if let Some(last) = about.last_mut()
         && let Some(cut) = last.strip_suffix('…')
@@ -492,6 +522,10 @@ fn words(canvas: &mut Canvas, art: &mut Art, model: &Model, index: usize, x: f32
         canvas.text_shadowed(x, y + 29.0 * n as f32, Face::Body, Color::WHITE.alpha(0.82), line);
     }
 
+    if let Some(coming) = coming {
+        y -= 50.0;
+        progress::caption(canvas, coming, x, y, width.min(560.0), false, Color::WHITE.alpha(0.72));
+    }
     y -= 44.0;
     let mut across = x;
     let mut tags = Vec::new();
@@ -509,8 +543,6 @@ fn words(canvas: &mut Canvas, art: &mut Art, model: &Model, index: usize, x: f32
         across += chip(canvas, across, y, &tag, star) + 8.0;
     }
 
-    // The name, as large as it goes on two lines.
-    let lines = theme::wrap(canvas, Face::Hero, &game.name, width, 2);
     y -= 12.0 + 70.0 * lines.len() as f32;
     for (n, line) in lines.iter().enumerate() {
         canvas.text_shadowed(x - 3.0, y + 70.0 * n as f32 - 6.0, Face::Hero, Color::WHITE, line);
@@ -525,8 +557,13 @@ fn words(canvas: &mut Canvas, art: &mut Art, model: &Model, index: usize, x: f32
 fn actions(canvas: &mut Canvas, model: &Model, index: usize, x: f32, y: f32) {
     let Some(game) = model.games.get(index) else { return };
     let mut across = x;
-    across += action(canvas, across, y, "A", "Play", true) + 12.0;
-    across += action(canvas, across, y, "Y", "Details", false) + 12.0;
+    // One that is not here yet can only be looked at.
+    if game.is_awaited() {
+        across += action(canvas, across, y, "A", "Details", true) + 12.0;
+    } else {
+        across += action(canvas, across, y, "A", "Play", true) + 12.0;
+        across += action(canvas, across, y, "Y", "Details", false) + 12.0;
+    }
     let favourite = model.config.is_favourite(&game.key());
     action(canvas, across, y, "X", if favourite { "Unfavourite" } else { "Favourite" }, false);
 }
@@ -699,8 +736,22 @@ fn names(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize], pal
                 canvas.icon(Icon::Star, LEFT + 430.0, y + ROW / 2.0, 18.0, palette.base);
                 room -= 30.0;
             }
+            let mut lower = 14.0;
+            if let Some(coming) = game.coming.as_ref().filter(|coming| game.is_awaited() || coming.moving()) {
+                // How far it has got at the end of the row, and under the name.
+                let state = if coming.moving() { coming.percent() } else { coming.verb().to_string() };
+                let right = LEFT + 58.0 + room;
+                room -= canvas.text_mid_right(right, y + ROW / 2.0, Face::Small, ink.alpha(0.72), &state) + 16.0;
+                if coming.moving() {
+                    lower = 8.0;
+                    let track = Rect::new(LEFT + 58.0, y + 41.0, room, 4.0);
+                    let inks = [Color::WHITE.alpha(0.20), palette.light].map(|colour| colour.mix(if colour.a < 0.5 { Color::BLACK.alpha(0.16) } else { palette.base.mix(Color::BLACK, 0.35) }, on));
+                    canvas.round_rect(track, 2.0, inks[0]);
+                    canvas.round_rect(Rect { w: (track.w * coming.bar()).max(4.0), ..track }, 2.0, inks[1]);
+                }
+            }
             let name = canvas.fit(Face::Body, &game.name, room);
-            canvas.text(LEFT + 58.0, y + 14.0, Face::Body, ink.alpha(0.82 + 0.18 * on), &name);
+            canvas.text(LEFT + 58.0, y + lower, Face::Body, ink.alpha(0.82 + 0.18 * on), &name);
         }
     });
     canvas.opacity = outer;

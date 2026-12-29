@@ -70,6 +70,17 @@ fn filter_index(filter: Filter) -> usize {
     Filter::ALL.iter().position(|&f| f == filter).unwrap_or(0)
 }
 
+/// The library that is showing, and the place of the game chosen in it.
+pub fn showing(state: &State) -> Option<(Filter, usize)> {
+    let filter = state.open?;
+    Some((filter, state.game_cursors[filter_index(filter)]))
+}
+
+/// The game chosen in each library, and how far along the one showing it is.
+pub fn cursors(state: &mut State) -> (&mut [usize], Option<(usize, &mut Smooth)>) {
+    (&mut state.game_cursors, state.open.map(|filter| (filter_index(filter), &mut state.pos)))
+}
+
 enum Does {
     Act(Action),
     Open(Filter),
@@ -646,11 +657,13 @@ fn footer(canvas: &mut Canvas, model: &Model, left: f32, right: f32) {
         || games && state.open.is_some_and(|f| !model.games_in(f).is_empty());
     // On the disc in the drive, Y puts it out.
     let on_disc = !games && entries(model, state.vane).get(state.cursors[state.vane]).is_some_and(|entry| entry.game.is_some());
-    hint(canvas, left + 28.0, 622.0, "Y", 0xe0a40c, if on_disc { "Eject" } else { "Details" }, on_game || on_disc);
+    // One that is not here yet can only be looked at.
+    let awaited = theme::chosen(model).is_some_and(|at| model.games[at].is_awaited());
+    hint(canvas, left + 28.0, 622.0, "Y", 0xe0a40c, if on_disc { "Eject" } else { "Details" }, on_game && !awaited || on_disc);
     hint(canvas, left + 28.0, 654.0, "X", 0x1464c8, "Favourite", on_game);
     let back = games || state.cursors[state.vane] > 0 || state.vane != HOME;
     hint_right(canvas, right - 30.0, 622.0, "B", 0xc8321e, "Back", back);
-    hint_right(canvas, right - 30.0, 654.0, "A", 0x5ba313, if games { "Play" } else { "Select" }, true);
+    hint_right(canvas, right - 30.0, 654.0, "A", 0x5ba313, if awaited { "Details" } else if games { "Play" } else { "Select" }, true);
 }
 
 /// What the open blade says: its name over the panel's header, and what is on it.
@@ -712,7 +725,7 @@ fn content(canvas: &mut Canvas, art: &mut Art, model: &Model, vane: usize, at: f
         }
         let free = model.volumes.first().map_or(String::new(), |v| format!("{} GB", v.free >> 30));
         let score = model.profile.as_ref().map_or(String::new(), |p| p.gamerscore.to_string());
-        for (row, (label, value)) in [("Games", model.games.len().to_string()), ("Gamerscore", score), ("Free space", free)].into_iter().enumerate() {
+        for (row, (label, value)) in [("Games", model.games.iter().filter(|game| !game.is_awaited()).count().to_string()), ("Gamerscore", score), ("Free space", free)].into_iter().enumerate() {
             let y = card.y + 34.0 + row as f32 * 31.0;
             canvas.sized(1.1, |canvas| {
                 canvas.text(card.x + 105.0, y, Face::Body, ink, label);
@@ -793,6 +806,11 @@ fn showcase(canvas: &mut Canvas, art: &mut Art, model: &Model, filter: Filter, g
     let cursor = model.blades.game_cursors[filter_index(filter)].min(games.len() - 1);
     let name = canvas.fit(Face::Title, &model.games[games[cursor]].name, 1100.0);
     canvas.text_center(WIDTH / 2.0, 578.0, Face::Title, Color::WHITE, &name);
+    let game = &model.games[games[cursor]];
+    if let Some(coming) = game.coming.as_ref().filter(|coming| game.is_awaited() || coming.moving()) {
+        theme::progress::caption(canvas, coming, WIDTH / 2.0 - 230.0, 640.0, 460.0, true, Color::WHITE.alpha(0.66));
+        return;
+    }
     canvas.text_center(WIDTH / 2.0, 634.0, Face::Small, Color::WHITE.alpha(0.66), &format!("{} of {}", cursor + 1, games.len()));
 }
 

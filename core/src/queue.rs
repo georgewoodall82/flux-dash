@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::archive::{Install, Kind, Title};
 use crate::homebrew::Package;
+use crate::store::{Standing, Wanted};
 
 /// The file, in the dashboard's folder.
 pub const FILE: &str = "download-queue.txt";
@@ -29,6 +30,11 @@ pub struct Waiting {
 }
 
 impl Waiting {
+    /// It, as one of all the downloads.
+    pub fn wanted(&self, standing: Standing) -> Wanted<'_> {
+        Wanted { title: &self.title, root: &self.root, install: self.install.as_ref(), standing }
+    }
+
     fn line(&self) -> String {
         let title = &self.title;
         let flag = |on: bool| if on { "1" } else { "0" }.to_string();

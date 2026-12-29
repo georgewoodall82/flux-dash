@@ -63,6 +63,11 @@ pub trait Sink: Send + 'static {
     /// It has what it needs, and what is left of the file will not come.
     fn cut_short(&mut self) {}
 
+    /// The title id of what it takes, once that has come.
+    fn title(&self) -> Option<u32> {
+        None
+    }
+
     /// What it counts the microseconds it spends hashing in, if it does.
     fn hashing(&self) -> Option<Arc<AtomicU32>> {
         None
@@ -251,10 +256,15 @@ struct Told {
     had: AtomicU64,
     /// What the sink needs in all, or 0 while that is not known.
     needed: AtomicU64,
+    /// The title id, or 0 while that is not.
+    title: AtomicU32,
 }
 
 impl Told {
     fn take(&self, sink: &impl Sink) {
+        if let Some(id) = sink.title() {
+            self.title.store(id, Ordering::Relaxed);
+        }
         if let Some((had, needed)) = sink.needs() {
             self.had.store(had, Ordering::Relaxed);
             self.needed.store(needed, Ordering::Relaxed);
@@ -426,8 +436,12 @@ pub fn run<S: Sink>(intake: Intake, sink: S, mark: Option<Mark>, journal: Journa
         },
         &mut {
             let (mut last, mut when) = (None, Instant::now());
-            let (used, whole) = (&used, &whole);
+            let (used, whole, told, mut titled) = (&used, &whole, &told, false);
             move |have| {
+                let title = told.title.load(Ordering::Relaxed);
+                if title != 0 && !std::mem::replace(&mut titled, true) {
+                    let _ = send.send(Progress::Title(title));
+                }
                 // It can go back, when part of a chunk has to be fetched again.
                 if last.is_some() && (last == Some(have) || when.elapsed() < TELL) {
                     return true;

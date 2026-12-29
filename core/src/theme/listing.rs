@@ -70,11 +70,24 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize], 
             let picture = Rect::new(row.x + 4.0, row.y + 4.0, 62.0, 62.0);
             canvas.rect(picture.inset(-1.0), Color::BLACK.alpha(0.5));
             theme::tile(canvas, art, index, game, picture);
-            let room = row.w - 82.0 - 104.0;
+            let room = row.w - 82.0 - if game.coming.is_some() { 190.0 } else { 104.0 };
             let developer = store_id(game).map(|id| art.details.get(id).developer).filter(|d| !d.is_empty()).unwrap_or_else(|| game.volume.clone());
             let name = canvas.fit(Face::Body, &game.name, room);
             canvas.text_shadowed(row.x + 78.0, row.y + 10.0, Face::Body, Color::WHITE, &name);
             let developer = canvas.fit(Face::Body, &developer, room);
+            if let Some(coming) = game.coming.as_ref().filter(|coming| game.is_awaited() || coming.moving()) {
+                // How far it has got, in place of who made it and what it is.
+                let right = row.right() - 12.0;
+                let short = coming.short();
+                let wide = canvas.measure(Face::Small, &short);
+                let ink = if coming.moving() { Color::WHITE } else { theme::progress::ink(canvas, coming) };
+                canvas.text_shadowed(right - wide, row.y + 14.0, Face::Small, ink, &short);
+                theme::progress::bar(canvas, Rect::new(row.x + 78.0, row.y + 45.0, right - row.x - 78.0, 10.0), coming);
+                if model.config.is_favourite(&game.key()) {
+                    canvas.icon(Icon::Star, right - wide - 16.0, row.y + 24.0, 20.0, Color::rgb(0xffd23c));
+                }
+                continue;
+            }
             canvas.text_shadowed(row.x + 78.0, row.y + 36.0, Face::Body, Color::WHITE.alpha(0.92), &developer);
             let label = tag(game.category);
             let width = canvas.measure(Face::Small, label) + 22.0;
@@ -114,6 +127,13 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize], 
         }
     }
     let mut y = frame.bottom() + 12.0;
+    if let Some(coming) = game.coming.as_ref().filter(|coming| game.is_awaited() || coming.moving()) {
+        let words = canvas.fit(Face::Small, &coming.line(), side.w);
+        canvas.text_shadowed(side.x, y, Face::Small, theme::progress::ink(canvas, coming), &words);
+        y += 28.0;
+        rule(canvas, side.x, y - 4.0, side.w, 0.8);
+        y += 4.0;
+    }
     let line = canvas.assets.line_height(Face::Small) + 3.0;
     let room = ((side.bottom() - 8.0 - y) / line).floor().max(0.0) as usize;
     let words = match game.disc_count() {

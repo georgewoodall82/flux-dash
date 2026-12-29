@@ -150,7 +150,8 @@ pub struct Title {
     pub item: Cow<'static, str>,
     /// The bytes it weighs.
     pub size: u64,
-    /// The game an add-on is for, if the file's name says.
+    /// The title id of the game, or of the one an add-on is for, if it is
+    /// known. It is as good as its name was matched, until the download says.
     pub game: Option<u32>,
     /// What the homebrew store says of it, when it is one of its packages
     /// and not the Archive's.
@@ -334,10 +335,10 @@ fn sort_key(name: &str) -> impl Iterator<Item = char> + '_ {
 fn titles(list: &'static str) -> Vec<Title> {
     let mut found = Vec::with_capacity(list.lines().count());
     found.extend(list.lines().filter_map(|line| {
-        let mut fields = line.splitn(3, '\t');
-        let (item, size, file) = (fields.next()?, fields.next()?.parse().ok()?, fields.next()?);
+        let mut fields = line.splitn(4, '\t');
+        let (item, size, id, file) = (fields.next()?, fields.next()?.parse().ok()?, fields.next()?, fields.next()?);
         let (name, kind, game) = if item.starts_with(DIGITAL) { describe(file)? } else { describe_image(file)? };
-        Some(Title { file: file.into(), name: kept(file, name), kind, item: item.into(), size, game, brew: None })
+        Some(Title { file: file.into(), name: kept(file, name), kind, item: item.into(), size, game: game.or(u32::from_str_radix(id, 16).ok()), brew: None })
     }));
     found.sort_unstable_by(|a, b| sort_key(&a.name).cmp(sort_key(&b.name)).then_with(|| a.file.cmp(&b.file)));
     found
@@ -514,6 +515,8 @@ pub enum Progress {
     /// What downloads being unpacked, or converted, as it does: `done` is how
     /// far into the download that has got, of `total` bytes.
     Alongside { unpacking: bool, done: u64, total: u64 },
+    /// The title id of what is coming, now that some of it is here to say.
+    Title(u32),
     /// Something to say of the install.
     Note(&'static str),
     /// Where the file was put, or why it was not. A download that stopped
@@ -567,6 +570,14 @@ fn path_in_content(name: &str) -> Option<PathBuf> {
     };
     let rest = &parts[from..];
     (rest.len() >= 3).then(|| rest.iter().collect())
+}
+
+/// The title id in the path of a zip's entry. Indie games are all under one,
+/// which is none of theirs.
+fn title_in(name: &str) -> Option<u32> {
+    let path = path_in_content(name)?;
+    let id = u32::from_str_radix(path.iter().next()?.to_str()?, 16).ok()?;
+    (id != 0 && id != crate::formats::INDIE_TITLE).then_some(id)
 }
 
 /// Where a package goes, by what its own header says: the title and the kind
@@ -836,7 +847,10 @@ fn attempt(origin: &str, title: &Title, root: &Path, extract: bool, install: &In
         until = entries.get(disc + 1).map_or(end, |next| next.offset);
         entries = vec![entries.swap_remove(disc)];
     }
-    let names = entries.iter().map(|entry| entry.name.clone()).collect();
+    let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+    if let Some(id) = names.iter().find_map(|name| title_in(name)) {
+        let _ = send.send(Progress::Title(id));
+    }
     let intake = Intake { urls: &urls, credentials, total: title.size, until, entries, way, connections: &places[..places.len().min(2)], writer: places.get(2).copied(), unpacking: !image || install.adds || extract, stop };
 
     if !image {
@@ -905,12 +919,12 @@ pub fn start(title: Title, root: PathBuf, extract: bool, install: Option<Install
 mod tests {
     use super::*;
 
-    const LIST: &str = "digital_part1\t48048592\t$1 Zombie Game, The (World) (XBLIG).zip
-digital_part1\t351476363\t'Splosion Man (World) (XBLA).zip
-digital_part6\t287829\tAngry Panda Gold (World) (444D07FF) (Addon).zip
-digital_part2\t900\tBad Wolf (World) (Alt 2) (XBLA).zip
-digital_part2\t5\t__ia_thumb.jpg
-digital_part7\t70\tZeta Update (World) (Title Update).zip
+    const LIST: &str = "digital_part1\t48048592\t\t$1 Zombie Game, The (World) (XBLIG).zip
+digital_part1\t351476363\t\t'Splosion Man (World) (XBLA).zip
+digital_part6\t287829\t\tAngry Panda Gold (World) (444D07FF) (Addon).zip
+digital_part2\t900\t\tBad Wolf (World) (Alt 2) (XBLA).zip
+digital_part2\t5\t\t__ia_thumb.jpg
+digital_part7\t70\t\tZeta Update (World) (Title Update).zip
 ";
 
     #[test]
@@ -942,11 +956,12 @@ digital_part7\t70\tZeta Update (World) (Title Update).zip
 
     #[test]
     fn a_disc_is_named_for_its_release() {
-        let list = titles("a_part1\t7\tAlone - The Dark, The (USA, Europe) (En,Fr,De) (Disc 2) (Rev 1).zip\nl\t9\tLeft 4 Dead 2 (World) (En,Ja,Zh-Hant).zip\nl\t9\tLeft 4 Dead 2 (World) (En,Ja,Zh-Hant)\n");
+        let list = titles("a_part1\t7\t\tAlone - The Dark, The (USA, Europe) (En,Fr,De) (Disc 2) (Rev 1).zip\nl\t9\t45410830\tLeft 4 Dead 2 (World) (En,Ja,Zh-Hant).zip\nl\t9\t45410830\tLeft 4 Dead 2 (World) (En,Ja,Zh-Hant)\n");
         let names: Vec<_> = list.iter().map(|t| (t.name.as_ref(), t.plain_name())).collect();
         assert_eq!(names, [("Left 4 Dead 2 (World)", "Left 4 Dead 2".to_string()), ("The Alone - The Dark (USA, Europe, Disc 2, Rev 1)", "The Alone - The Dark (Disc 2)".to_string())]);
         assert!(list.iter().all(|t| t.kind == Kind::Image && Section::Discs.holds(t.kind) && Section::All.holds(t.kind)));
         assert_eq!(list[1].item, "a_part1");
+        assert_eq!((list[0].game, list[1].game), (Some(0x4541_0830), None));
         // A folder takes more on the way than a package does.
         let (package, folder) = (list[1].space(false), list[1].space(true));
         assert!(package.peak > 8_800_000_000 && package.installed == 8_800_000_000);

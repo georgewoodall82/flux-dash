@@ -9,6 +9,7 @@ pub mod avatar;
 pub mod canvas;
 pub mod case_art;
 pub mod card_art;
+pub mod coming;
 pub mod config;
 pub mod covers;
 pub mod details;

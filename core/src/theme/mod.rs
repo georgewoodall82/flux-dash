@@ -7,9 +7,11 @@ pub mod page;
 pub mod shelf;
 pub mod blades;
 pub mod prism;
+pub mod progress;
 pub mod store;
 
 use crate::keyboard;
+use crate::anim::Smooth;
 use crate::app::{Action, MenuKind, Naming, Typing, HEIGHT, Model, Overlay, WIDTH};
 use crate::art::{Art, Picture};
 use crate::assets::{Face, Icon};
@@ -237,6 +239,7 @@ fn spine(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, side: Re
             spine_name(canvas, game, paper, turned);
         }
     }
+    progress::on_spine(canvas, game, paper);
 }
 
 /// `game`'s name down a spine that has no picture, `turned` being how much of
@@ -320,6 +323,11 @@ pub fn tile(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect:
 }
 
 fn draw_cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, named: bool) {
+    draw_picture(canvas, art, index, game, rect, named);
+    progress::on_cover(canvas, game, rect, 0.0);
+}
+
+fn draw_picture(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: Rect, named: bool) {
     // The pixels of screen the rectangle takes, so that no more of a picture
     // is squeezed into them than looks smooth.
     let turned = canvas.card.map_or(1.0, |card| card.yaw.cos().abs());
@@ -341,7 +349,9 @@ fn draw_cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rec
 
     blank(canvas, game, rect);
     // In the middle of what the band leaves, unless the name goes underneath.
-    let (middle, share) = if named { (0.44, 0.56) } else { (0.57, 0.78) };
+    // Above how far it has got, where it is still being downloaded.
+    let lift = if game.is_awaited() { 0.10 } else { 0.0 };
+    let (middle, share) = if named { (0.44 - lift * 0.5, 0.56) } else { (0.57, 0.78) };
     match picture {
         // A small square picture, as packages carry.
         Some(picture) => {
@@ -363,7 +373,7 @@ fn draw_cover(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rec
     let face = Face::Heading;
     let lines = wrap(canvas, face, &game.name, rect.w * 0.90, 3);
     let line_height = canvas.assets.line_height(face) * canvas.text_scale * 0.9;
-    let mut y = rect.y + rect.h * 0.82 - line_height * lines.len() as f32 / 2.0;
+    let mut y = rect.y + rect.h * (0.82 - lift) - line_height * lines.len() as f32 / 2.0;
     for line in &lines {
         canvas.text_center(rect.cx(), y, face, Color::rgb(0x2c333a), line);
         y += line_height;
@@ -580,12 +590,49 @@ pub fn size_text(bytes: u64) -> String {
     if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
 }
 
+fn showing(model: &Model) -> Option<(crate::app::Filter, usize)> {
+    match model.config.theme {
+        ThemeKind::Nxe => nxe::showing(&model.nxe),
+        ThemeKind::Coverflow => coverflow::showing(&model.flow),
+        ThemeKind::Blades => blades::showing(&model.blades),
+        ThemeKind::Prism => prism::showing(&model.prism),
+    }
+}
+
+/// The games of the library that is showing, or none.
+pub fn library(model: &Model) -> Vec<usize> {
+    showing(model).map(|(filter, _)| model.games_in(filter)).unwrap_or_default()
+}
+
+/// The game chosen in the library that is showing, if one is.
+pub fn chosen(model: &Model) -> Option<usize> {
+    let (filter, at) = showing(model)?;
+    let games = model.games_in(filter);
+    games.get(at.min(games.len().saturating_sub(1))).copied()
+}
+
+/// The game chosen in each library under the theme in use, in the order of
+/// [`Filter::ALL`], and of the library that is showing how far along it is.
+pub fn cursors(model: &mut Model) -> (&mut [usize], Option<(usize, &mut Smooth)>) {
+    match model.config.theme {
+        ThemeKind::Nxe => nxe::cursors(&mut model.nxe),
+        ThemeKind::Coverflow => coverflow::cursors(&mut model.flow),
+        ThemeKind::Blades => blades::cursors(&mut model.blades),
+        ThemeKind::Prism => prism::cursors(&mut model.prism),
+    }
+}
+
+/// "1:05", "1:02:03".
+pub fn clock(seconds: u32) -> String {
+    if seconds >= 3600 { format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60) } else { format!("{}:{:02}", seconds / 60, seconds % 60) }
+}
+
 fn dim(canvas: &mut Canvas) {
     canvas.rect(Rect::new(0.0, 0.0, WIDTH, HEIGHT), Color::BLACK.alpha(0.55));
 }
 
 /// The colours in use: those of the accent chosen, or the theme's own.
-fn colours(model: &Model) -> Palette {
+pub fn colours(model: &Model) -> Palette {
     match model.config.theme {
         ThemeKind::Prism => prism::colours(model),
         theme => palette(theme, model.config.accent),
