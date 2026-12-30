@@ -34,10 +34,10 @@ Written from scratch in Rust.
   new, and with your yes downloads it, checks it, installs it and restarts.
 
 <p align="center">
-  <img src="docs/images/prism-list.png" width="49%" alt="Prism's list">
+  <img src="docs/images/coverflow.png" width="49%" alt="The Coverflow theme">
   <img src="docs/images/game-page.png" width="49%" alt="A game's page">
   <img src="docs/images/blades.png" width="49%" alt="The Blades theme">
-  <img src="docs/images/nxe-games.png" width="49%" alt="The NXE theme">
+  <img src="docs/images/nxe-home.png" width="49%" alt="The NXE theme's home">
 </p>
 
 ## Install
