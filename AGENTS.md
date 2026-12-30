@@ -181,6 +181,14 @@ the CPU driver.
   network). The ids were matched by name against XboxUnity and Microsoft's store,
   so a game's art can be fetched before any of it is here: about 1370 of 1870
   disc names, 600 of 720 arcade ones and nearly all indie ones have one.
+- `core/assets/updates.bin` is the Archive's title updates: the item
+  `microsoft_xbox360_title-updates` and the updates in the digital parts, each
+  with the title ids it may be for. `python3 tools/gen_updates.py <folder>`
+  makes it (run after `gen_games.py`); put a wrong or missing id right in
+  `tools/update_ids.tsv`. It is kept out of the store: only a game's update
+  list offers them. No one has seen inside these zips but through the user's
+  console: an STFS package of content type `000B0000` is expected, its title id
+  is checked, and anything else in the zip is left.
 - A download says its real id as soon as it can (`Progress::Title`): from the
   paths in a digital zip, or from `default.xex` once a disc's tables are read.
   That corrects a wrong one, and the cover and details are fetched anew.

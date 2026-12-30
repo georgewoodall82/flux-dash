@@ -174,8 +174,11 @@ own folder or package after asking, and refuses one it cannot tell apart from
 other things.
 
 **Title updates:** the page lists the updates already on the console and those
-XboxUnity has for your edition of the game, with a progress bar while one
-downloads. "Download to" at the top of the list picks the drive they wait on:
+that can be had, from XboxUnity and the Internet Archive in one list, newest
+first, with a progress bar while one downloads; A on it stops it. Where XboxUnity has a version
+for your edition of the game, the Archive's of that version are left out. The
+Archive's say which region and languages each is for and need you to be signed
+in (Start in the Marketplace). One of theirs that turns out to be for another release of the game is not kept. "Download to" at the top of the list picks the drive they wait on:
 the hard drive unless you choose otherwise, so that taking one into use does
 not mean copying it from another drive. They wait in a `TitleUpdates` folder on
 that drive, or beside the dashboard; choosing one moves it to where the console

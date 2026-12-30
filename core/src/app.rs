@@ -4,6 +4,8 @@ use std::collections::{HashSet, HashMap};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -172,6 +174,9 @@ pub enum Action {
     StepUpdateDrive(isize),
     /// Downloads the update at this position among those offered.
     GetUpdate(usize),
+    /// One of the Internet Archive's, by its place among them.
+    GetArchiveUpdate(usize),
+    StopUpdate,
     Hide(usize),
     Unhide(String),
     Delete(usize),
@@ -243,6 +248,8 @@ pub struct TitleUpdates {
     pub media_id: Option<u32>,
     pub held: Vec<Held>,
     pub offered: Option<Result<Vec<Offer>, String>>,
+    /// The Internet Archive's.
+    pub archived: Vec<Offer>,
 }
 
 /// The update being downloaded.
@@ -252,6 +259,8 @@ pub struct Download {
     /// Bytes arrived, and how many there will be if that is known.
     pub got: u64,
     pub size: u64,
+    /// Set to stop it.
+    pub stop: Arc<AtomicBool>,
 }
 
 impl Download {
@@ -273,6 +282,32 @@ impl TitleUpdates {
             return (new, false);
         }
         (new.into_iter().filter(|(_, offer)| Some(offer.media_id) == self.media_id).collect(), true)
+    }
+
+    /// Those that can be had from XboxUnity and the Archive together, the
+    /// newest first: each with its place in its own source's list. Where
+    /// XboxUnity has a version for this pressing of the game, the Archive's of
+    /// that version are left out, and so are those that name another pressing
+    /// once any names this one.
+    pub fn choices(&self) -> Vec<(usize, &Offer)> {
+        let ours = |offer: &Offer| self.media_id == Some(offer.media_id);
+        let offered = self.offered.as_ref().and_then(|offered| offered.as_ref().ok()).map_or(&[][..], Vec::as_slice);
+        let fits = offered.iter().chain(&self.archived).any(ours);
+        let had = |offer: &Offer| offered.iter().any(|unity| unity.version == offer.version && (unity.media_id == offer.media_id || ours(unity) && offer.media_id == 0));
+        let mut found = self.to_get().0;
+        for (at, offer) in self.archived.iter().enumerate() {
+            let left = had(offer)
+                || fits && offer.media_id != 0 && !ours(offer)
+                || self.held.iter().any(|held| held.name == offer.name)
+                // The same one, from the other of the Archive's collections.
+                || found.iter().any(|(_, other)| other.name == offer.name && other.media_id == offer.media_id);
+            if !left {
+                found.push((at, offer));
+            }
+        }
+        // Stable, so each source keeps its own order within these.
+        found.sort_by_key(|(_, offer)| (std::cmp::Reverse(offer.version), !ours(offer), offer.item.is_some()));
+        found
     }
 }
 
@@ -528,7 +563,11 @@ impl Model {
         let Some(updates) = &self.updates else {
             return vec![item(Icon::Info, "No updates", "", Action::Back)];
         };
-        let size = |bytes: u64| if bytes < 1 << 20 { format!("{} KB", bytes.div_ceil(1 << 10)) } else { format!("{:.1} MB", bytes as f32 / (1 << 20) as f32) };
+        let size = |bytes: u64| match bytes {
+            0..0x10_0000 => format!("{} KB", bytes.div_ceil(1 << 10)),
+            0x10_0000..0x4000_0000 => format!("{:.1} MB", bytes as f32 / (1 << 20) as f32),
+            _ => format!("{:.2} GB", bytes as f32 / (1 << 30) as f32),
+        };
         let none = !updates.held.iter().any(|held| held.in_use);
         let mut items = vec![
             item(Icon::Hdd, "Download to", self.update_drive(), Action::StepUpdateDrive(1)),
@@ -540,24 +579,29 @@ impl Model {
         }));
         if let Some(download) = self.download.as_ref().filter(|d| d.title_id == updates.places.title_id) {
             let fraction = download.fraction();
-            let value = format!("{}% · {} of {}", (fraction * 100.0) as u32, size(download.got), size(download.size));
-            let mut line = item(Icon::Clock, &format!("Downloading {}", download.name), value, Action::Nothing);
+            let value = format!("{}% · {} of {} · A stops", (fraction * 100.0) as u32, size(download.got), size(download.size));
+            let mut line = item(Icon::Clock, &format!("Downloading {}", download.name), value, Action::StopUpdate);
             line.progress = Some(fraction);
             items.push(line);
             return items;
         }
-        let (offers, fits) = updates.to_get();
+        let (unity, fits) = updates.to_get();
+        let choices = updates.choices();
         // Editions that match none of XboxUnity's: say which each is for.
-        if !fits && !offers.is_empty() {
+        if !fits && !unity.is_empty() && !choices.iter().any(|(_, offer)| updates.media_id == Some(offer.media_id)) {
             items.push(item(Icon::Info, "None is listed for this copy of the game", "", Action::Nothing));
         }
-        items.extend(offers.iter().map(|&(n, offer)| {
-            item(Icon::Refresh, &offered_name(offer, fits), format!("Download {}", size(offer.size)), Action::GetUpdate(n))
+        items.extend(choices.iter().map(|&(n, offer)| {
+            if offer.item.is_none() {
+                return item(Icon::Refresh, &offered_name(offer, fits), format!("Download {}", size(offer.size)), Action::GetUpdate(n));
+            }
+            let value = if self.store.account.is_some() { format!("Download {}", size(offer.size)) } else { format!("{} · sign in first", size(offer.size)) };
+            item(Icon::Refresh, &offer.name, value, Action::GetArchiveUpdate(n))
         }));
         let said = match &updates.offered {
             None => Some("Asking XboxUnity…"),
             Some(Err(_)) => Some("XboxUnity did not answer"),
-            Some(Ok(list)) if list.is_empty() => Some("XboxUnity has none for this game"),
+            Some(Ok(list)) if list.is_empty() && updates.archived.is_empty() => Some("There are none for this game"),
             Some(Ok(_)) => None,
         };
         items.extend(said.map(|said| item(Icon::Info, said, "", Action::Nothing)));
@@ -684,6 +728,7 @@ pub struct App<P: Platform> {
     asking: Option<Receiver<updates::Answer>>,
     ftp: Option<ftp::Server>,
     fetching_update: Option<Receiver<updates::Answer>>,
+    archive_update: Option<Receiver<archive::Progress>>,
     /// What is being downloaded may have changed: the library is to show it.
     coming_stale: bool,
     /// Downloads that are done, being looked at for the games they brought.
@@ -792,7 +837,7 @@ impl<P: Platform> App<P> {
         crate::launchbox::prepare(platform.worker());
         let remote = Remote::watch(home.clone(), platform.worker());
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
-        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, tried_theirs: HashSet::new(), watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, coming_stale: true, landings: Vec::new(), resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false, memory_noted: None, remote, asked_for: None, remote_told: 0.0 };
+        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, tried_theirs: HashSet::new(), watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, archive_update: None, coming_stale: true, landings: Vec::new(), resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false, memory_noted: None, remote, asked_for: None, remote_told: 0.0 };
         app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
         app.rescan();
         app.resume_in = (app.model.store.restore(&home) > 0).then_some(RESUME_AFTER);
@@ -1948,7 +1993,8 @@ impl<P: Platform> App<P> {
         let known = self.model.updates.take().filter(|u| u.places.title_id == title_id).and_then(|u| u.offered).filter(Result::is_ok);
         self.asking = (known.is_none() && self.platform.online()).then(|| updates::ask(title_id, self.platform.worker())).flatten();
         let offered = known.or_else(|| self.asking.is_none().then(|| Err("no network".to_string())));
-        self.model.updates = Some(TitleUpdates { places, media_id, held, offered });
+        let archived = if self.platform.online() { updates::archived(title_id, &game.name) } else { Vec::new() };
+        self.model.updates = Some(TitleUpdates { places, media_id, held, offered, archived });
         self.model.overlays.push(Overlay::Menu { kind: MenuKind::Updates, selected: 1 });
     }
 
@@ -2042,13 +2088,61 @@ impl<P: Platform> App<P> {
         let Some(Ok(offered)) = &shown.offered else { return };
         let Some(mut offer) = offered.get(at).cloned() else { return };
         offer.name = offered_name(&offer, fits);
-        let download = Download { title_id: shown.places.title_id, name: offer.name.clone(), got: 0, size: offer.size };
+        let stop = Arc::new(AtomicBool::new(false));
+        let download = Download { title_id: shown.places.title_id, name: offer.name.clone(), got: 0, size: offer.size, stop: stop.clone() };
         // Its line, under those already here, is where to look.
         let line = HELD_LINE + shown.held.len();
-        self.fetching_update = updates::download(shown.places.clone(), offer, worker);
+        self.fetching_update = updates::download(shown.places.clone(), offer, stop, worker);
         if self.fetching_update.is_some() {
             self.model.download = Some(download);
             self.choose_line(line);
+        }
+    }
+
+    fn get_archive_update(&mut self, at: usize) {
+        if self.model.download.is_some() {
+            self.model.show("Another update is still downloading");
+            return;
+        }
+        let Some(account) = &self.model.store.account else {
+            self.model.show("Sign in to the Internet Archive first: open the Marketplace and press Start");
+            return;
+        };
+        let Some(shown) = &self.model.updates else { return };
+        let Some((offer, item)) = shown.archived.get(at).and_then(|offer| Some((offer, offer.item.clone()?))) else { return };
+        let title_id = shown.places.title_id;
+        let wanted = archive::Update { item, file: offer.file.clone(), size: offer.size, name: offer.name.clone(), title_id, into: shown.places.store.clone() };
+        let stop = Arc::new(AtomicBool::new(false));
+        let download = Download { title_id, name: offer.name.clone(), got: 0, size: offer.size, stop: stop.clone() };
+        let line = HELD_LINE + shown.held.len();
+        self.platform.note(&format!("title update {title_id:08X}: getting {} from the Archive", wanted.file));
+        self.archive_update = archive::start_update(wanted, account.credentials.clone(), download_places(&self.platform), stop);
+        if self.archive_update.is_some() {
+            self.model.download = Some(download);
+            self.choose_line(line);
+        }
+    }
+
+    /// The download of an update has ended: `got` is the file it left, or why
+    /// there is none.
+    fn update_arrived(&mut self, got: Result<String, String>) {
+        let Some(download) = self.model.download.take() else { return };
+        // The list may be another title's by now.
+        let shown = self.model.updates.as_mut().filter(|u| u.places.title_id == download.title_id);
+        if let Some(line) = shown.map(|shown| {
+            shown.held = updates::held(&shown.places);
+            let at = got.as_ref().ok().and_then(|file| shown.held.iter().position(|held| held.file == *file));
+            at.map_or(HELD_LINE - 1, |at| HELD_LINE + at)
+        }) {
+            self.choose_line(line);
+        }
+        match got {
+            Ok(_) => self.model.show(format!("Downloaded {}. Choose it to use it", download.name)),
+            Err(why) if why == archive::STOPPED => self.model.show("Stopped"),
+            Err(why) => {
+                self.platform.note(&format!("title update not downloaded: {why}"));
+                self.model.show(why);
+            }
         }
     }
 
@@ -2077,8 +2171,16 @@ impl<P: Platform> App<P> {
             if let Err(why) = &offered {
                 self.platform.note(&format!("title updates: {why}"));
             }
+            // What is chosen stays so as XboxUnity's come in around it.
+            let chosen = match self.model.overlays.last() {
+                Some(Overlay::Menu { kind: MenuKind::Updates, selected }) => self.model.menu_items(&MenuKind::Updates).into_iter().nth(*selected).map(|line| line.label),
+                _ => None,
+            };
             if let Some(shown) = &mut self.model.updates {
                 shown.offered = Some(offered);
+            }
+            if let Some(at) = chosen.and_then(|label| self.model.menu_items(&MenuKind::Updates).iter().position(|line| line.label == label)) {
+                self.choose_line(at);
             }
             changed = true;
         }
@@ -2107,6 +2209,22 @@ impl<P: Platform> App<P> {
             }
             changed = true;
         }
+        while let Some(progress) = self.archive_update.as_ref().and_then(|progress| progress.try_recv().ok()) {
+            match progress {
+                archive::Progress::Downloading { done, .. } | archive::Progress::Alongside { done, .. } => {
+                    changed = true;
+                    if let Some(download) = &mut self.model.download {
+                        download.got = done;
+                    }
+                }
+                archive::Progress::Finished(got) => {
+                    changed = true;
+                    self.archive_update = None;
+                    self.update_arrived(got.map(|path| path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned())));
+                }
+                _ => {}
+            }
+        }
         while let Some(answer) = self.fetching_update.as_ref().and_then(|answer| answer.try_recv().ok()) {
             changed = true;
             match answer {
@@ -2117,23 +2235,7 @@ impl<P: Platform> App<P> {
                 }
                 updates::Answer::Downloaded(got) => {
                     self.fetching_update = None;
-                    let Some(download) = self.model.download.take() else { continue };
-                    // The list may be another title's by now.
-                    let shown = self.model.updates.as_mut().filter(|u| u.places.title_id == download.title_id);
-                    if let Some(line) = shown.map(|shown| {
-                        shown.held = updates::held(&shown.places);
-                        let at = got.as_ref().ok().and_then(|file| shown.held.iter().position(|held| held.file == *file));
-                        at.map_or(HELD_LINE - 1, |at| HELD_LINE + at)
-                    }) {
-                        self.choose_line(line);
-                    }
-                    match got {
-                        Ok(_) => self.model.show(format!("Downloaded {}. Choose it to use it", download.name)),
-                        Err(why) => {
-                            self.platform.note(&format!("title update not downloaded: {why}"));
-                            self.model.show("The update could not be downloaded");
-                        }
-                    }
+                    self.update_arrived(got);
                 }
                 _ => {}
             }
@@ -2347,6 +2449,12 @@ impl<P: Platform> App<P> {
                 model.overlays.push(Overlay::Keyboard(naming));
             }
             Action::GetUpdate(at) => self.get_update(at),
+            Action::GetArchiveUpdate(at) => self.get_archive_update(at),
+            Action::StopUpdate => {
+                if let Some(download) = &self.model.download {
+                    download.stop.store(true, Ordering::Relaxed);
+                }
+            }
             Action::Nothing => {}
             Action::Files(dir) => {
                 model.overlays.retain(|o| !matches!(o, Overlay::Menu { .. }));
@@ -2938,5 +3046,30 @@ impl<P: Platform> App<P> {
     /// True while drives, pictures or files are still being worked on.
     pub fn is_busy(&self) -> bool {
         self.model.scanning.is_some() || self.art.is_loading() || self.choosing.is_some() || self.model.busy.is_some() || matches!(self.model.overlays.last(), Some(Overlay::Copy(_)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updates_from_both_sources_are_one_list() {
+        let offer = |name: &str, version, media_id, item: Option<&str>| Offer { file: name.into(), name: name.into(), version, media_id, size: 1, url: String::new(), item: item.map(Into::into) };
+        let archive = Some("title-updates");
+        let mut updates = TitleUpdates {
+            places: Places::new(&[], Path::new("hdd"), 7),
+            media_id: Some(0xAA),
+            held: Vec::new(),
+            offered: Some(Ok(vec![offer("Unity 3", 3, 0xAA, None), offer("Unity 1", 1, 0xAA, None), offer("Unity 3 of another", 3, 0xBB, None)])),
+            archived: vec![offer("Archive 4", 4, 0, archive), offer("Archive 3", 3, 0, archive), offer("Archive 2", 2, 0, archive), offer("Archive 2", 2, 0, Some("digital_part1")), offer("Archive 2 of another", 2, 0xBB, archive)],
+        };
+        let names = |updates: &TitleUpdates| updates.choices().iter().map(|(_, offer)| offer.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&updates), ["Archive 4", "Unity 3", "Archive 2", "Unity 1"]);
+        // Each keeps its place in its own source's list.
+        assert_eq!(updates.choices().iter().map(|&(at, _)| at).collect::<Vec<_>>(), [0, 0, 2, 1]);
+        // With nothing from XboxUnity, the Archive's are all there is.
+        updates.offered = None;
+        assert_eq!(names(&updates), ["Archive 4", "Archive 3", "Archive 2", "Archive 2 of another"]);
     }
 }

@@ -703,8 +703,28 @@ fn look(origin: &str, title: &Title, credentials: &Credentials, way: &Way, place
     Err(why)
 }
 
+/// The content type of a title update's package.
+const UPDATE_CONTENT: u32 = 0x000B_0000;
+/// An update is mostly a few megabytes, and may come while a game does: fewer
+/// connections, and much less held in memory.
+const UPDATE_WAY: Way = Way { plan: parallel::Plan { connections: 8, at_most: 16, window: 32, ..WAY.plan }, ..WAY };
+
+/// An update to be had from the Archive.
+#[derive(Clone, Debug)]
+pub struct Update {
+    /// The item and the zip in it, and what that weighs.
+    pub item: String,
+    pub file: String,
+    pub size: u64,
+    /// What it is called in the list of updates.
+    pub name: String,
+    pub title_id: u32,
+    /// The folder it waits in until it is taken into use.
+    pub into: PathBuf,
+}
+
 /// Takes the files of a zip that are content of the console's, and puts each
-/// in its place.
+/// in its place. Of an update's zip it takes the updates for one title.
 struct Files {
     root: PathBuf,
     temp: PathBuf,
@@ -715,11 +735,42 @@ struct Files {
     length: u64,
     /// Where the last one went.
     placed: Option<PathBuf>,
+    /// For an update: whose it has to be, what was taken, and why the last
+    /// that was not was left. `root` is then the folder they go in.
+    update: Option<u32>,
+    taken: Vec<String>,
+    left: Option<&'static str>,
 }
 
 impl Files {
     fn new(root: &Path, temp: PathBuf, names: Vec<String>) -> Files {
-        Files { root: root.to_path_buf(), temp, names, file: None, at: 0, length: 0, placed: None }
+        Files { root: root.to_path_buf(), temp, names, file: None, at: 0, length: 0, placed: None, update: None, taken: Vec::new(), left: None }
+    }
+
+    /// Puts the file just unpacked among the waiting updates, if it is one of
+    /// this title's.
+    fn take_update(&mut self, title_id: u32) -> io::Result<()> {
+        let name = self.names.get(self.at).map_or("", String::as_str);
+        let header = path_by_header(&self.temp, name);
+        // The header's path: the title, the kind of content and the file.
+        let parts: Vec<String> = header.iter().flatten().map(|part| part.to_string_lossy().into_owned()).collect();
+        match parts.as_slice() {
+            [title, kind, file] if *kind == format!("{UPDATE_CONTENT:08X}") => {
+                if *title != format!("{title_id:08X}") {
+                    self.left = Some("That update is for another release of the game");
+                } else {
+                    let to = self.root.join(file);
+                    if to.exists() {
+                        fs::remove_file(&to)?;
+                    }
+                    fs::rename(&self.temp, &to)?;
+                    self.taken.push(file.clone());
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        fs::remove_file(&self.temp)
     }
 
     /// Carries on from what [`Sink::save`] gave.
@@ -758,6 +809,9 @@ impl Sink for Files {
     fn end(&mut self) -> io::Result<()> {
         if let Some(file) = self.file.take() {
             file.into_inner().map_err(|error| error.into_error())?.sync_all()?;
+            if let Some(title_id) = self.update {
+                return self.take_update(title_id);
+            }
             let name = self.names.get(self.at).map_or("", String::as_str);
             self.placed = Some(place(&self.temp, name, &self.root).map_err(|why| io::Error::new(io::ErrorKind::InvalidData, why))?);
         }
@@ -860,6 +914,53 @@ fn attempt(origin: &str, title: &Title, root: &Path, extract: bool, install: &In
         let _ = send.send(Progress::Note(iso::RUN_ONCE));
     }
     Ok(installed.path)
+}
+
+/// Gets an update's zip and keeps the updates in it. Nothing is carried on from:
+/// they are small, and what is left of a failure would be in the way.
+fn update(origin: &str, wanted: &Update, credentials: &Credentials, way: Way, places: &[fn()], stop: &AtomicBool, send: &Sender<Progress>) -> Result<PathBuf, String> {
+    let title = Title { file: wanted.file.clone().into(), name: wanted.name.clone().into(), kind: Kind::Update, item: wanted.item.clone().into(), size: wanted.size, game: Some(wanted.title_id), brew: None };
+    let scratch = wanted.into.join("download");
+    let _ = fs::remove_dir_all(&scratch);
+    fs::create_dir_all(&scratch).map_err(intake::text)?;
+    let result = (|| {
+        let (urls, mut entries, end) = look(origin, &title, credentials, &way, places, stop)?;
+        entries.retain(|entry| !entry.is_dir());
+        entries.sort_by_key(|entry| entry.offset);
+        let names = entries.iter().map(|entry| entry.name.clone()).collect();
+        let mut files = Files::new(&wanted.into, scratch.join("unpacked"), names);
+        files.update = Some(wanted.title_id);
+        let intake = Intake { urls: &urls, credentials, total: title.size, until: end, entries, way, connections: &places[..places.len().min(2)], writer: places.get(2).copied(), unpacking: true, stop };
+        let journal = Journal::new(&scratch, &short_name(&title.file), title.size as u32);
+        let (files, _) = intake::run(intake, files, None, journal, send)?;
+        for file in &files.taken {
+            crate::updates::call(&wanted.into, file, &wanted.name).map_err(io_text)?;
+        }
+        match files.taken.first() {
+            Some(file) => Ok(wanted.into.join(file)),
+            None => Err(files.left.unwrap_or("What arrived is not a title update").to_string()),
+        }
+    })();
+    let _ = fs::remove_dir_all(&scratch);
+    if stop.load(Ordering::Relaxed) && result.is_err() {
+        return Err(STOPPED.to_string());
+    }
+    result
+}
+
+/// Downloads an update on a thread of its own, saying how it goes, as
+/// [`start`] does a game.
+pub fn start_update(wanted: Update, credentials: Credentials, places: [fn(); 3], stop: Arc<AtomicBool>) -> Option<Receiver<Progress>> {
+    let (send, progress) = mpsc::channel();
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            places[2]();
+            let result = update(&format!("https://{SITE}"), &wanted, &credentials, UPDATE_WAY, &places, &stop, &send);
+            let _ = send.send(Progress::Finished(result));
+        })
+        .ok()?;
+    Some(progress)
 }
 
 /// Downloads `title` to `root`, a drive, on a thread of its own, saying how it
@@ -1199,6 +1300,35 @@ digital_part7\t70\t\tZeta Update (World) (Title Update).zip
             }
             assert_eq!(root.left(), 0);
         }
+    }
+
+    #[test]
+    fn an_update_keeps_only_this_titles_updates_and_names_them() {
+        let root = Root::new("update");
+        let into = root.0.join("TitleUpdates/4D5307E6");
+        let mut ours = package(0x4D53_07E6, 0x000B_0000);
+        ours.extend(noise(400_000));
+        let add_on = package(0x4D53_07E6, 0x0000_0002);
+        let zip = zip_files(&[("readme.txt", b"hello", false), ("Cache/TU_OURS", &ours, true), ("NOT_AN_UPDATE", &add_on, true)]);
+        let server = serve(zip.clone(), Manner::Good);
+        let wanted = |title_id| Update { item: "title-updates".into(), file: "Halo 3 (World) (v3).zip".into(), size: zip.len() as u64, name: "Title Update 3 · World".into(), title_id, into: into.clone() };
+        let get = |title_id, stop| update(&server.origin, &wanted(title_id), &Credentials::default(), SMALL, &[], &AtomicBool::new(stop), &mpsc::channel().0);
+        let files = || {
+            let mut files: Vec<_> = fs::read_dir(&into).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+            files.sort();
+            files
+        };
+        assert_eq!(get(0x4D53_07E6, false).unwrap(), into.join("TU_OURS"));
+        assert!(fs::read(into.join("TU_OURS")).unwrap() == ours);
+        // Nothing else is left, and it goes by the name it was offered under.
+        assert_eq!(files(), ["TU_OURS", "names.txt"]);
+        assert_eq!(fs::read_to_string(into.join("names.txt")).unwrap(), "TU_OURS=Title Update 3 · World");
+
+        let _ = fs::remove_dir_all(&into);
+        assert!(get(0x1111_1111, false).unwrap_err().contains("another release"));
+        assert!(files().is_empty());
+        assert_eq!(get(0x4D53_07E6, true).unwrap_err(), STOPPED);
+        assert!(files().is_empty());
     }
 
     #[test]

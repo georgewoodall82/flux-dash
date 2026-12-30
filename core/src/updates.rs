@@ -1,5 +1,6 @@
 //! Title updates: the ones on this console, which of them is in use, and more
-//! from XboxUnity.
+//! from XboxUnity and the Internet Archive. The Archive's list is baked in by
+//! `tools/gen_updates.py`, and `archive.rs` fetches from it.
 //!
 //! The console takes an update from one of two places, by how its file is
 //! named: `TU_…` from the hard drive's `Cache` folder, anything else from the
@@ -10,17 +11,17 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
 
 use crate::covers::objects;
 use crate::covers;
 use crate::http;
 use crate::library::read_start;
 
-/// The most an update may weigh, and how long it may take to arrive.
-const LIMIT: usize = 96 << 20;
-const PATIENCE: Duration = Duration::from_secs(600);
+/// The Archive's updates: of the item, the bytes, the title ids and the file.
+const ARCHIVE: &[u8] = include_bytes!("../assets/updates.bin");
 const LIST_LIMIT: usize = 1 << 20;
 /// The longest name a file on the console's drives can have.
 const NAME_LIMIT: usize = 42;
@@ -28,7 +29,7 @@ const NAME_LIMIT: usize = 42;
 /// pieces.
 const PIECE: usize = 256 << 10;
 
-/// An update XboxUnity has.
+/// An update that can be had.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
     pub file: String,
@@ -37,7 +38,11 @@ pub struct Offer {
     /// The pressing of the game it is for.
     pub media_id: u32,
     pub size: u64,
+    /// Where XboxUnity has it.
     pub url: String,
+    /// Which item of the Archive holds it, if it is one of the Archive's: then
+    /// `file` is the zip it is in.
+    pub item: Option<String>,
 }
 
 /// An update that is on the console.
@@ -216,6 +221,7 @@ pub fn offers(list: &str) -> Vec<Offer> {
                 media_id: field("mediaid").and_then(|v| u32::from_str_radix(v, 16).ok()).unwrap_or(0),
                 size: field("filesize").and_then(|v| v.parse().ok()).unwrap_or(0),
                 url: field("url")?.to_string(),
+                item: None,
             };
             (safe(&offer.file) && offer.url.starts_with("http://")).then_some(offer)
         })
@@ -224,20 +230,148 @@ pub fn offers(list: &str) -> Vec<Offer> {
     found
 }
 
-/// Saves an update that was offered among those waiting.
-fn keep(places: &Places, offer: &Offer, body: &[u8]) -> Result<(), String> {
-    let package = [b"CON ", b"LIVE", b"PIRS"].iter().any(|magic| body.starts_with(*magic));
-    if !package || (offer.size != 0 && body.len() as u64 != offer.size) {
-        return Err("what arrived is not the update".into());
+/// A game's name as the Archive's updates are matched by it.
+fn key(name: &str) -> String {
+    let parts = name.split(" - ").map(|part| [", The", ", A", ", An"].iter().find_map(|article| part.strip_suffix(article)).unwrap_or(part));
+    let words = parts.collect::<Vec<_>>().join(" ").to_lowercase().replace('&', " and ");
+    words
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !matches!(*word, "" | "the" | "a" | "an"))
+        .map(|word| match word {
+            "ii" => "2",
+            "iii" => "3",
+            "iv" => "4",
+            "v" => "5",
+            "vi" => "6",
+            word => word,
+        })
+        .collect()
+}
+
+/// What a file of the Archive's says it is: `Name (Europe) (Fr,De) (v3)
+/// (1B3DCDA5) (Title Update).zip`, or `Name - TU 3 (World) (Addon).zip`.
+struct Named {
+    game: String,
+    version: Option<String>,
+    media_id: u32,
+    /// Which release it is for: regions, languages and the like.
+    tags: Vec<String>,
+}
+
+fn read_name(file: &str) -> Named {
+    let mut base = file.strip_suffix(".zip").unwrap_or(file).trim();
+    let (mut version, mut media_id, mut tags) = (None, 0, Vec::new());
+    while let Some((start, tag)) = base.strip_suffix(')').and_then(|base| base.rsplit_once(" (")) {
+        base = start.trim_end();
+        if tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+            media_id = u32::from_str_radix(tag, 16).unwrap_or(0);
+        } else if let Some(number) = tag.strip_prefix('v').filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit())) {
+            version = Some(number.to_string());
+        } else if !(tag.starts_with("Title Update") || tag == "Addon") {
+            tags.push(if tag.starts_with("Alt") { tag.to_lowercase() } else { tag.to_string() });
+        }
     }
-    let fail = |error: io::Error| format!("it could not be saved: {error}");
+    tags.reverse();
+    if let Some((start, number)) = base.rsplit_once(" - TU ").filter(|(_, number)| number.bytes().all(|b| b.is_ascii_digit())) {
+        (base, version) = (start, Some(number.to_string()));
+    }
+    Named { game: base.replace("&amp;", "&"), version, media_id, tags }
+}
+
+/// The number a version starts with, to put the newest first.
+fn number(version: &str) -> u32 {
+    version.split(|c: char| !c.is_ascii_digit()).next().and_then(|digits| digits.parse().ok()).unwrap_or(0)
+}
+
+/// The updates in `list` for the game with `title_id`, the newest first. One the
+/// list has no title id for is for a game of its name.
+fn archived_in(list: &str, title_id: u32, game: &str) -> Vec<Offer> {
+    let id = format!("{title_id:08X}");
+    let game = key(game);
+    let mut found: Vec<Offer> = list
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(4, '\t');
+            let (item, size, ids, file) = (fields.next()?, fields.next()?.parse().ok()?, fields.next()?, fields.next()?);
+            if !(ids.split(',').any(|of| of == id) || ids.is_empty() && key(&read_name(file).game) == game) {
+                return None;
+            }
+            let named = read_name(file);
+            // What has no version is told apart by its own name.
+            let what = named.version.as_ref().map_or_else(|| named.game.clone(), |version| format!("Title Update {version}"));
+            let name = if named.tags.is_empty() { what } else { format!("{what} · {}", named.tags.join(", ")) };
+            let version = named.version.as_deref().map_or(0, number);
+            Some(Offer { file: file.to_string(), name, version, media_id: named.media_id, size, url: String::new(), item: Some(item.to_string()) })
+        })
+        .collect();
+    found.sort_by(|a, b| b.version.cmp(&a.version).then_with(|| a.name.cmp(&b.name)));
+    found
+}
+
+/// What the Archive has for a title.
+pub fn archived(title_id: u32, game: &str) -> Vec<Offer> {
+    let list = miniz_oxide::inflate::decompress_to_vec(ARCHIVE).ok().and_then(|list| String::from_utf8(list).ok());
+    archived_in(&list.unwrap_or_default(), title_id, game)
+}
+
+/// Keeps what an update in `store` is called.
+pub(crate) fn call(store: &Path, file: &str, name: &str) -> io::Result<()> {
+    let mut lines: Vec<String> = names(store).into_iter().filter(|(known, _)| known != file).map(|(known, name)| format!("{known}={name}")).collect();
+    lines.push(format!("{file}={name}"));
+    fs::write(store.join("names.txt"), lines.join("\n"))
+}
+
+/// What a download that was stopped says.
+pub use crate::archive::STOPPED;
+
+/// Saves an update as it comes among those waiting, telling `arrived` how much
+/// has. Straight to the drive: some weigh more than the console has memory.
+fn keep(places: &Places, offer: &Offer, body: &mut impl Read, stop: &AtomicBool, arrived: &mut dyn FnMut(u64)) -> Result<(), String> {
+    let fail = |error: io::Error| match error.kind() {
+        io::ErrorKind::StorageFull => "The drive is full".to_string(),
+        _ => format!("It could not be saved: {error}"),
+    };
     fs::create_dir_all(&places.store).map_err(fail)?;
     let part = places.store.join("download.part");
-    fs::write(&part, body).map_err(fail)?;
-    fs::rename(&part, places.store.join(&offer.file)).map_err(fail)?;
-    let mut lines: Vec<String> = names(&places.store).into_iter().filter(|(file, _)| *file != offer.file).map(|(file, name)| format!("{file}={name}")).collect();
-    lines.push(format!("{}={}", offer.file, offer.name));
-    fs::write(places.store.join("names.txt"), lines.join("\n")).map_err(fail)
+    let result = (|| {
+        let mut file = fs::File::create(&part).map_err(fail)?;
+        let mut piece = vec![0; PIECE];
+        let mut written = 0u64;
+        loop {
+            // Filled before it is written: the drives are slow at small pieces.
+            let mut have = 0;
+            while have < piece.len() {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(STOPPED.to_string());
+                }
+                let read = body.read(&mut piece[have..]).map_err(|error| format!("The download failed: {error}"))?;
+                if read == 0 {
+                    break;
+                }
+                have += read;
+                arrived(written + have as u64);
+            }
+            // A server's apology is no update: not to be saved for minutes.
+            if written == 0 && ![b"CON ", b"LIVE", b"PIRS"].iter().any(|magic| piece[..have].starts_with(*magic)) {
+                return Err("What arrived is not the update".to_string());
+            }
+            file.write_all(&piece[..have]).map_err(fail)?;
+            written += have as u64;
+            if have < piece.len() {
+                break;
+            }
+        }
+        if offer.size != 0 && written != offer.size {
+            return Err("The download stopped short".to_string());
+        }
+        file.sync_all().map_err(fail)?;
+        fs::rename(&part, places.store.join(&offer.file)).map_err(fail)?;
+        call(&places.store, &offer.file, &offer.name).map_err(fail)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(part);
+    }
+    result
 }
 
 #[derive(Debug)]
@@ -278,23 +412,22 @@ pub fn ask(title_id: u32, worker: fn()) -> Option<Receiver<Answer>> {
 }
 
 /// Downloads `offer`, on a thread of its own, saying as it goes how much has
-/// arrived.
-pub fn download(places: Places, offer: Offer, worker: fn()) -> Option<Receiver<Answer>> {
+/// arrived. Setting `stop` ends it.
+pub fn download(places: Places, offer: Offer, stop: Arc<AtomicBool>, worker: fn()) -> Option<Receiver<Answer>> {
     background(worker, move |send| {
         // Told of each hundredth, not of every packet.
         let step = (offer.size / 100).max(16 << 10);
         let mut told = 0;
-        let mut arrived = |bytes: usize| {
-            let bytes = bytes as u64;
+        let mut arrived = |bytes: u64| {
             if bytes >= told + step {
                 told = bytes;
                 let _ = send.send(Answer::Arrived(bytes));
             }
         };
-        let got = match http::get_reporting(&offer.url, LIMIT, PATIENCE, &mut arrived) {
-            Ok(answer) if answer.status == 200 => keep(&places, &offer, &answer.body).map(|()| offer.file.clone()),
-            Ok(answer) => Err(format!("status {}", answer.status)),
-            Err(error) => Err(error.to_string()),
+        let got = match http::open(&offer.url, &http::Credentials::default(), 0) {
+            Ok(mut body) if body.status == 200 => keep(&places, &offer, &mut body, &stop, &mut arrived).map(|()| offer.file.clone()),
+            Ok(body) => Err(format!("XboxUnity said {}", body.status)),
+            Err(error) => Err(format!("The download failed: {error}")),
         };
         Answer::Downloaded(got)
     })
@@ -339,15 +472,62 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_archives_updates_by_title_id_or_name() {
+        let list = "title-updates\t10\t545407F2\tGrand Theft Auto IV (USA) (v6).zip
+title-updates\t11\t545407F2,11111111\tGrand Theft Auto IV (Europe) (Fr,De) (v7) (1B3DCDA5) (Title Update).zip
+digital_part1\t12\t545407F2\tGrand Theft Auto IV - TU 8 (World) (Addon).zip
+digital_part3\t13\t545407F2\tGTA IV Extra (World) (Title Update).zip
+title-updates\t14\t\tKane &amp; Lynch, The (World) (v1) (Alt).zip
+title-updates\t15\t22222222\tAnother (World) (v2).zip";
+        let found = archived_in(list, 0x545407F2, "Grand Theft Auto IV");
+        let names: Vec<_> = found.iter().map(|offer| offer.name.as_str()).collect();
+        assert_eq!(names, ["Title Update 8 · World", "Title Update 7 · Europe, Fr,De", "Title Update 6 · USA", "GTA IV Extra · World"]);
+        assert_eq!((found[1].media_id, found[1].size, found[1].item.as_deref()), (0x1B3D_CDA5, 11, Some("title-updates")));
+        let by_name = archived_in(list, 0x33333333, "The Kane and Lynch");
+        assert_eq!(by_name.iter().map(|offer| offer.name.as_str()).collect::<Vec<_>>(), ["Title Update 1 · World, alt"]);
+        // The baked list reads, and has what both sources hold.
+        let halo = archived(0x4D5307E6, "Halo 3");
+        assert!(halo.iter().any(|offer| offer.item.as_deref() == Some("title-updates")), "{halo:?}");
+        let minecraft = archived(0x584111F7, "Minecraft - Xbox 360 Edition");
+        assert!(minecraft.iter().any(|offer| offer.item.as_deref().is_some_and(|item| item.starts_with("digital"))));
+        assert!(minecraft.len() > 10);
+    }
+
+    /// Some are over a gigabyte: they go to the drive as they come.
+    #[test]
+    fn keeps_an_update_too_big_to_hold_as_it_comes() {
+        let root = std::env::temp_dir().join(format!("flux-big-update-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let places = Places::new(&[root.join("TitleUpdates")], &root, 7);
+        let size = 100u64 << 20;
+        let offer = Offer { file: "tu00000001_00000000".into(), name: "Title Update 80".into(), version: 80, media_id: 0, size, url: String::new(), item: None };
+        let start = package(7);
+        let body = || (&start[..]).chain(io::repeat(1).take(size - start.len() as u64));
+        let mut last = 0;
+        keep(&places, &offer, &mut body(), &AtomicBool::new(false), &mut |bytes| last = bytes).unwrap();
+        assert_eq!((last, fs::metadata(places.store.join(&offer.file)).unwrap().len()), (size, size));
+        fs::remove_file(places.store.join(&offer.file)).unwrap();
+        // Stopped part way, it leaves nothing.
+        let stop = AtomicBool::new(false);
+        let why = keep(&places, &offer, &mut body(), &stop, &mut |bytes| stop.store(bytes > 1 << 20, Ordering::Relaxed)).unwrap_err();
+        assert_eq!(why, STOPPED);
+        assert!(!places.store.join(&offer.file).exists() && !places.store.join("download.part").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn choosing_moves_one_update_in_and_the_others_out_and_loses_none() {
         let root = std::env::temp_dir().join(format!("flux-updates-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let stores = [root.join("hdd/TitleUpdates"), root.join("home/TitleUpdates")];
         let places = Places::new(&stores, &root.join("hdd"), 7);
-        let offer = |file: &str, name: &str| Offer { file: file.into(), name: name.into(), version: 1, media_id: 0, size: 0x400, url: String::new() };
-        keep(&places, &offer("TU_ONE", "Update 1"), &package(7)).unwrap();
-        keep(&places, &offer("tu00000002_00000000", "Update 2"), &package(7)).unwrap();
-        assert!(keep(&places, &offer("TU_BAD", "Bad"), b"<html>").is_err());
+        let offer = |file: &str, name: &str| Offer { file: file.into(), name: name.into(), version: 1, media_id: 0, size: 0x400, url: String::new(), item: None };
+        let save = |offer: Offer, bytes: &[u8]| keep(&places, &offer, &mut &bytes[..], &AtomicBool::new(false), &mut |_| {});
+        save(offer("TU_ONE", "Update 1"), &package(7)).unwrap();
+        save(offer("tu00000002_00000000", "Update 2"), &package(7)).unwrap();
+        assert!(save(offer("TU_BAD", "Bad"), b"<html>").is_err());
+        assert_eq!(save(offer("TU_SHORT", "Short"), &package(7)[..0x200]).unwrap_err(), "The download stopped short");
+        assert!(!places.store.join("download.part").exists());
         // Another title's in the cache is none of this one's business.
         fs::create_dir_all(&places.cache).unwrap();
         fs::write(places.cache.join("TU_OTHER"), package(8)).unwrap();

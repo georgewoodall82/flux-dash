@@ -549,7 +549,7 @@ fn main() {
         preview.shot("page-updates");
         // `FLUX_PREVIEW_UPDATE` downloads the last offered and takes it into use.
         if std::env::var_os("FLUX_PREVIEW_UPDATE").is_some() {
-            let offers = preview.app.model.updates.as_ref().map_or(0, |updates| updates.to_get().0.len());
+            let offers = preview.app.model.updates.as_ref().and_then(|updates| updates.choices().iter().rposition(|(_, offer)| offer.item.is_none())).map_or(0, |at| at + 1);
             // The choice starts on "No update", with the offers under it.
             for _ in 0..offers {
                 preview.press(&[pad::DOWN]);
