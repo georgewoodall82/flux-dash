@@ -476,6 +476,9 @@ the CPU driver.
   from there. The chip draws each frame while the next is sent and prepared
   (`presenter.rs`), so a frame shows when the next is handed over: call
   `Sender::flush` before anything that stops the loop sending more.
+- The renderer puts pixel centers at .5 (`PA_SU_VTX_CNTL`). On whole numbers,
+  smoothing left samples of the first row and column outside everything drawn,
+  showing as a line along the top, and textures were sampled between texels.
 - The console cuts a quad list's quads from their first corner and Xenia Canary
   from their second. Flux finds out at startup (`quad_split` in `main.rs`), so
   that both draw right, and `boot.log` says which.
