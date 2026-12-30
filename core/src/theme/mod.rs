@@ -4,6 +4,7 @@ pub mod coverflow;
 pub mod nxe;
 pub mod listing;
 pub mod page;
+pub mod setup;
 pub mod shelf;
 pub mod blades;
 pub mod prism;

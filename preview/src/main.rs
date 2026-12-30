@@ -68,6 +68,19 @@ impl Platform for Host {
         std::env::var_os("FLUX_PREVIEW_USB").is_some()
     }
 
+    /// Setup is shown a console with Aurora as its dashboard and no Original
+    /// Xbox partition.
+    fn console_setup(&self) -> flux_core::setup::Console {
+        flux_core::setup::Console {
+            dash_launch: true,
+            own: Some(r"\Device\Harddisk0\Partition1\Homebrew\flux\flux.xex".into()),
+            ini_drives: vec![self.root.join("hdd")],
+            hard_drive: Some(self.root.join("hdd")),
+            compat: Some(self.root.join("hddx")),
+            format: Some(|| Err("the preview has no partition".into())),
+        }
+    }
+
     fn profile(&mut self) -> Option<Profile> {
         Some(Profile { name: "Player1".into(), gamerscore: 1250, picture: None })
     }
@@ -175,18 +188,43 @@ fn main() {
     let root = PathBuf::from(args.next().expect("library directory"));
     let out = PathBuf::from(args.next().expect("output directory"));
     std::fs::create_dir_all(&out).expect("output directory");
-    let _ = std::fs::remove_file(root.join("home").join("flux.ini"));
     std::fs::create_dir_all(root.join("home")).expect("home directory");
+    // The first-run setup is only pictured when asked for.
+    let setup = std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "setup");
     // Settings to start with, such as `boxes=flat`.
-    if let Some(settings) = std::env::var_os("FLUX_PREVIEW_INI") {
-        std::fs::write(root.join("home").join("flux.ini"), settings.into_encoded_bytes()).expect("settings");
-    }
+    let mut settings = if setup { String::new() } else { "setup=1\n".to_string() };
+    settings.push_str(&std::env::var("FLUX_PREVIEW_INI").unwrap_or_default());
+    std::fs::write(root.join("home").join("flux.ini"), settings).expect("settings");
 
     let hdd = root.join("hdd");
     let mut renderer = SoftwareRenderer::new();
     let app = App::new(Host { root, avatar: None }, &mut renderer);
     let size = NonZeroU32::new(WIDTH * HEIGHT).expect("pixels").get() as usize;
     let mut preview = Preview { app, renderer, list: DrawList::new(), pixels: vec![Rgba8::default(); size], out };
+
+    // `FLUX_PREVIEW_ONLY=setup` pictures the first-run setup. The jobs are not
+    // run: how they would look is filled in by hand.
+    if setup {
+        use flux_core::setup::{Kind, Stage, State, Task};
+        preview.shot("setup-welcome");
+        preview.press(&[pad::A]);
+        preview.shot("setup-dashboard");
+        preview.press(&[pad::LEFT, pad::A]);
+        preview.shot("setup-extras");
+        preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN]);
+        preview.shot("setup-extras-go");
+        for (name, stage, states) in [
+            ("setup-working", Stage::Working, [State::Done("From the next time the console starts"), State::Done("Ready"), State::Working(0.42), State::Waiting]),
+            ("setup-done", Stage::Done, [State::Done("From the next time the console starts"), State::Done("Ready"), State::Done("Original Xbox games can be played"), State::Done("Indie games can be played")]),
+        ] {
+            let shown = preview.app.model.setup.as_mut().expect("setup is up");
+            shown.stage = stage;
+            shown.since = 0.0;
+            shown.tasks = [Kind::Dashboard, Kind::Partition, Kind::Emulator, Kind::Indie].into_iter().zip(states).map(|(kind, state)| Task { kind, state }).collect();
+            preview.shot(name);
+        }
+        return;
+    }
 
     // `FLUX_PREVIEW_ONLY=disc`, with `FLUX_PREVIEW_DISC`, pictures what each
     // theme makes of the game in the drive.

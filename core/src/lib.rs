@@ -21,6 +21,7 @@ pub mod picker;
 pub mod pick;
 mod queue;
 pub mod remote;
+pub mod setup;
 pub mod shop;
 pub mod shopart;
 pub mod store;

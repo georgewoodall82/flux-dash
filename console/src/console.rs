@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use flux_core::formats;
+use flux_core::setup;
 use flux_core::sound::{Pcm, Sound};
 use flux_core::input::PadState;
 use flux_core::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Temperatures, Volume};
@@ -14,6 +15,7 @@ use xbox360_audio::{Clip, Output};
 use xbox360::sys::xam::{self, UserIndex, XnCaller};
 use xbox360::sys::xboxkrnl::{self, FirmwareRequest, Kthread};
 use xbox360::dashlaunch;
+use xbox360::raw_volume::RawVolume;
 use xbox360::xam::user::{self, SigninKind};
 
 use crate::avatar::Avatars;
@@ -92,6 +94,32 @@ const DRIVES: [(&str, &str); 5] = [
     ("Memory unit", r"\Device\Mu0\"),
 ];
 const DISC: &str = r"\Device\Cdrom0\";
+/// The hard drive's partition for the Original Xbox emulator.
+const COMPAT: &str = r"\Device\Harddisk0\SystemPartition\";
+
+/// That partition's device, past whatever is on it.
+struct Raw(RawVolume);
+
+impl setup::Sectors for Raw {
+    fn read(&mut self, at: u64, into: &mut [u8]) -> std::io::Result<()> {
+        self.0.read_at(at, into).map_err(|error| std::io::Error::other(format!("{error:?}")))
+    }
+
+    fn write(&mut self, at: u64, from: &[u8]) -> std::io::Result<()> {
+        self.0.write_at(at, from).map_err(|error| std::io::Error::other(format!("{error:?}")))
+    }
+}
+
+/// Makes the emulator's partition where there is none.
+fn format_compat() -> Result<(), String> {
+    let volume = RawVolume::open(COMPAT.trim_end_matches('\\').as_bytes()).map_err(|error| format!("this drive has no such partition ({error:?})"))?;
+    // Any number serves to tell one volume from another.
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |since| since.as_nanos() as u32);
+    let done = setup::format_partition(&mut Raw(volume), id);
+    BootLog::append().line(&format!("Original Xbox partition: {}", done.as_ref().map_or_else(Clone::clone, |()| "formatted".to_string())));
+    done
+}
+
 /// The console's own program for starting Indie games, which comes with the
 /// dashboard. The second name is the one DashLaunch reaches it by.
 const INDIE_LAUNCHERS: [&str; 2] = [r"\Device\Harddisk0\SystemExtPartition\32000100\Xna_TitleLauncher.xex", r"\sep\32000100\Xna_TitleLauncher.xex"];
@@ -107,6 +135,8 @@ pub enum Leave {
     /// An Indie game: the launcher, and what it is told.
     Indie(CString, [u8; 52]),
     Dashboard,
+    /// Past DashLaunch's default, which would be this program again.
+    StockDashboard,
     Restart,
     PowerOff,
 }
@@ -118,6 +148,7 @@ impl Leave {
             Self::Package(path) => start_package(&path),
             Self::Indie(launcher, data) => start_indie(&launcher, &data),
             Self::Dashboard => xbox360::title::return_to_dashboard(),
+            Self::StockDashboard => xbox360::title::launch(c"\\SystemRoot\\dash.xex"),
             Self::Restart => xbox360::console::return_to_firmware(FirmwareRequest::Reboot),
             Self::PowerOff => xbox360::console::return_to_firmware(FirmwareRequest::PowerDown),
         }
@@ -274,6 +305,21 @@ impl Platform for Console {
 
     fn home_dir(&self) -> PathBuf {
         PathBuf::from(HOME)
+    }
+
+    fn console_setup(&self) -> setup::Console {
+        let mut path = [0; 256];
+        let length = xboxkrnl::ExLoadedImageName.get().map_or(0, |name| name.copy_to(&mut path));
+        let hard_drive = Some(PathBuf::from(DRIVES[0].1)).filter(|drive| drive.is_dir());
+        setup::Console {
+            dash_launch: dashlaunch::LaunchData::current().is_some(),
+            own: std::str::from_utf8(&path[..length]).ok().filter(|path| !path.is_empty()).map(str::to_string),
+            // The USB ports first, as DashLaunch looks.
+            ini_drives: [1, 2, 3, 0].into_iter().map(|drive| PathBuf::from(DRIVES[drive].1)).filter(|drive| drive.is_dir()).collect(),
+            compat: hard_drive.as_ref().map(|_| PathBuf::from(COMPAT)),
+            format: hard_drive.as_ref().map(|_| format_compat as fn() -> Result<(), String>),
+            hard_drive,
+        }
     }
 
     fn on_usb(&self) -> bool {
@@ -456,6 +502,7 @@ impl Platform for Console {
     fn exit(&mut self, how: Exit) -> Result<(), String> {
         self.leave = Some(match how {
             Exit::XboxDashboard => Leave::Dashboard,
+            Exit::StockDashboard => Leave::StockDashboard,
             Exit::Restart => Leave::Restart,
             Exit::PowerOff => Leave::PowerOff,
         });

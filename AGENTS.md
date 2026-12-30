@@ -58,6 +58,7 @@ In `core/src/`:
 | `updates.rs` | Title updates |
 | `ftp.rs` | The FTP server |
 | `remote.rs` | Commands from another machine (`remote.txt`), and `remote-status.txt` |
+| `setup.rs`, `theme/setup.rs` | The first start: default dashboard (`launch.ini`), the Original Xbox partition and emulator, the indie update |
 | `files.rs` | File manager and copying |
 | `config.rs` | `flux.ini`: settings, favourites, recent and hidden games |
 | `input.rs`, `keyboard.rs` | Controller input, on-screen keyboard |
@@ -360,6 +361,23 @@ the CPU driver.
 - To try installing in Xenia, point `homebrew::REPOSITORY` at an `http.server`
   on the PC and let `store_drives` take the "Dashboard folder", in a throwaway
   build. Xenia does not list what was moved until it is restarted.
+
+## First-run setup
+
+- Shown while `flux.ini` has no `setup=1`. The preview writes that line unless
+  `FLUX_PREVIEW_ONLY=setup`.
+- The partition is `\Device\Harddisk0\SystemPartition`. `setup::format_partition`
+  writes an empty FATX volume only to one of exactly 256 MB with no `XTAF` at its
+  start. Keep those guards. On the user's console `launch.ini` was written, and the
+  emulator pack and indie update installed whole (every file matched). The
+  format has not been run: that console had the partition. Nor has an Original
+  Xbox or indie game been seen to start afterwards.
+- With Flux as DashLaunch's `Default`, going to "the dashboard" comes back to
+  Flux, so the menu names `\SystemRoot\dash.xex` then (`Exit::StockDashboard`,
+  as omni360 does).
+- A broken build that is the default cannot be replaced over FTP, as Flux is
+  what serves it. Setup gives X at startup (`BUT_X`) to the old dashboard only
+  where it is free. On the user's console it was XeXMenu's already.
 
 ## Trying a build on the console
 

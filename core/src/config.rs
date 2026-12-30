@@ -181,6 +181,13 @@ pub struct Config {
     pub ftp: bool,
     pub ftp_password: String,
     pub ftp_port: u16,
+    /// Whether the first-run setup has been gone through, or turned down.
+    pub setup_done: bool,
+    /// What `launch.ini` started before Flux took its place.
+    pub old_default: String,
+    /// The emulator is to be fetched once a restart has brought its new
+    /// partition up.
+    pub emulator_pending: bool,
 }
 
 /// Title updates kept in the dashboard's own folder.
@@ -215,6 +222,9 @@ impl Default for Config {
             ftp: false,
             ftp_password: ftp::PASSWORD.to_string(),
             ftp_port: ftp::PORT,
+            setup_done: false,
+            old_default: String::new(),
+            emulator_pending: false,
         }
     }
 }
@@ -266,6 +276,9 @@ impl Config {
                     }
                 }
                 "ftp" => config.ftp = value == "1",
+                "setup" => config.setup_done = value == "1",
+                "old_default" => config.old_default = value.to_string(),
+                "emulator_pending" => config.emulator_pending = value == "1",
                 "ftp_password" if !value.is_empty() => config.ftp_password = value.to_string(),
                 "ftp_port" => config.ftp_port = value.parse().unwrap_or(ftp::PORT),
                 "hidden" if !value.is_empty() => config.hidden.push(value.to_string()),
@@ -312,6 +325,15 @@ impl Config {
             line("recent", path);
         }
         line("ftp", if self.ftp { "1" } else { "0" });
+        if self.setup_done {
+            line("setup", "1");
+        }
+        if !self.old_default.is_empty() {
+            line("old_default", &self.old_default);
+        }
+        if self.emulator_pending {
+            line("emulator_pending", "1");
+        }
         line("ftp_password", &self.ftp_password);
         if self.ftp_port != ftp::PORT {
             line("ftp_port", &self.ftp_port.to_string());

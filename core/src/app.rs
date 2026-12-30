@@ -31,13 +31,14 @@ use crate::library::{self, Category, DISC_VOLUME, Game, Scanner};
 use crate::page::{self, Page};
 use crate::picker::{self, Picker, Press};
 use crate::remote::{Command, Remote};
+use crate::setup::{self, Reply, Setup};
 use crate::homebrew;
 use crate::store::{self, Ask, Event, Field, Store};
 use crate::updates::{self, Held, Offer, Places};
 use crate::avatar::Actor;
 use crate::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Volume};
 use crate::theme::{self, coverflow, nxe, blades, prism};
-use crate::sound::{self, Place};
+use crate::sound::{self, Place, Sound};
 
 /// The logical screen; the canvas scales it to the real one.
 pub const WIDTH: f32 = 1280.0;
@@ -129,6 +130,8 @@ pub enum Action {
     ToggleSounds,
     ToggleDownloads,
     Rescan,
+    /// Shows the first-run setup again.
+    Setup,
     /// Opens the folder picker.
     PickFolder,
     AddFolder(PathBuf),
@@ -192,6 +195,8 @@ const HELD_LINE: usize = 2;
 
 /// Seconds after starting that unfinished downloads are taken up again.
 const RESUME_AFTER: f32 = 8.0;
+/// Where the emulator files setup writes over are kept, beside Flux.
+const EMULATOR_BEFORE: &str = "emulator-before";
 
 fn offered_name(offer: &Offer, fits: bool) -> String {
     if fits { offer.name.clone() } else { format!("{} · {:08X}", offer.name, offer.media_id) }
@@ -331,6 +336,10 @@ pub struct Model {
     pub busy: Option<String>,
     /// The games to get, and the downloads of them.
     pub store: Store,
+    /// The first-run setup, while it is up or its jobs go on.
+    pub setup: Option<Box<Setup>>,
+    /// Whether Flux is what the console starts with.
+    pub starts_flux: bool,
 }
 
 impl Model {
@@ -462,10 +471,11 @@ impl Model {
                 items.push(item(Icon::Disc, "Changing discs", swap, Action::NextDiscSwap));
                 items.push(item(Icon::Ring, "Hidden games", self.config.hidden.len().to_string(), Action::Menu(MenuKind::Hidden)));
                 items.push(item(Icon::Refresh, "Scan drives again", "", Action::Rescan));
+                items.push(item(Icon::Home, "Set up this console", "", Action::Setup));
                 items
             }
             MenuKind::Power => vec![
-                item(Icon::Home, "Xbox Dashboard", "", Action::Exit(Exit::XboxDashboard)),
+                item(Icon::Home, "Xbox Dashboard", "", Action::Exit(if self.starts_flux { Exit::StockDashboard } else { Exit::XboxDashboard })),
                 item(Icon::Refresh, "Restart console", "", Action::Exit(Exit::Restart)),
                 item(Icon::Power, "Turn off console", "", Action::Exit(Exit::PowerOff)),
             ],
@@ -774,6 +784,8 @@ impl<P: Platform> App<P> {
             store: Store::new(archive::load_account(&home), Vec::new()),
             saving: 0,
             on_usb: platform.on_usb(),
+            setup: None,
+            starts_flux: setup::starts_flux(&platform.console_setup()),
         };
         // Copies of pictures are saved by it as well as downloads.
         drive::start(platform.worker());
@@ -786,6 +798,12 @@ impl<P: Platform> App<P> {
         app.resume_in = (app.model.store.restore(&home) > 0).then_some(RESUME_AFTER);
         if app.model.config.ftp {
             app.start_ftp();
+        }
+        if !app.model.config.setup_done {
+            app.open_setup();
+        } else if app.model.config.emulator_pending {
+            app.model.setup = Setup::resume_emulator(app.platform.console_setup(), home.join(EMULATOR_BEFORE), app.platform.worker()).map(Box::new);
+            app.model.config.emulator_pending = false;
         }
         app.read_profile(store);
         app.load_card_art(store);
@@ -2397,6 +2415,7 @@ impl<P: Platform> App<P> {
                 changed = true;
                 fetch = model.config.download_covers;
             }
+            Action::Setup => self.open_setup(),
             Action::Rescan => {
                 model.overlays.clear();
                 model.show("Scanning drives…");
@@ -2507,6 +2526,11 @@ impl<P: Platform> App<P> {
     /// True when the press asked for something to be done.
     fn act(&mut self, button: Button) -> bool {
         if self.model.busy.is_some() {
+            return false;
+        }
+        if self.model.setup.as_ref().is_some_and(|setup| setup.shown) {
+            // Its sounds are its own.
+            self.setup_press(button);
             return false;
         }
         if let Some(Overlay::Keyboard(naming)) = self.model.overlays.last_mut() {
@@ -2705,6 +2729,9 @@ impl<P: Platform> App<P> {
         if self.follow_remote(dt) {
             redraw = Redraw::Yes;
         }
+        if self.follow_setup(dt) {
+            redraw = Redraw::Yes;
+        }
         if self.resume_downloads(dt) {
             self.coming_stale = true;
             redraw = Redraw::Yes;
@@ -2813,8 +2840,10 @@ impl<P: Platform> App<P> {
             Overlay::Page(page) => Some(page),
             _ => None,
         });
-        // Get Games fills the screen, so what is under it is not drawn.
-        if !self.model.overlays.iter().any(|o| matches!(o, Overlay::Store)) {
+        // Setup and Get Games fill the screen, so what is under is not drawn.
+        if let Some(setup) = self.model.setup.as_deref().filter(|setup| setup.shown) {
+            theme::setup::draw(&mut canvas, &self.model, setup);
+        } else if !self.model.overlays.iter().any(|o| matches!(o, Overlay::Store)) {
             // The case its page flies from is noted, and left out, as the
             // theme is drawn.
             canvas.focus = page.filter(|page| page.spin).map(|page| page.game);
@@ -2832,6 +2861,78 @@ impl<P: Platform> App<P> {
         }
         theme::draw_overlays(&mut canvas, &mut self.art, &self.model);
         self.aisle = canvas.aisle;
+    }
+
+    /// Puts setup on the screen: the one whose jobs are going, or a new one.
+    fn open_setup(&mut self) {
+        self.model.overlays.clear();
+        match &mut self.model.setup {
+            Some(setup) if setup.working() => setup.shown = true,
+            _ => {
+                let before = Some(self.model.config.old_default.clone()).filter(|before| !before.is_empty());
+                let setup = Setup::new(self.platform.console_setup(), before);
+                let found = format!("setup: DashLaunch {}, starts {:?}, Original Xbox {:?}, indie update {}", setup.console.dash_launch, setup.current, setup.xbox, setup.indie);
+                self.platform.note(&found);
+                self.model.setup = Some(Box::new(setup));
+            }
+        }
+    }
+
+    fn setup_press(&mut self, button: Button) {
+        let Some(setup) = &mut self.model.setup else { return };
+        let reply = setup.press(button);
+        let sound = match reply {
+            Reply::Nothing => None,
+            Reply::Moved => Some(Sound::Focus),
+            _ if button == Button::B => Some(Sound::Back),
+            _ => Some(Sound::Select),
+        };
+        match reply {
+            Reply::Start => {
+                if let Some(before) = setup.begin(self.platform.home_dir().join(EMULATOR_BEFORE), self.platform.worker()) {
+                    self.model.config.old_default = before;
+                    self.save();
+                }
+            }
+            Reply::Leave => {
+                if setup.working() {
+                    setup.shown = false;
+                } else {
+                    self.model.setup = None;
+                }
+                self.model.config.setup_done = true;
+                self.save();
+            }
+            _ => {}
+        }
+        if let Some(sound) = sound.filter(|_| self.model.config.sounds) {
+            self.platform.play(sound);
+        }
+    }
+
+    /// Moves setup's screen and takes word of its jobs. True when there is
+    /// something new to draw.
+    fn follow_setup(&mut self, dt: f32) -> bool {
+        let resting = self.model.resting();
+        let Some(setup) = &mut self.model.setup else { return false };
+        let working = setup.working();
+        let mut changed = setup.listen();
+        // What is arriving arrives even when all else is resting.
+        if setup.shown && (!resting || setup.since < 3.0) {
+            setup.step(dt);
+            changed = true;
+        }
+        if working && !setup.working() {
+            self.model.config.emulator_pending = setup.emulator_waits();
+            self.model.starts_flux = setup::starts_flux(&setup.console);
+            if !setup.shown {
+                let good = !setup.tasks.iter().any(|task| matches!(task.state, setup::State::Failed(_)));
+                self.model.setup = None;
+                self.model.show(if good { "Setup finished" } else { "Setup could not finish: see Settings, Set up this console" });
+            }
+            self.save();
+        }
+        changed
     }
 
     /// True while drives, pictures or files are still being worked on.

@@ -48,6 +48,28 @@ here so that the dashboard builds as it stands. To make it again:
 output mode the dashboard uses whatever screen the last program left, which may
 show nothing.
 
+## First start
+
+The first time it runs, Flux offers to set the console up. B skips it, and
+**Settings, Set up this console** brings it back.
+
+- **Start with Flux:** makes Flux what the console starts with, and what you
+  come back to from a game, by setting `Default` in DashLaunch's `launch.ini`
+  (the old file is kept as `launch.ini.flux.bak`). If another dashboard was the
+  default, holding X as the console starts still opens it, unless X already did
+  something. Choosing not to, later, puts the old one back. The Power menu's
+  **Xbox Dashboard** then opens Microsoft's own. It needs DashLaunch.
+- **Original Xbox partition:** made on the hard drive only where there is none.
+  What is formatted already is never touched.
+- **Original Xbox emulator:** the community's Hacked Xefu Pack, fetched from
+  ConsoleMods (40 MB). Emulator files it writes over are kept in the
+  `emulator-before` folder beside Flux. On a new partition that needs a restart
+  first, it is finished at the next start.
+- **Indie games update:** the one indie games will not start without, from
+  XboxUnity (28 MB).
+
+Only what is missing is offered. You can leave the screen while it works.
+
 ## Where games go
 
 The hard drive, three USB drives and the memory unit are scanned for these

@@ -29,6 +29,9 @@ pub enum LaunchKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
     XboxDashboard,
+    /// The console's own dashboard, by name: where Flux is what the console
+    /// starts with, going to "the dashboard" only comes back to Flux.
+    StockDashboard,
     Restart,
     PowerOff,
 }
@@ -121,6 +124,10 @@ pub trait Platform {
 
     /// Records something worth knowing later.
     fn note(&mut self, _line: &str) {}
+    /// What the first-run setup can reach of the console.
+    fn console_setup(&self) -> crate::setup::Console {
+        crate::setup::Console::default()
+    }
 
     /// How much memory is left, in words for the log, where it is known.
     fn memory(&self) -> Option<String> {
