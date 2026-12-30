@@ -124,6 +124,10 @@ const LIGHT: [f32; 3] = [-0.35, -0.80, -0.48];
 /// Where the game taken off the shelf stands: left of the eye, so turned well
 /// past facing it for its spine to show.
 const AISLE_HERO: Pose = Pose { x: -160.0, y: 223.0, z: 804.0, yaw: 0.62 };
+/// Cases farther down the line than this, in places from the chosen one, may be
+/// drawn from the smallest copies of their covers. The one right behind the
+/// chosen one is not yet: its front shows through the gap.
+const FAR: f32 = -1.5;
 /// How far a case slides out, and for how much of its way, before it turns.
 const PULL: f32 = 160.0;
 const SLIDE: f32 = 0.35;
@@ -659,7 +663,7 @@ impl<'a> Scene<'a, '_> {
         // Darker on the shelf, where the next one stands over it.
         let shade = 0.30 * (1.0 - t);
         shape.rim = theme::front_plastic(game.category).map(|colour| colour.mix(Color::BLACK, shade));
-        let out = CASE[2] * shape.inset[2];
+        let thick = CASE[2] * shape.inset[2];
         // The spine and the front meet: each is that much longer on that side.
         let across = CASE[0] * (1.0 + shape.inset[0]) / 2.0;
         let along = CASE[2] * (1.0 + shape.inset[2]) / 2.0;
@@ -679,6 +683,11 @@ impl<'a> Scene<'a, '_> {
         let wide = (spine[1][0] - spine[0][0]).abs();
         // Far down the aisle a reflection is too small to be worth drawing.
         let shine = if spine[3][1] - spine[0][1] > 100.0 * stage.k { 0.28 } else { 0.0 };
+        let d = place as f32 - self.pos;
+        // How much of this front is on show: all of it once its case is out of
+        // the shelf, else as far as the next one nearer has left the gap.
+        let bared = if t > 0.0 { 1.0 } else { out(d + 1.0) };
+        self.canvas.near = d > FAR;
         let [_, _, plastic] = theme::shelf_colours(game.category);
         let (canvas, art) = (&mut *self.canvas, &mut *self.art);
         let soft = std::mem::replace(&mut canvas.soft, false);
@@ -686,16 +695,14 @@ impl<'a> Scene<'a, '_> {
         // How far the rounded foot hangs below the faces.
         let foot = if t > 0.0 { rounded * BEVEL[1] / (CASE[1] * shape.inset[1]) } else { 0.0 };
         if front {
-            // One seen through a gap has its reflection hidden by the shelf.
-            let shine = if t > 0.0 { shine } else { 0.0 };
-            slanted(canvas, cover, across, [shade, shine, foot], |canvas, from| theme::face(canvas, art, index, game, from));
+            slanted(canvas, cover, across, [shade, shine * bared, foot], |canvas, from| theme::face(canvas, art, index, game, from));
         }
         if facing(spine) {
             slanted(canvas, spine, along, [0.16 * t, shine, foot], |canvas, from| theme::shelved(canvas, art, index, game, from));
             shape.partings(canvas, ((wide * canvas.scale() - 3.0) / 5.0).clamp(0.0, 1.0));
         }
         if t > 0.0 && facing(edge) {
-            slanted(canvas, edge, out, [0.08, shine, foot], |canvas, from| theme::opening_edge(canvas, game, from));
+            slanted(canvas, edge, thick, [0.08, shine, foot], |canvas, from| theme::opening_edge(canvas, game, from));
         }
         // What stands against the background has soft edges.
         canvas.soft = true;
@@ -716,6 +723,7 @@ impl<'a> Scene<'a, '_> {
             shape.cap(canvas, game.category);
         }
         canvas.soft = soft;
+        canvas.near = false;
         if t > 0.9 {
             let [_, corner, ..] = cover;
             let size = 32.0 * stage.k;

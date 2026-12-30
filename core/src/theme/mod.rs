@@ -240,6 +240,7 @@ fn spine(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, side: Re
     let (width, height) = (across * canvas.scale(), paper.h * canvas.scale());
     match art.get(index, game, width, height).filter(|&picture| is_wrap(picture)) {
         Some(picture) => {
+            let picture = if canvas.near { picture.without_quarter() } else { picture };
             let uv = [WRAP_SPINE[0], 0.0, WRAP_SPINE[1], 1.0];
             canvas.image_part(paper, picture.sized(width, height), uv, Color::WHITE, Color::WHITE);
         }
@@ -352,6 +353,7 @@ fn draw_picture(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, r
     let turned = canvas.card.map_or(1.0, |card| card.yaw.cos().abs());
     let (width, height) = (rect.w * turned * canvas.scale(), rect.h * canvas.scale());
     let picture = art.get(index, game, width / (1.0 - WRAP_SPINE[1]), height);
+    let picture = picture.map(|picture| if canvas.near { picture.without_quarter() } else { picture });
     if let Some(picture) = picture {
         // A portrait picture is a cover; a full wrap has the front on the
         // right.

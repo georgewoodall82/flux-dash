@@ -77,6 +77,11 @@ impl Picture {
         self.smaller[..level].iter().rev().find_map(|&texture| texture).unwrap_or(self.texture)
     }
 
+    /// This picture where the quarter size copy is not to be used.
+    pub fn without_quarter(self) -> Self {
+        Self { smaller: [self.smaller[0], None], ..self }
+    }
+
     fn destroy(self, store: &mut dyn TextureStore) {
         for texture in [Some(self.texture), self.smaller[0], self.smaller[1]].into_iter().flatten() {
             let _ = store.destroy_texture(texture);

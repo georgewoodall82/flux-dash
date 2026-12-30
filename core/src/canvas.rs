@@ -270,6 +270,9 @@ pub struct Canvas<'a> {
     /// How much of the light caught on the film over a case's front is drawn.
     /// It pales what is under it, so a case looked at closely goes without.
     pub film: f32,
+    /// Covers are drawn from no copy smaller than half their size: for what
+    /// is near enough for the quarter size one to show as blur.
+    pub near: bool,
     /// How the theme shows progress on covers and under names.
     pub progress: Look,
     /// How long drawing the aisle of games took, where one was drawn.
@@ -304,6 +307,7 @@ impl<'a> Canvas<'a> {
             shade: 0.0,
             soft: false,
             film: 1.0,
+            near: false,
             progress: Look { theme: ThemeKind::Nxe, light: Color::WHITE, base: Color::WHITE },
             aisle: None,
             smoothed: false,
