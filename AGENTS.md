@@ -618,9 +618,14 @@ the CPU driver.
   `api.github.com`, over TLS (`http::Credentials::authorization`): a redirect to
   where GitHub keeps the file does not carry it. Never log it, never put one in a
   test, a log, a commit or an issue. If the file is public there is no token.
-- Tested on the PC against a made-up GitHub (`upgrade::tests`). Replacing
-  the running `flux.xex` and restarting by itself has not been seen on the
-  console; the FTP server has replaced it while running many times.
+- Tested on the PC against a made-up GitHub (`upgrade::tests`), and on the
+  console (2026-12-30) with a throwaway build that thought it was 0.0.9, asking
+  an `http.server` on the PC: it fetched the program and checksum, swapped
+  `flux.xex` while running, and restarted into the new one. Not yet seen: the
+  download from GitHub itself (TLS, the redirect to where it keeps files, a
+  private repository's token). To try it again, build with `VERSION`, `API` and
+  `REPOSITORY` in `upgrade.rs` changed, serve `/repos/o/r/releases/latest` and
+  the assets, and never commit that.
 - The `sha2` the updater uses is listed in `xenon-forge/third-party/rust/Cargo.toml`
   so that reindeer gives it an alias.
 
