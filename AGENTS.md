@@ -18,7 +18,7 @@ with a release.
 | `core/` | `flux-core`: everything that is not the console itself. Builds on the PC and the console |
 | `console/` | The console program: implements `Platform`, puts frames on screen |
 | `menu/` | The trainer menu shown over games: a system module (`module.rs`, carried inside `flux.xex`) and what it shares with `core` (`lib.rs`) |
-| `docs/` | `manual.md` (what it does), `BUILDING.md`, and the pictures `README.md` shows (`images/`, made by the preview from a throwaway library of real games, with `FLUX_PREVIEW_ONLINE`; the NXE one has the user's own avatar, at their request) |
+| `docs/` | `manual.md` (what it does), `BUILDING.md`, and the pictures `README.md` shows (`images/`, made by the preview from a throwaway library of real games, with `FLUX_PREVIEW_ONLINE`; the NXE one has the user's own avatar, at their request, and `icons/` copied into its `home`, or the cards are plain) |
 | `.github/` | CI, the release workflow, issue and pull request templates |
 | `preview/` | PC program that draws screenshots with a software renderer |
 | `core/assets/` | Fonts and icons, baked by `tools/gen_assets.py` |

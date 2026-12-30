@@ -28,7 +28,7 @@ the repository is private.
 | `core/assets/store.bin`, `tools/title_ids.tsv` | Ratings, dates and makers from Microsoft's catalogue, and title ids matched by name against XboxUnity's. |
 | `core/assets/trainers.bin` | What each trainer in the [pack](core/assets/trainers.url) says of itself. The trainers are never in this repository. |
 | `core/assets/fonts.bin`, `icons.bin` | Open Sans (Apache-2.0, Steve Matteson) baked into pictures by `tools/gen_assets.py`, and Flux's own icons. |
-| `docs/images/` | Pictures of Flux with real games in it. Their box art, backgrounds and descriptions are their publishers'. |
+| `docs/images/` | Pictures of Flux with real games in it. Their box art, backgrounds and descriptions are their publishers', and the NXE one shows the card pictures from `icons/`. |
 
 Flux holds no game, cover, title update or trainer. It downloads them, as you
 ask, from the places named in the manual.
