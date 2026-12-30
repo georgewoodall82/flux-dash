@@ -4,10 +4,15 @@ A dashboard for RGH Xbox 360s, written in Rust on a fork of
 [xenon-forge](https://github.com/georgewoodall82/xenon-forge), with four themes:
 **NXE**, **Coverflow**, **Blades** and **Prism**.
 
+While it starts, Flux shows its mark in a stream of light, in the accent colour,
+until it has looked through the drives and read the covers on the first screen.
+The dashboard then comes in from under it.
+
 If it stops while starting, hold the power button, then read `boot.log` beside
 `flux.xex`: the last line is the last step that finished. The start before is in
-`boot-previous.log`. A screen that stays
-plain blue means the display works and the start-up stopped after it.
+`boot-previous.log`. A screen that stays plain and nearly black means the display
+works and the start-up stopped after it. A splash that stays up, still moving,
+means that reading the settings, pictures or drives is what stopped.
 
 ## Build
 

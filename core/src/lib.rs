@@ -24,6 +24,7 @@ pub mod remote;
 pub mod setup;
 pub mod shop;
 pub mod shopart;
+pub mod splash;
 pub mod store;
 pub mod updates;
 pub mod disc;

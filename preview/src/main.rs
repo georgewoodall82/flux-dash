@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use flux_core::app::Overlay;
 use flux_core::input::{PadState, pad};
+use flux_core::splash::Splash;
 use flux_core::avatar::{self, Puppet};
 use flux_core::idle::{self, Clip};
 use flux_core::platform::{Exit, LaunchKind, Platform, Profile, SystemInfo, Temperatures, Volume};
@@ -166,6 +167,11 @@ impl Preview {
     /// A picture of the screen as it is.
     fn snap(&mut self, name: &str) {
         self.app.draw(&mut self.list, WIDTH, HEIGHT);
+        self.write(name);
+    }
+
+    /// Writes what is in the list as a picture.
+    fn write(&mut self, name: &str) {
         let mut target = RenderTarget::new(&mut self.pixels, WIDTH, HEIGHT, WIDTH).expect("target layout");
         self.renderer.render(&self.list, &mut target);
         let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
@@ -222,6 +228,22 @@ fn main() {
             shown.since = 0.0;
             shown.tasks = [Kind::Dashboard, Kind::Partition, Kind::Emulator, Kind::Indie].into_iter().zip(states).map(|(kind, state)| Task { kind, state }).collect();
             preview.shot(name);
+        }
+        return;
+    }
+
+    // `FLUX_PREVIEW_ONLY=splash` pictures what is shown while starting, and it
+    // giving way to the dashboard.
+    if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "splash") {
+        let mut splash = Splash::new(preview.app.model.config.accent);
+        preview.settle();
+        for (name, time, leaving) in [("splash-1", 0.35, 0.0), ("splash-2", 0.8, 0.0), ("splash-3", 2.4, 0.0), ("splash-leaving", 2.6, 0.45)] {
+            preview.app.draw(&mut preview.list, WIDTH, HEIGHT);
+            if leaving == 0.0 {
+                preview.list.clear();
+            }
+            splash.draw(&mut preview.list, WIDTH, HEIGHT, time, leaving);
+            preview.write(name);
         }
         return;
     }

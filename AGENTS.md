@@ -35,6 +35,7 @@ In `core/src/`:
 | `theme/shelf.rs`, `theme/listing.rs` | The other game list layouts and the list view |
 | `page.rs`, `theme/page.rs` | A game's details page |
 | `canvas.rs` | Shapes, images and text on a draw list |
+| `splash.rs` | What is shown while starting, from coloured triangles alone |
 | `art.rs`, `case_art.rs`, `card_art.rs` | Cover loading and caching, case and card pictures |
 | `library.rs`, `formats.rs`, `disc.rs` | Finding and naming games, the disc drive |
 | `covers.rs`, `details.rs`, `http.rs` | Downloading art and game details. `http.rs` also does HTTPS (TLS from the fork's `xbox360-tls`), forms, cookies and streamed bodies |
@@ -107,7 +108,7 @@ dashboard can move and delete files in the library, so give it a throwaway copy.
 | `FLUX_PREVIEW_INI` | Text to start `flux.ini` with, such as `theme=blades` |
 | `FLUX_PREVIEW_ONLINE` | Allow downloads |
 | `FLUX_PREVIEW_DISC` | Folder to stand in for the disc drive |
-| `FLUX_PREVIEW_ONLY` | One scenario: `page`, `disc`, `download`, `blades`, `prism`, `covers`, `store` or `coming` (games on their way, in the theme and layout of `FLUX_PREVIEW_INI`; `FLUX_PREVIEW_KEYS=down` for lists) |
+| `FLUX_PREVIEW_ONLY` | One scenario: `splash`, `page`, `disc`, `download`, `blades`, `prism`, `covers`, `store` or `coming` (games on their way, in the theme and layout of `FLUX_PREVIEW_INI`; `FLUX_PREVIEW_KEYS=down` for lists) |
 | `FLUX_PREVIEW_KEYS` | For `page` and `covers`: buttons that reach a game, such as `right,right` |
 | `FLUX_PREVIEW_UPDATE` | For `page`: also download a title update and use it |
 
@@ -478,6 +479,11 @@ the CPU driver.
 - Measure frame rate from one flip to the next, not by loop time.
   `boot.log` reports it about every 300 moving frames, those with the aisle of
   games counted apart.
+- While starting, `opening.rs` draws the splash from the second core, so that it
+  moves while the first thread runs `App::new` and then `App::load`. Textures are
+  made on that first thread meanwhile, so the splash draws none. `App::load`
+  reads no buttons and moves nothing: the dashboard's own movement is still to be
+  seen as the splash leaves.
 - Frames are sent from the second core (`sender.rs`), which owns the display and
   the renderer. The main loop makes textures and draws lists, and hands both
   over with `Sender::show`, so what it wants to know about the screen comes back

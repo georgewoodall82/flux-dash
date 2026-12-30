@@ -7,6 +7,7 @@
 mod avatar;
 mod bootlog;
 mod console;
+mod opening;
 mod presenter;
 mod profile;
 mod scaler_data;
@@ -14,7 +15,9 @@ mod sender;
 
 use std::time::{Duration, Instant};
 
+use flux_core::config::Config;
 use flux_core::platform::Platform;
+use flux_core::splash::{self, Splash};
 use flux_core::{App, Redraw};
 use xbox360_draw::draw::{DrawList, DrawState, Rgba8, Vertex};
 use xbox360::sys::mmio::GpuRegisters;
@@ -25,6 +28,7 @@ use xbox360_video::{Display, FrameView};
 
 use crate::bootlog::BootLog;
 use crate::console::{Console, Leave};
+use crate::opening::Opening;
 use crate::presenter::Presenter;
 use crate::sender::{Frame, Sender};
 
@@ -52,8 +56,11 @@ const KEEP_ALIVE: Duration = Duration::from_millis(250);
 const WATCHED_SECONDS: u64 = 10;
 /// Games listed in `boot.log` after a scan, at most.
 const LOGGED_GAMES: usize = 60;
-/// The blue of the screen shown while starting: red in the low byte.
-const START_COLOR: u32 = 0x00a0_4000;
+/// How long the splash stays for the pictures, once the drives have been
+/// looked through: a slow drive must not keep the dashboard back.
+const PICTURES_WAITED: Duration = Duration::from_secs(1);
+/// Between one look for pictures that have been read and the next.
+const PICTURE_SLEEP: Duration = Duration::from_millis(4);
 /// How long the GPU may take over the first frame before it counts as stopped.
 const FIRST_FRAME_LIMIT: Duration = Duration::from_secs(5);
 
@@ -64,9 +71,16 @@ extern "C" fn main(_context: u32) -> u32 {
 
 xbox360::sys::bridged!(#[unsafe(no_mangle)] pub _start, main);
 
-/// Writes what the kernel says about the screen: the output mode, and the
-/// surface and window it keeps for it.
-fn log_screen(log: &mut BootLog, when: &str) {
+/// Writes lines to `boot.log` in one go: each write made to stick takes some
+/// hundredths of a second, which the screen would wait for.
+fn log_all(log: &mut BootLog, lines: &[String]) {
+    log.lines(&lines.iter().map(|line| bootlog::stamped(line)).collect::<Vec<_>>());
+    log.flush();
+}
+
+/// What the kernel says about the screen: the output mode, and the surface and
+/// window it keeps for it.
+fn screen_lines(when: &str) -> [String; 2] {
     let mut mode = [0u32; 12];
     let mut information = DisplayInformation::new();
     // SAFETY: the blocks have the 0x30 and 0x58 bytes the kernel fills.
@@ -76,32 +90,29 @@ fn log_screen(log: &mut BootLog, when: &str) {
     }
     // SAFETY: the block is 22 words of plain data.
     let words: [u32; 22] = unsafe { std::mem::transmute(information) };
-    log.line(&format!("{when}: video mode {}", hex(&mode)));
-    log.line(&format!("{when}: display {}", hex(&words)));
+    [format!("{when}: video mode {}", hex(&mode)), format!("{when}: display {}", hex(&words))]
 }
 
 fn hex(words: &[u32]) -> String {
     words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")
 }
 
-/// Logs the registers that decide what the TV is sent, and three entries of
-/// the colour lookup table: all zero there means a black screen.
-fn log_registers(log: &mut BootLog, when: &str) {
+/// The registers that decide what the TV is sent, and three entries of the
+/// colour lookup table: all zero there means a black screen.
+fn register_lines(when: &str) -> [String; 4] {
     let registers = GpuRegisters::get();
     let read = |index: u16| registers.register(index).read();
     // D1CRTC control and blank, the graphics plane from enable to its end
     // corner, the scaler's enable, and the register D3D unblanks with.
     let crtc = [read(0x1820), read(0x1821)];
-    log.line(&format!("{when}: crtc {}", hex(&crtc)));
     let plane: [u32; 16] = std::array::from_fn(|offset| read(0x1840 + offset as u16));
-    log.line(&format!("{when}: plane {}", hex(&plane)));
-    log.line(&format!("{when}: scaler enable {:x}, blank {:x}", read(0x1964), read(0x1e4e)));
+    let scaler = format!("{when}: scaler enable {:x}, blank {:x}", read(0x1964), read(0x1e4e));
     let lut = [0u32, 128, 255].map(|entry| {
         // SAFETY: selects which table entry the next read returns.
         unsafe { registers.register(0x1922).write(entry) };
         read(0x1925)
     });
-    log.line(&format!("{when}: lookup table {}", hex(&lut)));
+    [format!("{when}: crtc {}", hex(&crtc)), format!("{when}: plane {}", hex(&plane)), scaler, format!("{when}: lookup table {}", hex(&lut))]
 }
 
 /// The size of the picture the console sends the TV, width then height.
@@ -115,11 +126,14 @@ fn output_size() -> (u32, u32) {
     (words[18] >> 16, words[18] & 0xffff)
 }
 
-/// Puts a plain colour on screen without the GPU renderer: a console that
-/// stays blue got as far as the display, and stopped after it.
+/// Fills the screen with the colour the splash begins as, without the GPU
+/// renderer.
 fn start_screen(display: &mut Display) {
     let size = display.size();
-    let pixels = vec![START_COLOR; size.width as usize * size.height as usize];
+    let night = splash::NIGHT.premultiplied();
+    // Red in the low byte.
+    let color = u32::from(night.red()) | u32::from(night.green()) << 8 | u32::from(night.blue()) << 16;
+    let pixels = vec![color; size.width as usize * size.height as usize];
     if let Some(frame) = FrameView::new(&pixels, size, size.width) {
         display.present(frame);
         display.finish_flip();
@@ -199,8 +213,10 @@ fn samples(smoothing: u8) -> Samples {
 /// display down.
 fn dashboard() -> Result<Leave, String> {
     let mut log = BootLog::append();
-    log_screen(&mut log, "before");
-    log_registers(&mut log, "before");
+    // All read before the display is touched.
+    let mut before = screen_lines("before").to_vec();
+    before.extend(register_lines("before"));
+    log_all(&mut log, &before);
     let (width, height) = output_size();
     let scaler = scaler_data::for_output(width, height);
     log.line(&format!("opening the display for {width}x{height}, scaler {}", if scaler.is_some() { "ready" } else { "not known" }));
@@ -208,42 +224,71 @@ fn dashboard() -> Result<Leave, String> {
     let size = display.size();
     log.line(&format!("display open, {}x{}", size.width, size.height));
     start_screen(&mut display);
-    // The flip and the packets after it run on the graphics chip.
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    log_screen(&mut log, "after");
-    log_registers(&mut log, "after");
-    if let Some(took) = display.takeover() {
-        let previous = took.previous;
-        log.line(&format!("scaler: {} dwords", took.scaler_dwords));
-        log.line(&format!("held picture: {:#x} {:#x} {:#x} {:#x}", took.kept, previous[0], previous[1], previous[2]));
-    }
-    log.line("blue start screen sent");
     let mut gpu = Gpu::new().map_err(|e| format!("GPU: {e}"))?;
-    log.line("renderer ready; reading settings and artwork");
-    let mut app = App::new(Console::new(), &mut gpu);
+    let platform = Console::new();
+    let mut splash = Splash::new(Config::load(&platform.home_dir()).accent);
     let mut list = DrawList::new();
 
-    // The first picture comes before any drive is scanned.
-    log.line("drawing the first frame");
-    app.smoothed = app.model.config.smoothing > 1;
-    app.draw(&mut list, size.width, size.height);
-    gpu.set_samples(samples(app.model.config.smoothing));
+    // The splash's first picture, which is the colour already there: a GPU
+    // that cannot draw it ends the start here.
+    splash.draw(&mut list, size.width, size.height, 0.0, 0.0);
     gpu.render(&mut display, &list).map_err(|e| format!("frame: {e}"))?;
     log.line("first frame sent to the GPU");
     check_first_frame(&mut display, &mut log);
+    let mut after = screen_lines("after").to_vec();
+    after.extend(register_lines("after"));
+    if let Some(took) = display.takeover() {
+        let previous = took.previous;
+        after.push(format!("scaler: {} dwords", took.scaler_dwords));
+        after.push(format!("held picture: {:#x} {:#x} {:#x} {:#x}", took.kept, previous[0], previous[1], previous[2]));
+    }
+    log_all(&mut log, &after);
     // Twice if need be: an emulator may skip the first draw of a new kind.
     let split = quad_split(&mut display, &mut gpu, &mut log).or_else(|| quad_split(&mut display, &mut gpu, &mut log));
     gpu.set_quads(split);
     display.set_system_scalers(scaler_data::for_menus(width, height));
-    // From here the frames go out from another core, and this one only makes
-    // the textures and works out what to draw.
+
+    // From here the frames go out from another core: the splash's, while this
+    // one reads all that the dashboard needs.
     let (mut textures, renderer) = gpu.split();
-    let mut sender = Sender::start(display, renderer, Presenter::new(), console::to_sender_core, STACK).map_err(|e| format!("sending thread: {e}"))?;
+    let opening = Opening::start(display, renderer, splash, console::to_sender_core, STACK).map_err(|e| format!("splash thread: {e}"))?;
+    log.line("splash up; reading settings and artwork");
+    let mut app = App::new(platform, &mut textures);
+    app.smoothed = app.model.config.smoothing > 1;
+    let mut scanned_at = None;
+    loop {
+        if let Some(volume) = app.model.scanning.as_ref().and_then(|(_, pending)| pending.last()) {
+            let line = format!("scanning {}", volume.name);
+            app.platform.note(&line);
+        }
+        app.load(&mut textures);
+        if app.model.scanning.is_none() {
+            // Asks for the pictures that are on the screen.
+            app.draw(&mut list, size.width, size.height);
+            let since: &Instant = scanned_at.get_or_insert_with(Instant::now);
+            if !app.is_busy() || since.elapsed() > PICTURES_WAITED {
+                break;
+            }
+            std::thread::sleep(PICTURE_SLEEP);
+        }
+    }
+    let began = opening.began;
+    let ended = opening.stop()?;
+    app.platform.note(&format!("loaded, the splash up for {} ms", began.elapsed().as_millis()));
+    if let Some(rate) = ended.rate {
+        app.platform.note(&format!("{}p splash: {rate}", size.height));
+    }
+    let mut sender = Sender::start(ended.display, ended.renderer, Presenter::new(), console::to_sender_core, STACK).map_err(|e| format!("sending thread: {e}"))?;
+    // The splash, while it gives way to the dashboard, and since when.
+    let mut splash = Some((ended.splash, Instant::now()));
     // Lists that have been sent, to draw over.
     let mut spares: Vec<DrawList> = Vec::new();
     // While a menu is up: since when, the seconds noted and the frames sent.
     let mut menu_since = (Instant::now(), 0, 0u32);
-    // Shown again the way every later frame is, so that it surely arrives.
+    // The first picture of the dashboard has the whole splash over it.
+    if let Some((splash, _)) = &mut splash {
+        splash.draw(&mut list, size.width, size.height, began.elapsed().as_secs_f32(), 0.0);
+    }
     let first = Frame {
         list: Some((std::mem::replace(&mut list, DrawList::new()), app.aisle)),
         changes: textures.take_changes(),
@@ -319,7 +364,7 @@ fn dashboard() -> Result<Leave, String> {
             let picture = shown.system_picture;
             if picture.map(|p| (p.address, p.width, p.height)) != system_picture.map(|p: xbox360_video::SystemPicture| (p.address, p.width, p.height)) {
                 system_picture = picture;
-                log_registers(&mut log, "shown");
+                log_all(&mut log, &register_lines("shown"));
                 app.platform.note(&match picture {
                     Some(p) => format!("showing the system's picture: {:#x} (at {:#x}, writable {}), format {}, {}x{}", p.address, p.base, p.writable, p.format, p.width, p.height),
                     None => "showing the dashboard's own picture again".to_string(),
@@ -410,6 +455,8 @@ fn dashboard() -> Result<Leave, String> {
                 }
             }
         }
+        // The splash leaves whether or not anything under it moves.
+        let redraw = if splash.is_some() { Redraw::Yes } else { redraw };
         if redraw == Redraw::No && !open && !was_open && sent.elapsed() < KEEP_ALIVE {
             // No frame is coming to take the last one's place.
             if sender.flush().is_err() {
@@ -423,6 +470,14 @@ fn dashboard() -> Result<Leave, String> {
             app.smoothed = app.model.config.smoothing > 1 && !unsmoothed;
             let drawing = Instant::now();
             app.draw(&mut list, size.width, size.height);
+            if let Some((over, since)) = &mut splash {
+                let leaving = since.elapsed().as_secs_f32() / splash::LEAVING;
+                over.draw(&mut list, size.width, size.height, began.elapsed().as_secs_f32(), leaving);
+                // The last of these frames had nothing of it.
+                if leaving >= 1.0 {
+                    splash = None;
+                }
+            }
             fresh = true;
             if drawing.elapsed() >= SLOW {
                 app.platform.note(&format!("slow: drawing took {} ms", drawing.elapsed().as_millis()));

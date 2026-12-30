@@ -2774,6 +2774,17 @@ impl<P: Platform> App<P> {
         acted
     }
 
+    /// Does a step of what starting up waits for: a drive scanned, or pictures
+    /// taken in. No button is read and nothing moves, so that all of it is
+    /// still to be seen once the splash has gone. There is more while
+    /// [`Self::is_busy`], once [`Self::draw`] has asked for its pictures.
+    pub fn load(&mut self, store: &mut dyn TextureStore) {
+        self.scan_step(store);
+        self.art.load_some(&self.model.games, store);
+        self.update_avatar(store);
+        self.time_loading();
+    }
+
     /// Advances `dt` seconds with the controller in state `pad`.
     pub fn update(&mut self, pad: &PadState, dt: f32, store: &mut dyn TextureStore) -> Redraw {
         let presses = self.input.update(pad, dt);
