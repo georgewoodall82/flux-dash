@@ -5,6 +5,7 @@
 //! What is known of the games is baked into `store.bin` (`tools/gen_store.py`),
 //! so that the rows are there at once and need no network.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -257,11 +258,183 @@ fn plain(file: &str) -> &str {
     base
 }
 
-/// Names that add-ons use for a game that goes by another.
-const ALIASES: [(&str, &str); 2] = [("rockbandnetwork", "rockband3"), ("senkonoronderevx", "senkounoronderevx")];
+/// What add-ons call a game that goes by another name, or spells it otherwise.
+const ALIASES: [(&str, &str); 26] = [
+    ("Rock Band Network", "Rock Band 3"),
+    ("Senko no Ronde Rev.X", "Senkou no Ronde Rev.X"),
+    ("Senko no Ronde - Dis-United Order", "WarTech - Senko no Ronde"),
+    ("Dragon Age 2", "Dragon Age II"),
+    ("Divinity II", "Divinity II - Ego Draconis"),
+    ("Dead or Alive 5 Last Round", "Dead or Alive 5 Ultimate"),
+    ("Magic - Duels of the Planeswalkers 2015", "Magic - The Gathering - Duels of the Planeswalkers 2015"),
+    ("Marvel vs. Capcom 3", "Marvel vs. Capcom 3 - Fate of Two Worlds"),
+    ("Marvel Avengers - Battle for Earth", "Marvel The Avengers - Battle for Earth"),
+    ("LEGO Marvel's Avengers", "LEGO Marvel Avengers"),
+    ("Red Faction - Guerilla", "Red Faction - Guerrilla"),
+    ("Tom Clancy's G.R.A.W. 2", "Tom Clancy's Ghost Recon - Advanced Warfighter 2"),
+    ("Otomedius G - Gorgeous", "Otomedius Gorgeous!"),
+    ("Guilty Gear XX Accent Core Plus", "Guilty Gear XX - Acore Plus"),
+    ("Sonic and Sega All-Stars Racing", "Sonic & Sega All-Stars Racing with Banjo-Kazooie"),
+    ("Naruto Storm 3", "Naruto Shippuden - Ultimate Ninja Storm 3"),
+    ("Ninety Nine Nights 2", "N3II - Ninety-Nine Nights"),
+    ("Death Smiles 2", "Deathsmiles II X - Makai no Merry Christmas"),
+    ("Nat Geo Challenge! Wild Life", "Nat Geo Quiz! Wild Life"),
+    ("Halo ODST", "Halo 3 - ODST"),
+    ("GTA IV", "Grand Theft Auto IV"),
+    ("GTA Online", "Grand Theft Auto V"),
+    ("PES 09", "PES 2009 - Pro Evolution Soccer"),
+    ("Madden 11", "Madden NFL 11"),
+    ("NCAA 11", "NCAA Football 11"),
+    ("Tony Hawk's AW", "Tony Hawk's American Wasteland"),
+];
 
 /// Makers' names that stand before some games' own, and that add-ons leave out.
-const OWNERS: [&str; 4] = ["Disney-Pixar ", "Disney ", "DreamWorks ", "Marvel's "];
+const OWNERS: [&str; 5] = ["Disney-Pixar ", "Disney ", "DreamWorks ", "Marvel's ", "Tom Clancy's "];
+
+/// A name's parts, between its dashes, without their articles: "Skyrim, The"
+/// of an add-on is "The ... Skyrim" of its game.
+fn parts(name: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = name.split(" - ").map(|part| [", The", ", A", ", An"].iter().find_map(|article| part.strip_suffix(article)).unwrap_or(part)).collect();
+    if let Some(first) = parts.first_mut() {
+        *first = ["The ", "A ", "An "].iter().find_map(|article| first.strip_prefix(article)).unwrap_or(first);
+    }
+    parts
+}
+
+fn joined(parts: &[&str]) -> String {
+    key(&parts.join(" "))
+}
+
+/// Whether a part of a name says which episode or edition, and not which game.
+fn filler(part: &str) -> bool {
+    let part = part.to_lowercase();
+    part.starts_with("episode ") || part.starts_with("the complete ") || part.ends_with("edition") || part.contains("telltale")
+}
+
+/// Words that begin the names of one or more games: "Minecraft - Story Mode"
+/// of its seasons.
+struct Stem {
+    /// The most rated of them.
+    product: u32,
+    /// What comes next in its name, and whether another's differs: of two
+    /// games, the words name neither.
+    next: String,
+    split: bool,
+}
+
+fn is_number(word: &str) -> bool {
+    word.chars().all(|c| c.is_ascii_digit()) || ["II", "III", "IV", "V", "VI"].contains(&word)
+}
+
+/// The names add-ons are matched with.
+#[derive(Default)]
+struct Names {
+    /// Games' whole names.
+    whole: HashMap<String, u32>,
+    /// Names without their episode or edition: "Minecraft" for "Minecraft -
+    /// Xbox 360 Edition".
+    short: HashMap<String, u32>,
+    stems: HashMap<String, Stem>,
+}
+
+impl Names {
+    fn new(shop: &Shop) -> Self {
+        let mut names = Self::default();
+        // A game is known by its most rated product.
+        let mut order: Vec<u32> = (0..shop.products.len() as u32).collect();
+        order.sort_by_key(|&at| std::cmp::Reverse(shop.ratings(at)));
+        for at in order {
+            // Without the languages some are listed with.
+            let name = shop.products[at as usize].name.as_str();
+            let name = name.strip_suffix(')').and_then(|name| name.rsplit_once(" (")).filter(|(_, said)| archive::is_languages(said)).map_or(name, |(name, _)| name);
+            let without = OWNERS.iter().find_map(|owner| name.strip_prefix(owner));
+            // "PES 2013 - Pro Evolution Soccer" is "Pro Evolution Soccer 2013"
+            // to its add-ons.
+            let spelled = name.strip_prefix("PES ").and_then(|name| name.strip_suffix(" - Pro Evolution Soccer")).map(|year| format!("Pro Evolution Soccer {year}"));
+            for name in [Some(name), without, spelled.as_deref()].into_iter().flatten() {
+                let parts = parts(name);
+                names.whole.entry(joined(&parts)).or_insert(at);
+                let cut = parts.iter().skip(1).position(|part| filler(part)).map_or(parts.len(), |at| at + 1);
+                if cut < parts.len() {
+                    names.short.entry(joined(&parts[..cut])).or_insert(at);
+                }
+                for length in 1..cut {
+                    names.stem(joined(&parts[..length]), at, key(parts[length]));
+                }
+                // The name after the first dash too: "Oblivion" is how The
+                // Elder Scrolls IV's add-ons begin.
+                if cut > 1 {
+                    let rest = joined(&parts[1..cut]);
+                    if rest.len() >= 5 {
+                        names.stem(rest, at, joined(&parts[..cut]));
+                    }
+                }
+            }
+        }
+        for (from, to) in ALIASES {
+            if let Some(&product) = names.whole.get(&joined(&parts(to))) {
+                names.whole.entry(joined(&parts(from))).or_insert(product);
+            }
+        }
+        names
+    }
+
+    fn stem(&mut self, words: String, product: u32, next: String) {
+        match self.stems.entry(words) {
+            Entry::Vacant(free) => {
+                free.insert(Stem { product, next, split: false });
+            }
+            Entry::Occupied(mut held) => held.get_mut().split |= held.get().next != next,
+        }
+    }
+
+    /// The game an add-on called `name` is for, by the most of its first words
+    /// that name one. `other` says whether a game has a title id that is not
+    /// the add-on's.
+    fn find(&self, name: &str, other: impl Fn(u32) -> bool) -> Option<u32> {
+        let parts = parts(name);
+        // How many letters of the name a game was found by, and the game.
+        let mut best: Option<(usize, u32)> = None;
+        for length in (1..=parts.len()).rev() {
+            let words = joined(&parts[..length]);
+            let letters = words.len();
+            let named = self.whole.get(&words).or_else(|| self.short.get(&words)).copied();
+            // Words that only begin a name are not taken when more follows
+            // than an add-on's own name: "Naruto - The Broken Bond - Outfit"
+            // is not for "Naruto - Rise of a Ninja". Nor when the add-on says
+            // it is for another title.
+            let begun = || self.stems.get(&words).filter(|stem| !stem.split && parts.len() - length < 2 && !other(stem.product)).map(|stem| stem.product);
+            if let Some(product) = named.or_else(begun) {
+                best = Some((letters, product));
+                break;
+            }
+        }
+        // A whole name may end part way between two dashes: "Battlefield - Bad
+        // Company Conquest". Not before a number, which is a sequel's, and not
+        // for an add-on that says it is for another title.
+        let words: Vec<(usize, &str)> = parts.iter().flat_map(|part| part.split_whitespace().enumerate()).collect();
+        for length in (2..words.len()).rev() {
+            let start = key(&words[..length].iter().map(|(_, word)| *word).collect::<String>());
+            if best.is_some_and(|(letters, _)| letters >= start.len()) {
+                break;
+            }
+            let (within, next) = (words[length].0, words[length].1.to_lowercase());
+            if within == 0 {
+                continue;
+            }
+            // A number that opens a part is a name's own ("Rock Band - 3 Doors
+            // Down"), but for a sequel's packs ("Vegas - 2 Gift Pack").
+            let opens = words[length - 1].0 == 0 && is_number(words[length - 1].1) && !["gift", "map", "pack"].contains(&next.as_str());
+            if opens || is_number(&next) {
+                continue;
+            }
+            if let Some(&product) = self.whole.get(&start).filter(|&&product| !other(product)) {
+                return Some(product);
+            }
+        }
+        best.map(|(_, product)| product)
+    }
+}
 
 impl Shop {
     pub fn new(titles: &[Title], sets: &Sets) -> Self {
@@ -319,49 +492,16 @@ impl Shop {
     }
 
     /// Puts each add-on with its game: by the title id in its name, or else by
-    /// what its name begins with.
+    /// what its name begins with. One that fits no game, or several, is left
+    /// loose rather than guessed at.
     fn sort_addons(&mut self, titles: &[Title]) {
-        let mut names: HashMap<String, u32> = HashMap::new();
-        for (at, product) in self.products.iter().enumerate() {
-            let at = at as u32;
-            let better = |held: &u32| self.ratings(at) > self.ratings(*held);
-            let short = OWNERS.iter().find_map(|owner| product.name.strip_prefix(owner));
-            for name in [Some(product.name.as_str()), short].into_iter().flatten() {
-                let name = key(name);
-                if names.get(&name).is_none_or(better) {
-                    names.insert(name, at);
-                }
-            }
-        }
-        // "Minecraft" for "Minecraft - Xbox 360 Edition": the most rated of
-        // those whose names begin so.
-        let mut begins: HashMap<String, u32> = HashMap::new();
-        for (at, product) in self.products.iter().enumerate() {
-            let at = at as u32;
-            let Some((start, rest)) = product.name.split_once(" - ") else { continue };
-            // The name after the dash too: "Oblivion" is how The Elder Scrolls
-            // IV's add-ons begin.
-            for start in [start, rest] {
-                let start = key(start);
-                if start.len() >= 5 && begins.get(&start).is_none_or(|&held| self.ratings(at) > self.ratings(held)) {
-                    begins.insert(start, at);
-                }
-            }
-        }
+        let names = Names::new(self);
         for (at, title) in titles.iter().enumerate() {
             if !matches!(title.kind, Kind::AddOn | Kind::Update) {
                 continue;
             }
             let by_id = title.game.and_then(|id| self.by_id.get(&id).copied());
-            let found = by_id.or_else(|| {
-                let parts: Vec<&str> = plain(&title.file).split(" - ").collect();
-                let whole = (1..=parts.len()).rev().find_map(|length| {
-                    let name = key(&archive::article_first(&parts[..length].join(" - ")));
-                    let name = ALIASES.iter().find(|(from, _)| *from == name).map_or(name, |(_, to)| (*to).to_string());
-                    names.get(&name).copied()
-                });
-                whole.or_else(|| begins.get(&key(&archive::article_first(parts[0]))).copied())
-            });
+            let found = by_id.or_else(|| names.find(plain(&title.file), |product| title.game.is_some_and(|id| self.products[product as usize].id.is_some_and(|theirs| theirs != id))));
             match found {
                 Some(product) => {
                     self.products[product as usize].addons.push(at as u32);
@@ -601,6 +741,42 @@ mod tests {
         let sets = discsets::group(&titles);
         let shop = Shop::new(&titles, &sets);
         (titles, shop)
+    }
+
+    #[test]
+    fn add_ons_go_to_the_game_they_are_named_for() {
+        let (titles, shop) = shop();
+        let names = Names::new(&shop);
+        for (from, to) in ALIASES {
+            assert!(names.whole.contains_key(&joined(&parts(to))), "{to} is no game, for {from}");
+        }
+        let owner = |name: &str| {
+            let at = titles.iter().position(|t| matches!(t.kind, Kind::AddOn | Kind::Update) && plain(&t.file) == name).unwrap_or_else(|| panic!("no add-on {name}"));
+            shop.owners.get(&(at as u32)).map(|&product| shop.products[product as usize].name.as_str())
+        };
+        for (add_on, game) in [
+            ("Minecraft - Story Mode - Season One - Episode 2 - Assembly Required", "Minecraft - Story Mode - Season One - Episode 1 - The Order of the Stone"),
+            ("Minecraft - Story Mode - Season Two", "Minecraft - Story Mode - Season Two - The Telltale Series"),
+            ("Walking Dead, The - Michonne - Episode 2 - Give No Shelter", "Walking Dead, The - Michonne - Episode 1 - In Too Deep"),
+            ("Walking Dead, The - 400 Days", "The Walking Dead - A Telltale Games Series"),
+            ("Lord of the Rings - War in the North, The - Elf Pack", "The Lord of the Rings - War in the North"),
+            ("Rock Band - 3 Doors Down - Kryptonite", "Rock Band"),
+            ("Tom Clancy's Rainbow Six - Vegas - 2 Gift Pack", "Tom Clancy's Rainbow Six - Vegas 2"),
+            ("Battlefield - Bad Company Conquest", "Battlefield - Bad Company"),
+            ("Red Faction - Armageddon Recon Pack", "Red Faction - Armageddon"),
+            ("Dynasty Warriors - Strikeforce Pack 1", "Dynasty Warriors - Strikeforce"),
+            ("Halo ODST - Drop Sgt Johnson into Firefight", "Halo 3 - ODST"),
+        ] {
+            assert_eq!(owner(add_on), Some(game), "{add_on}");
+        }
+        // Games the list has nothing of: not to be put with their neighbours.
+        for add_on in ["Fist of the North Star - Ken's Rage 2 - Download Pack Chara Pack 1", "Ghostbusters - The Video Game - Ghostbusters Gold Pack", "Guitar Hero - Guitar Hero Track Pack II", "Naruto - The Broken Bond Chunin - Outfit Sasuke", "Operation Flashpoint - Dragon Risin Mission - Pack 1"] {
+            assert_eq!(owner(add_on), None, "{add_on}");
+        }
+        for (&add_on, &product) in &shop.owners {
+            let file = &titles[add_on as usize].file;
+            assert!(!file.starts_with("Minecraft - Story Mode") || shop.products[product as usize].name.contains("Story Mode"), "{file}");
+        }
     }
 
     #[test]
