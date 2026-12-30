@@ -112,7 +112,7 @@ dashboard can move and delete files in the library, so give it a throwaway copy.
 
 | Variable | Effect |
 | --- | --- |
-| `FLUX_PREVIEW_INI` | Text to start `flux.ini` with, such as `theme=blades` |
+| `FLUX_PREVIEW_INI` | Text to start `flux.ini` with, such as `theme=blades`. Without a theme the preview uses NXE, not Flux's default (Prism), as its scenarios' presses are for that |
 | `FLUX_PREVIEW_ONLINE` | Allow downloads |
 | `FLUX_PREVIEW_DISC` | Folder to stand in for the disc drive |
 | `FLUX_PREVIEW_ONLY` | One scenario: `splash`, `page`, `disc`, `download`, `blades`, `prism`, `covers`, `store` or `coming` (games on their way, in the theme and layout of `FLUX_PREVIEW_INI`; `FLUX_PREVIEW_KEYS=down` for lists) |

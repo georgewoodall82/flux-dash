@@ -11,13 +11,13 @@ const RECENT_LIMIT: usize = 12;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeKind {
-    #[default]
     Nxe,
     Coverflow,
     /// Coloured panels that slide across one another, one to a part of the
     /// dashboard.
     Blades,
     /// The chosen game's picture over the whole screen, in its colours.
+    #[default]
     Prism,
 }
 
@@ -215,7 +215,7 @@ impl Default for Config {
             smoothing: 4,
             sounds: true,
             download_covers: true,
-            theme: ThemeKind::Nxe,
+            theme: ThemeKind::Prism,
             accent: 0,
             avatar: true,
             rest_after: 60,
@@ -262,8 +262,8 @@ impl Config {
             let byte = number.and_then(|n| u8::try_from(n).ok());
             match key {
                 "theme" => {
-                    let named = [ThemeKind::Coverflow, ThemeKind::Blades, ThemeKind::Prism].into_iter().find(|theme| theme.name().eq_ignore_ascii_case(value));
-                    config.theme = named.unwrap_or(ThemeKind::Nxe);
+                    let named = [ThemeKind::Nxe, ThemeKind::Coverflow, ThemeKind::Blades, ThemeKind::Prism].into_iter().find(|theme| theme.name().eq_ignore_ascii_case(value));
+                    config.theme = named.unwrap_or_default();
                 }
                 "nxe_list" => config.nxe_list = GameList::parse(value),
                 "coverflow_list" => config.coverflow_list = GameList::parse(value),
@@ -528,6 +528,14 @@ mod tests {
         config.update_token = "github_pat_x".into();
         let kept = Config::parse(&config.serialize());
         assert_eq!((kept.update_check, kept.update_skip.as_str(), kept.update_token.as_str()), (false, "v0.2.0", "github_pat_x"));
+    }
+
+    #[test]
+    fn prism_unless_another_theme_was_saved() {
+        assert_eq!(Config::parse("").theme, ThemeKind::Prism);
+        for theme in [ThemeKind::Nxe, ThemeKind::Coverflow, ThemeKind::Blades, ThemeKind::Prism] {
+            assert_eq!(Config::parse(&Config { theme, ..Config::default() }.serialize()).theme, theme);
+        }
     }
 
     #[test]

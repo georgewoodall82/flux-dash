@@ -210,6 +210,8 @@ fn main() {
     let setup = std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "setup");
     // Settings to start with, such as `boxes=flat`.
     let mut settings = if setup { String::new() } else { "setup=1\n".to_string() };
+    // The scenarios' button presses are for the NXE unless a theme is named.
+    settings.push_str("theme=nxe\n");
     settings.push_str(&std::env::var("FLUX_PREVIEW_INI").unwrap_or_default());
     std::fs::write(root.join("home").join("flux.ini"), settings).expect("settings");
 

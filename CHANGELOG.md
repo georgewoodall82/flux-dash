@@ -6,7 +6,8 @@ Flux's releases. The notes under a version are what its release says.
 
 The first release.
 
-- Four themes, NXE, Coverflow, Blades and Prism, with an animated splash screen.
+- Four themes, Prism (the one it starts with), NXE, Coverflow and Blades, with an
+  animated splash screen.
 - Games from every drive, with covers, details, ratings and a page of their own.
 - A Marketplace: Xbox 360 games, add-ons, homebrew and trainers in one place,
   downloaded straight to the console at the speed of its network port.

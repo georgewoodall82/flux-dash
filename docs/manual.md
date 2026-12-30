@@ -2,7 +2,8 @@
 
 What Flux does and how to use it. To install it see the [README](../README.md); to build it, [BUILDING.md](BUILDING.md).
 
-Flux has four themes: **NXE**, **Coverflow**, **Blades** and **Prism**.
+Flux has four themes: **NXE**, **Coverflow**, **Blades** and **Prism**. It starts
+with Prism; **Theme** in the Start menu changes it.
 
 While it starts, Flux shows its mark in a stream of light, in the accent colour,
 until it has looked through the drives and read the covers on the first screen.
