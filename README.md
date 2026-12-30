@@ -342,6 +342,11 @@ the screen), games like it, and buttons to **Get** it, to see its **Add-ons**, o
 to **Play** it if it is on the console. A game's page in your own library has an
 **Add-ons** button too, which opens them in the store.
 
+Y searches everything by name. What is found is a grid of tiles too: games,
+homebrew, and add-ons over their game's picture, with chips to keep to one kind.
+A game opens its page. An add-on or homebrew package has none, so A asks about
+downloading it.
+
 Games and add-ons come from the Internet Archive. Ratings, genres and dates are
 part of Flux, so the pages open at once; pictures and descriptions come from
 Microsoft's store servers as you look, if **Download game art** is on, and are
@@ -360,11 +365,11 @@ download under way is shown in the corner.
 | | |
 | --- | --- |
 | D-pad or stick | Move about. Up from the top of a grid reaches the genres |
-| A | Open a game or a row's card; on its page, **Get**, then A again to download (for a disc game, the window below) |
+| A | Open a game or a row's card; on its page, **Get**, then A again to download (for a disc game, the screen below) |
 | B | Back, then to Home, then close |
 | LB / RB | The next page of the store |
 | Y | Search everything by name |
-| X | In a grid, change the order: most popular, top rated, newest or by name. In a list, choose the drive |
+| X | In a grid, change the order: most popular, top rated, newest or by name. In a list or before a download, choose the drive |
 | LT / RT | Jump down a grid or list; held, it gathers speed |
 | Start | Sign in, or sign out |
 | Back | Stop the download and clear what waits, after asking; what it had got is deleted |
@@ -381,10 +386,11 @@ an account, so Flux asks you to sign in the first time you download something.
 Add-ons and title updates go into the `Content` folder, where the game finds
 them. For an add-on to unlock, DashLaunch's `contpatch` may need to be on.
 
-Nothing is downloaded until you say so. **Get** first shows what it takes: how
-big the download is, how much it leaves on the drive, how much must be free
-while it installs, and a bar of the drive with all of that on it. X there picks
-another drive. If there is not room, it says how much more is needed.
+Nothing is downloaded until you say so. **Get** first shows what it takes, on a
+page like the game's own: how big the download is, how much it leaves on the
+drive, how much must be free while it installs, and a bar of the drive with all
+of that on it. X there picks another drive. If there is not room, it says how
+much more is needed.
 
 A download is fetched over several connections at once, as download managers do:
 as many as the console's network port can keep up with, 24 to begin with and up
@@ -424,7 +430,7 @@ Each game is one tile, however many releases and discs it has. Press **Get** and
 then A again: Flux picks the release and the discs, and does whatever each disc
 needs.
 
-The window has:
+That screen has:
 
 - **Release**: the region or edition. Left and right step through them; A opens
   the list with languages and sizes. Flux starts with the most complete English
@@ -434,7 +440,7 @@ The window has:
   another day. An install disc the game cannot run without stays ticked.
 - **Install as**: Games on Demand or a folder (below).
 - The drive, what all of it takes, and the download button. Start downloads
-  from anywhere in the window.
+  from anywhere on it.
 
 | Kind of disc | What Flux does |
 | --- | --- |

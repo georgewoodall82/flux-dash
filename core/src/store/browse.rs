@@ -68,6 +68,8 @@ pub enum Tile {
     Package(u32),
     /// The add-ons no game was found for.
     Loose,
+    /// An add-on or title update a search found, among the Archive's titles.
+    Addon(u32),
 }
 
 /// What a grid is of.
@@ -77,6 +79,8 @@ pub enum GridOf {
     Collection(shop::Item),
     Addons,
     Homebrew,
+    /// What the words that head it name.
+    Search,
 }
 
 /// A chip over a grid, which keeps it to a part.
@@ -87,6 +91,10 @@ pub enum Chip {
     /// Homebrew with a newer version than is installed.
     Updates(usize),
     Category(String),
+    /// What a search found, of one kind: and how many.
+    Games(usize),
+    Addons(usize),
+    Homebrew(usize),
 }
 
 impl Chip {
@@ -96,6 +104,9 @@ impl Chip {
             Self::Genre(genre) => shop::GENRES[*genre].1.to_string(),
             Self::Updates(count) => format!("Updates ({count})"),
             Self::Category(name) => name.clone(),
+            Self::Games(count) => format!("Games ({count})"),
+            Self::Addons(count) => format!("Add-ons ({count})"),
+            Self::Homebrew(count) => format!("Homebrew ({count})"),
         }
     }
 }
@@ -159,7 +170,6 @@ pub enum Lines {
     /// A game's add-ons.
     Addons(u32),
     Loose,
-    Search,
 }
 
 pub enum View {
@@ -373,6 +383,7 @@ impl Store {
     fn fill(&self, grid: &mut Grid) {
         let chosen = grid.tile();
         let chip = grid.chips.get(grid.chip).cloned();
+        let found = if grid.of == GridOf::Search { self.search_for(&grid.title) } else { Vec::new() };
         grid.chips = match &grid.of {
             GridOf::Aisle(aisle) => std::iter::once(Chip::All).chain(self.shop.genres(*aisle).into_iter().map(Chip::Genre)).collect(),
             GridOf::Homebrew => {
@@ -389,9 +400,25 @@ impl Store {
                 }
                 chips
             }
+            GridOf::Search => {
+                let count = |of: fn(&Tile) -> bool| found.iter().filter(|tile| of(tile)).count();
+                let kinds: Vec<Chip> = [
+                    Chip::Games(count(|tile| matches!(tile, Tile::Game(_)))),
+                    Chip::Homebrew(count(|tile| matches!(tile, Tile::Package(_)))),
+                    Chip::Addons(count(|tile| matches!(tile, Tile::Addon(_)))),
+                ]
+                .into_iter()
+                .filter(|chip| !matches!(chip, Chip::Games(0) | Chip::Homebrew(0) | Chip::Addons(0)))
+                .collect();
+                // Of one kind, there is nothing to narrow.
+                if kinds.len() < 2 { Vec::new() } else { std::iter::once(Chip::All).chain(kinds).collect() }
+            }
             _ => Vec::new(),
         };
-        grid.chip = chip.and_then(|chip| grid.chips.iter().position(|c| *c == chip || matches!((c, &chip), (Chip::Updates(_), Chip::Updates(_))))).unwrap_or(0);
+        grid.chip = chip.and_then(|chip| grid.chips.iter().position(|c| {
+            // One with a count is the same whatever the count.
+            *c == chip || matches!((c, &chip), (Chip::Updates(_), Chip::Updates(_)) | (Chip::Games(_), Chip::Games(_)) | (Chip::Addons(_), Chip::Addons(_)) | (Chip::Homebrew(_), Chip::Homebrew(_)))
+        })).unwrap_or(0);
         let chip = grid.chips.get(grid.chip).unwrap_or(&Chip::All);
         grid.tiles = match &grid.of {
             GridOf::Aisle(aisle) => {
@@ -417,10 +444,19 @@ impl Store {
                         Chip::All => true,
                         Chip::Updates(_) => self.has_update(title),
                         Chip::Category(name) => title.brew.as_ref().is_some_and(|package| package.category == *name),
-                        Chip::Genre(_) => false,
+                        _ => false,
                     }
                 })
                 .map(Tile::Package)
+                .collect(),
+            GridOf::Search => found
+                .into_iter()
+                .filter(|tile| match chip {
+                    Chip::Games(_) => matches!(tile, Tile::Game(_)),
+                    Chip::Addons(_) => matches!(tile, Tile::Addon(_)),
+                    Chip::Homebrew(_) => matches!(tile, Tile::Package(_)),
+                    _ => true,
+                })
                 .collect(),
         };
         let at = chosen.and_then(|chosen| grid.tiles.iter().position(|&tile| tile == chosen)).unwrap_or(0);
@@ -495,20 +531,18 @@ impl Store {
         self.shown = match lines {
             Lines::Addons(product) => self.shop.products.get(product as usize).map_or_else(Vec::new, |product| product.addons.iter().map(|&at| at as usize).collect()),
             Lines::Loose => self.shop.loose.iter().map(|&at| at as usize).collect(),
-            Lines::Search => self.search_for(),
         };
         self.at = chosen.and_then(|chosen| self.shown.iter().position(|&at| at == chosen)).unwrap_or(self.at).min(self.shown.len().saturating_sub(1));
         self.scroll_list();
     }
 
-    /// Everything the words searched for name: games, the most popular first,
-    /// then homebrew, then add-ons.
-    fn search_for(&self) -> Vec<usize> {
-        if self.query.is_empty() {
+    /// Everything `query` names: games, the most popular first, then
+    /// homebrew, then add-ons.
+    fn search_for(&self, query: &str) -> Vec<Tile> {
+        if query.is_empty() {
             return Vec::new();
         }
-        let query = &self.query;
-        // A game from discs is one line, whichever of its names is searched
+        // A game from discs is one tile, whichever of its names is searched
         // for.
         let mut games: Vec<u32> = (0..self.shop.products.len() as u32)
             .filter(|&at| {
@@ -517,10 +551,9 @@ impl Store {
             })
             .collect();
         self.shop.sort(&mut games, Order::Popular);
-        let games = games.into_iter().map(|at| self.shop.products[at as usize].lead as usize);
-        let brew = self.brew.iter().enumerate().filter(|(_, title)| title.matches(query)).map(|(at, _)| self.titles.len() + at);
-        let added = self.titles.iter().enumerate().filter(|(_, title)| matches!(title.kind, Kind::AddOn | Kind::Update) && title.matches(query)).map(|(at, _)| at);
-        games.chain(brew).chain(added).collect()
+        let brew = self.brew.iter().enumerate().filter(|(_, title)| title.matches(query)).map(|(at, _)| Tile::Package(at as u32));
+        let added = self.titles.iter().enumerate().filter(|(_, title)| matches!(title.kind, Kind::AddOn | Kind::Update) && title.matches(query)).map(|(at, _)| Tile::Addon(at as u32));
+        games.into_iter().map(Tile::Game).chain(brew).chain(added).collect()
     }
 
     fn scroll_list(&mut self) {
@@ -539,14 +572,16 @@ impl Store {
         self.views.push(View::List(lines));
     }
 
-    /// Shows what the words typed name, over what was showing.
+    /// Shows what the words typed name, over what was showing. A new search
+    /// takes the place of the last, and of what was opened from it.
     pub fn search(&mut self, query: &str) {
         self.query = query.trim().to_string();
-        if matches!(self.view(), View::List(Lines::Search)) {
-            self.views.pop();
+        if let Some(at) = self.views.iter().position(|view| matches!(view, View::Grid(grid) if grid.of == GridOf::Search)) {
+            self.views.truncate(at);
         }
         if !self.query.is_empty() {
-            self.open_list(Lines::Search);
+            let grid = self.grid(GridOf::Search, self.query.clone());
+            self.views.push(View::Grid(grid));
         }
     }
 
@@ -617,12 +652,8 @@ impl Store {
     /// Goes back from the view on top, or else out of the store.
     fn back(&mut self) -> Ask {
         if self.views.len() > 1 {
-            if matches!(self.views.pop(), Some(View::List(Lines::Search))) {
+            if matches!(self.views.pop(), Some(View::Grid(grid)) if grid.of == GridOf::Search) {
                 self.query.clear();
-                // A list under it is to be read again.
-                if let View::List(lines) = *self.view() {
-                    self.line_up(lines);
-                }
             }
             if let View::List(lines) = *self.view() {
                 self.line_up(lines);
@@ -713,6 +744,9 @@ impl Store {
                                 Ask::Moved
                             }
                             Some(Tile::Package(at)) => Ask::Download(self.titles.len() + at as usize),
+                            // An add-on has no page: what is asked of it is
+                            // asked at once.
+                            Some(Tile::Addon(at)) => Ask::Download(at as usize),
                             Some(Tile::Loose) => {
                                 self.open_list(Lines::Loose);
                                 Ask::Moved

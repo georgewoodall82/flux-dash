@@ -2,12 +2,13 @@
 
 use super::{Look, button_badge, front, tile};
 use crate::app::WIDTH;
-use crate::archive::Title;
+use crate::archive::{Kind, Title};
 use crate::art::Art;
 use crate::assets::{Face, Icon};
 use crate::canvas::{Canvas, Color, Rect};
+use crate::shopart::Piece;
 use crate::store::{COLUMNS, Chip, GRID_ROWS, Grid, GridOf, Store, Tile};
-use crate::theme::wrap;
+use crate::theme::{size_text, wrap};
 
 const TILE: f32 = 146.0;
 const GAP_DOWN: f32 = 13.0;
@@ -35,7 +36,7 @@ fn sign(title: &Title) -> (Icon, Color) {
 }
 
 /// A homebrew package's tile: its kind's colour and sign, and its name.
-fn package(canvas: &mut Canvas, store: &Store, title: &Title, at: Rect) {
+pub(super) fn package(canvas: &mut Canvas, store: &Store, title: &Title, at: Rect) {
     let (icon, colour) = sign(title);
     canvas.gradient_v(at, colour.mix(Color::BLACK, 0.18), colour.mix(Color::BLACK, 0.68));
     canvas.glow(at.cx(), at.y + at.h * 0.35, at.w * 1.1, at.h * 0.8, colour.mix(Color::WHITE, 0.2).alpha(0.35));
@@ -54,6 +55,41 @@ fn package(canvas: &mut Canvas, store: &Store, title: &Title, at: Rect) {
     canvas.round_frame(at, 2.0, 1.0, Color::WHITE.alpha(0.16));
 }
 
+/// The tile of an add-on or title update: its game's picture, dimmed, under
+/// its own name.
+fn addon(canvas: &mut Canvas, art: &mut Art, store: &Store, at_title: u32, at: Rect) {
+    let Some(title) = store.titles.get(at_title as usize) else { return };
+    let owner = store.shop.owner(at_title);
+    let colour = super::tint(title.kind);
+    match owner.and_then(|owner| tile::of(art, store, owner, Piece::Front)) {
+        Some(picture) => {
+            let uv = tile::fill_uv(&picture, at, picture.banner);
+            let shade = Color::rgb(0x6a6e76);
+            canvas.image_part(at, picture.sized(at.w * canvas.scale(), at.h * canvas.scale()), uv, shade, shade);
+        }
+        None => {
+            canvas.gradient_v(at, colour.mix(Color::BLACK, 0.40), colour.mix(Color::BLACK, 0.78));
+            canvas.icon(super::icon_of(title.kind), at.cx(), at.y + at.h * 0.32, at.w * 0.34, Color::WHITE.alpha(0.55));
+        }
+    }
+    canvas.gradient_v(Rect::new(at.x, at.y + at.h * 0.28, at.w, at.h * 0.72), Color::BLACK.alpha(0.0), Color::BLACK.alpha(0.90));
+    // Its game's name is left off the front of its own, where it has it.
+    let (mut name, _) = super::split_name(&title.name);
+    if let Some(game) = owner.map(|owner| store.shop.products[owner as usize].name.as_str()) {
+        let rest = name.get(..game.len()).filter(|start| start.eq_ignore_ascii_case(game)).map(|_| name[game.len()..].trim_start_matches([' ', '-', ':', '_']));
+        name = rest.filter(|rest| !rest.is_empty()).unwrap_or(name);
+    }
+    let lines = wrap(canvas, Face::Small, name, at.w - 14.0, 3);
+    for (n, line) in lines.iter().enumerate() {
+        canvas.text_mid_center(at.cx(), at.bottom() - 14.0 - (lines.len() - 1 - n) as f32 * 18.0, Face::Small, Color::WHITE, line);
+    }
+    match super::state(store, title) {
+        Some((colour, words)) => super::pill(canvas, at.right() - 6.0, at.y + 17.0, colour, &words),
+        None => super::pill(canvas, at.right() - 6.0, at.y + 17.0, colour.mix(Color::BLACK, 0.2), if title.kind == Kind::Update { "UPDATE" } else { "ADD-ON" }),
+    };
+    canvas.round_frame(at, 2.0, 1.0, Color::WHITE.alpha(0.16));
+}
+
 fn draw_tile(canvas: &mut Canvas, art: &mut Art, store: &Store, grid: &Grid, n: usize, at: Rect) {
     match grid.tiles[n] {
         Tile::Game(product) => {
@@ -69,6 +105,7 @@ fn draw_tile(canvas: &mut Canvas, art: &mut Art, store: &Store, grid: &Grid, n: 
                 package(canvas, store, title, at);
             }
         }
+        Tile::Addon(title) => addon(canvas, art, store, title, at),
         Tile::Loose => {
             canvas.gradient_v(at, Color::rgb(0x3a4352), Color::rgb(0x1b2029));
             canvas.icon(Icon::File, at.cx(), at.y + at.h * 0.34, at.w * 0.34, Color::WHITE.alpha(0.85));
@@ -79,12 +116,14 @@ fn draw_tile(canvas: &mut Canvas, art: &mut Art, store: &Store, grid: &Grid, n: 
     }
 }
 
-fn chips(canvas: &mut Canvas, look: &Look, grid: &Grid) {
+/// The chips, from `from` across.
+fn chips(canvas: &mut Canvas, look: &Look, grid: &Grid, from: f32) {
     let y = look.content.y;
+    let room = look.content.right() - from;
     let wide = |canvas: &Canvas, face: Face, pad: f32| grid.chips.iter().map(|chip| canvas.measure(face, &chip.name()) + pad + 8.0).sum::<f32>();
     // Many sit closer and smaller.
-    let (face, pad) = if wide(canvas, Face::Body, 26.0) <= look.content.w { (Face::Body, 26.0) } else if wide(canvas, Face::Small, 22.0) <= look.content.w { (Face::Small, 22.0) } else { (Face::Small, 10.0) };
-    let mut x = look.content.x;
+    let (face, pad) = if wide(canvas, Face::Body, 26.0) <= room { (Face::Body, 26.0) } else if wide(canvas, Face::Small, 22.0) <= room { (Face::Small, 22.0) } else { (Face::Small, 10.0) };
+    let mut x = from;
     for (i, chip) in grid.chips.iter().enumerate() {
         let name = chip.name();
         let at = Rect::new(x, y, canvas.measure(face, &name) + pad, CHIPS);
@@ -109,7 +148,11 @@ fn chips(canvas: &mut Canvas, look: &Look, grid: &Grid) {
 fn foot(canvas: &mut Canvas, store: &Store, look: &Look, grid: &Grid, cy: f32) {
     let (x, mut right) = (look.content.x, look.content.right());
     let count = grid.tiles.iter().filter(|tile| !matches!(tile, Tile::Loose)).count();
-    let thing = if grid.of == GridOf::Homebrew { "package" } else { "game" };
+    let thing = match grid.of {
+        GridOf::Homebrew => "package",
+        GridOf::Search => "result",
+        _ => "game",
+    };
     right -= canvas.text_mid_right(right, cy, Face::Small, look.dim, &crate::theme::counted(count, thing));
     if matches!(grid.of, GridOf::Aisle(_) | GridOf::Collection(_)) {
         right -= 22.0 + canvas.text_mid_right(right - 22.0, cy, Face::Small, look.ink, grid.order.name());
@@ -126,6 +169,10 @@ fn foot(canvas: &mut Canvas, store: &Store, look: &Look, grid: &Grid, cy: f32) {
             (found.name.clone(), more, store.shop.facts(product).filter(|facts| facts.ratings > 0).map(|facts| facts.rating))
         }
         Some(Tile::Package(at)) => store.brew.get(at as usize).map_or_else(Default::default, |title| (title.name.to_string(), title.brew.as_ref().map_or_else(String::new, |package| super::by_line(package)), None)),
+        Some(Tile::Addon(at)) => store.titles.get(at as usize).map_or_else(Default::default, |title| {
+            let kind = if title.kind == Kind::Update { "Title update" } else { "Add-on" };
+            (title.name.to_string(), format!("{kind}  ·  {}", size_text(title.size)), None)
+        }),
         Some(Tile::Loose) => ("Add-ons for games not in the list".to_string(), String::new(), None),
         None => return,
     };
@@ -140,14 +187,21 @@ fn foot(canvas: &mut Canvas, store: &Store, look: &Look, grid: &Grid, cy: f32) {
 }
 
 pub(super) fn draw(canvas: &mut Canvas, art: &mut Art, store: &Store, look: &Look, grid: &Grid) {
-    let top = if grid.chips.is_empty() {
+    let (x, middle) = (look.content.x, look.content.y + CHIPS / 2.0);
+    if grid.of == GridOf::Search {
+        // Headed by what was searched for, with any chips after it.
+        let words = canvas.fit(Face::Heading, &format!("\"{}\"", grid.title), 420.0);
+        let after = x + canvas.text_mid(x, middle, Face::Heading, look.ink, &words) + 24.0;
+        if !grid.chips.is_empty() {
+            chips(canvas, look, grid, after);
+        }
+    } else if grid.chips.is_empty() {
         // Named, where there are no chips to say what it is.
-        canvas.text_mid(look.content.x, look.content.y + CHIPS / 2.0, Face::Heading, look.ink, &grid.title);
-        look.content.y + CHIPS + UNDER
+        canvas.text_mid(x, middle, Face::Heading, look.ink, &grid.title);
     } else {
-        chips(canvas, look, grid);
-        look.content.y + CHIPS + UNDER
-    };
+        chips(canvas, look, grid, x);
+    }
+    let top = look.content.y + CHIPS + UNDER;
     let rows = GRID_ROWS as f32;
     let tall = rows * TILE + (rows - 1.0) * GAP_DOWN;
     let view = Rect::new(0.0, top - 10.0, WIDTH, tall + 18.0);

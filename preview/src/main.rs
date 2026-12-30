@@ -300,7 +300,7 @@ fn main() {
     // `FLUX_PREVIEW_ONLY=store` pictures the screen for getting games. With
     // `FLUX_PREVIEW_ONLINE` its pictures are fetched as they would be.
     if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "store") {
-        use flux_core::store::{Listing, Page, Phase, View};
+        use flux_core::store::{Listing, Page, Phase};
         preview.settle();
         // Start, down to "Marketplace", open it.
         preview.press(&[pad::START]);
@@ -368,28 +368,57 @@ fn main() {
         preview.shot("store-brew-offer");
         preview.press(&[pad::B]);
         // Searching.
+        // The keys above may have left the store.
+        if !preview.app.model.overlays.iter().any(|overlay| matches!(overlay, Overlay::Store)) {
+            preview.press(&[pad::START]);
+            preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::A]);
+            if matches!(preview.app.model.config.theme, ThemeKind::Nxe | ThemeKind::Blades) {
+                preview.press(&[pad::A]);
+            }
+        }
         preview.app.model.store.turn_to(Page::Home);
         preview.press(&[pad::Y]);
         preview.shot("store-search-keys");
         preview.press(&[pad::B]);
         preview.app.model.store.search("halo");
         preview.shot("store-searched");
-        // A download under way, on a game's page.
-        let title = preview.app.model.store.chosen().cloned().expect("a title");
-        preview.app.model.store.pretend(title, &hdd, Phase::Downloading, 0.42, 4.1e6);
+        preview.press(&[pad::DOWN, pad::RIGHT]);
+        preview.shot("store-searched-moved");
+        // A result opens its page.
+        preview.press(&[pad::A]);
+        preview.shot("store-searched-game");
         preview.press(&[pad::B]);
+        // An add-on has no page: it is asked about at once.
+        preview.press(&[pad::DOWN, pad::A]);
+        preview.shot("store-searched-addon");
+        preview.press(&[pad::B]);
+        // A game of one file, asked for from its page.
+        preview.app.model.store.search("limbo");
+        preview.press(&[pad::A, pad::A]);
+        preview.shot("store-single-offer");
+        preview.press(&[pad::B]);
+        // A homebrew package.
+        preview.app.model.store.turn_to(Page::Homebrew);
+        preview.press(&[pad::A]);
+        preview.shot("store-package-offer");
+        preview.press(&[pad::B]);
+        // A download under way, on a game's page.
+        let title = preview.app.model.store.titles.iter().find(|title| title.name.starts_with("Halo")).cloned().expect("a title");
+        preview.app.model.store.pretend(title, &hdd, Phase::Downloading, 0.42, 4.1e6);
         preview.shot("store-downloading");
         // Disc images, and the question one asks of someone signed in.
         let account = flux_core::archive::Account { email: "me@example.org".into(), name: "Me".into(), credentials: Default::default() };
         preview.app.model.store.account = Some(account);
         preview.app.model.store.search("grand theft auto v");
         preview.press(&[pad::A]);
+        preview.shot("store-disc-page");
+        preview.press(&[pad::A]);
         preview.shot("store-disc-choice");
-        preview.press(&[pad::B]);
-        preview.press(&[pad::B]);
-        if let View::Front(_) = preview.app.model.store.view() {
-            preview.press(&[pad::B]);
-        }
+        preview.press(&[pad::UP, pad::UP, pad::UP, pad::UP]);
+        preview.shot("store-disc-release");
+        preview.press(&[pad::A]);
+        preview.shot("store-disc-releases");
+        preview.press(&[pad::B, pad::B, pad::B, pad::B]);
         preview.shot("store-card");
         return;
     }

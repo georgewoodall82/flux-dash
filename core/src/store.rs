@@ -1159,6 +1159,16 @@ mod tests {
         }
     }
 
+    /// A list of `count` add-ons no game was found for.
+    fn loose(count: usize) -> Store {
+        let mut store = store();
+        list(&mut store, (0..count).map(|i| title(&format!("a{i}.zip"), &format!("Add-on {i}"), Kind::AddOn)).collect());
+        store.turn_to(Page::Addons);
+        store.press(Button::A);
+        assert!(matches!(store.view(), View::List(Lines::Loose)) && store.shown.len() == count);
+        store
+    }
+
     fn page_of(store: &Store) -> &Game {
         match store.view() {
             View::Game(game) => game,
@@ -1240,18 +1250,47 @@ mod tests {
         store.search("game 2");
         // Every word has to be there, wherever: Games 2, 12 and 21 to 24, and
         // then the add-on called Game 20.
-        assert_eq!(store.shown.len(), 7);
-        assert_eq!(store.chosen().unwrap().kind, Kind::Arcade);
-        assert_eq!(store.title_at(store.shown[6]).unwrap().name, "Game 20");
+        assert_eq!(grid(&store).tiles.len(), 7);
+        assert_eq!(grid(&store).chips.iter().map(Chip::name).collect::<Vec<_>>(), ["All", "Games (6)", "Add-ons (1)"]);
+        let Some(&Tile::Addon(added)) = grid(&store).tiles.last() else { panic!("no add-on") };
+        assert_eq!(store.titles[added as usize].name, "Game 20");
+        // A game opens its page, and nothing is downloaded yet.
+        assert_eq!(store.press(Button::A), Ask::Moved);
+        assert!(store.offer.is_none());
+        let product = page_of(&store).product;
+        assert_eq!(store.shop.products[product as usize].kind, Kind::Arcade);
         assert_eq!(store.press(Button::B), Ask::Moved);
-        assert!(store.query.is_empty() && matches!(store.view(), View::Grid(_)));
+        assert_eq!(store.query, "game 2");
+        // An add-on has no page, and is asked for.
+        for _ in 0..6 {
+            store.press(Button::Right);
+        }
+        assert_eq!(store.press(Button::A), Ask::Download(added as usize));
+        // The chips keep it to one kind.
+        store.press(Button::Up);
+        assert!(grid(&store).on_chips);
+        store.press(Button::Right);
+        store.press(Button::Right);
+        assert_eq!(grid(&store).tiles, [Tile::Addon(added)]);
+        assert_eq!(store.press(Button::B), Ask::Moved);
+        assert!(store.query.is_empty() && matches!(store.view(), View::Grid(grid) if grid.of != GridOf::Search));
+    }
+
+    #[test]
+    fn a_new_search_takes_the_place_of_the_last() {
+        let mut store = store();
+        store.search("game 2");
+        store.press(Button::A);
+        store.search("blob");
+        // One kind, so there is nothing to narrow.
+        assert_eq!((grid(&store).tiles.len(), grid(&store).chips.len()), (1, 0));
+        assert_eq!(store.press(Button::B), Ask::Moved);
+        assert!(matches!(store.view(), View::Grid(grid) if grid.of != GridOf::Search));
     }
 
     #[test]
     fn a_list_keeps_the_choice_in_view_and_wraps() {
-        let mut store = store();
-        store.search("game");
-        assert_eq!(store.shown.len(), 25);
+        let mut store = loose(25);
         for _ in 0..ROWS {
             store.press(Button::Down);
         }
@@ -1307,9 +1346,7 @@ mod tests {
 
     #[test]
     fn a_held_trigger_gathers_speed() {
-        let mut store = store();
-        list(&mut store, (0..600).map(|i| title(&format!("g{i}.zip"), "Game", Kind::Arcade)).collect());
-        store.search("game");
+        let mut store = loose(600);
         store.press(Button::Rt);
         assert_eq!(store.at, ROWS);
         for _ in 0..8 {
@@ -1334,9 +1371,8 @@ mod tests {
 
     #[test]
     fn asks_for_what_a_button_means() {
-        let mut store = store();
-        store.search("game 1");
-        assert!(matches!(store.press(Button::A), Ask::Download(at) if store.title_at(at).unwrap().name == "Game 1"));
+        let mut store = loose(3);
+        assert!(matches!(store.press(Button::A), Ask::Download(at) if store.title_at(at).unwrap().name == "Add-on 0"));
         assert_eq!(store.press(Button::X), Ask::NextDrive);
         assert_eq!(store.press(Button::Y), Ask::Search);
         assert_eq!(store.press(Button::Start), Ask::Account);
@@ -1436,21 +1472,27 @@ mod tests {
         store
     }
 
-    /// The line of the list that is the game called `name`, chosen.
-    fn find(store: &mut Store, name: &str) -> usize {
+    /// The games from discs that searching for `name` finds by that name.
+    fn found(store: &mut Store, name: &str) -> Vec<usize> {
         store.search(name);
-        let at = store.shown.iter().position(|&i| store.row_name(i) == name).unwrap_or_else(|| panic!("{name} is not listed"));
-        store.at = at;
-        store.set_of(store.shown[at]).expect("a game from discs")
+        let lead = |tile: &Tile| match *tile {
+            Tile::Game(product) => Some(store.shop.products[product as usize].lead as usize),
+            _ => None,
+        };
+        grid(store).tiles.iter().filter_map(lead).filter(|&at| store.row_name(at) == name).filter_map(|at| store.set_of(at)).collect()
+    }
+
+    fn find(store: &mut Store, name: &str) -> usize {
+        *found(store, name).first().unwrap_or_else(|| panic!("{name} is not listed"))
     }
 
     #[test]
     fn a_game_from_discs_is_one_line_and_two_presses() {
         let mut store = stocked();
-        // Every release of it under the one line.
-        let set = find(&mut store, "Grand Theft Auto V");
-        
-        assert_eq!(store.shown.iter().filter(|&&i| store.set_of(i).is_some() && store.row_name(i) == "Grand Theft Auto V").count(), 1);
+        // Every release of it under the one tile.
+        let sets = found(&mut store, "Grand Theft Auto V");
+        assert_eq!(sets.len(), 1);
+        let set = sets[0];
         assert_eq!(store.shape(set), (2, 2));
         store.open_pick(set, "");
         let pick = store.pick.as_ref().unwrap();
