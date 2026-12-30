@@ -259,128 +259,99 @@ fn main() {
         preview.shot("covers-usual");
         return;
     }
-    // `FLUX_PREVIEW_ONLY=store` pictures the screen for getting games.
+    // `FLUX_PREVIEW_ONLY=store` pictures the screen for getting games. With
+    // `FLUX_PREVIEW_ONLINE` its pictures are fetched as they would be.
     if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "store") {
+        use flux_core::store::{Listing, Page, Phase, View};
         preview.settle();
-        // The blades list the pages down the screen; left and right are
-        // for the blades themselves.
-        let (next, last) = if preview.app.model.config.theme == flux_core::config::ThemeKind::Blades { (pad::DOWN, pad::UP) } else { (pad::RIGHT, pad::LEFT) };
         // Start, down to "Marketplace", open it.
         preview.press(&[pad::START]);
-        preview.shot("store-menu");
         preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::A]);
-        preview.shot("store-hub-loading");
+        // The NXE and the blades have a tab for it, to press A on.
+        use flux_core::config::ThemeKind;
+        if matches!(preview.app.model.config.theme, ThemeKind::Nxe | ThemeKind::Blades) {
+            preview.shot("store-tab");
+            preview.press(&[pad::A]);
+        }
+        preview.shot("store-loading");
         // The list is read away from the drawing loop.
-        while preview.app.model.store.listing == flux_core::store::Listing::Loading {
+        while preview.app.model.store.listing == Listing::Loading {
             preview.frame(0);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        preview.shot("store-hub");
-        preview.press(&[next]);
-        preview.shot("store-hub-dlc");
+        preview.shot("store-home");
+        preview.press(&[pad::RIGHT, pad::RIGHT]);
+        preview.shot("store-home-hero");
+        preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::RIGHT]);
+        preview.shot("store-home-popular");
+        preview.press(&[pad::DOWN]);
+        preview.shot("store-home-series");
         preview.press(&[pad::A]);
-        preview.shot("store-dlc");
+        preview.shot("store-series");
         preview.press(&[pad::A]);
-        preview.shot("store-dlc-offer");
-        // Back to the hub, and on to the homebrew, which is fetched.
-        preview.press(&[pad::B, pad::B, next, pad::A]);
+        preview.shot("store-game");
+        preview.press(&[pad::DOWN]);
+        preview.shot("store-game-shots");
+        preview.press(&[pad::A]);
+        preview.shot("store-screenshot");
+        preview.press(&[pad::B, pad::DOWN]);
+        preview.shot("store-game-similar");
+        preview.press(&[pad::UP, pad::UP, pad::UP, pad::UP, pad::UP]);
+        // Its add-ons, by the button for them.
+        preview.press(&[pad::RIGHT, pad::RIGHT, pad::A]);
+        preview.shot("store-addons-list");
+        preview.press(&[pad::B, pad::LEFT, pad::LEFT, pad::A]);
+        preview.shot("store-offer");
+        preview.press(&[pad::B, pad::B, pad::B]);
+        preview.press(&[pad::RB]);
+        preview.shot("store-games");
+        preview.press(&[pad::DOWN, pad::RIGHT, pad::RIGHT]);
+        preview.shot("store-games-moved");
+        preview.press(&[pad::UP, pad::UP, pad::RIGHT, pad::RIGHT]);
+        preview.shot("store-games-chip");
+        preview.press(&[pad::DOWN, pad::X]);
+        preview.shot("store-games-rated");
+        preview.press(&[pad::RB]);
+        preview.shot("store-arcade");
+        preview.press(&[pad::RB]);
+        preview.shot("store-indie");
+        preview.press(&[pad::RB]);
+        preview.shot("store-addons");
+        preview.press(&[pad::A]);
+        preview.shot("store-addons-of");
+        preview.press(&[pad::B, pad::RB]);
         preview.shot("store-brew-loading");
         while preview.app.model.store.checking() {
             preview.frame(0);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         preview.shot("store-brew");
-        // Pretend one of them was installed at an older version.
-        let title = preview.app.model.store.chosen().cloned();
-        if let Some(package) = title.and_then(|title| title.brew) {
-            preview.app.model.store.brew_installed.push(flux_core::homebrew::Installed { key: package.key.clone(), version: "0.1".into(), folder: PathBuf::from(".") });
-            preview.app.model.store.refilter();
-            preview.shot("store-brew-update");
-        }
         preview.press(&[pad::A]);
         preview.shot("store-brew-offer");
-        preview.press(&[pad::B, pad::RIGHT, pad::RIGHT, pad::RIGHT]);
-        preview.shot("store-brew-tab");
-        // And the games, from the hub.
-        preview.press(&[pad::B, last, last, pad::A]);
-        preview.shot("store-list");
-        preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN]);
-        preview.shot("store-scrolled");
+        preview.press(&[pad::B]);
+        // Searching.
+        preview.app.model.store.turn_to(Page::Home);
+        preview.press(&[pad::Y]);
+        preview.shot("store-search-keys");
+        preview.press(&[pad::B]);
+        preview.app.model.store.search("halo");
+        preview.shot("store-searched");
+        // A download under way, on a game's page.
+        let title = preview.app.model.store.chosen().cloned().expect("a title");
+        preview.app.model.store.pretend(title, &hdd, Phase::Downloading, 0.42, 4.1e6);
+        preview.press(&[pad::B]);
+        preview.shot("store-downloading");
         // Disc images, and the question one asks of someone signed in.
-        preview.press(&[pad::RB]);
-        preview.shot("store-discs");
         let account = flux_core::archive::Account { email: "me@example.org".into(), name: "Me".into(), credentials: Default::default() };
         preview.app.model.store.account = Some(account);
+        preview.app.model.store.search("grand theft auto v");
         preview.press(&[pad::A]);
         preview.shot("store-disc-choice");
         preview.press(&[pad::B]);
-        // Games of several discs, found by name.
-        for (shot, name) in [("gta", "grand theft auto v"), ("halo", "halo 4"), ("odyssey", "lost odyssey"), ("borderlands", "borderlands"), ("noire", "l.a. noire")] {
-            preview.app.model.store.query = name.to_string();
-            preview.app.model.store.at = 0;
-            preview.app.model.store.refilter();
-            let store = &preview.app.model.store;
-            let at = store.shown.iter().position(|&i| store.row_name(i).eq_ignore_ascii_case(name));
-            preview.app.model.store.at = at.unwrap_or(0);
-            preview.shot(&format!("store-{shot}-list"));
-            preview.press(&[pad::A]);
-            preview.shot(&format!("store-{shot}"));
-            if shot == "odyssey" {
-                preview.press(&[pad::UP, pad::UP, pad::A]);
-                preview.shot("store-odyssey-fewer");
-                preview.press(&[pad::UP, pad::UP, pad::UP, pad::UP, pad::A]);
-                preview.shot("store-odyssey-releases");
-                preview.press(&[pad::B]);
-            }
+        preview.press(&[pad::B]);
+        if let View::Front(_) = preview.app.model.store.view() {
             preview.press(&[pad::B]);
         }
-        preview.app.model.store.query.clear();
-        preview.app.model.store.at = 0;
-        preview.app.model.store.refilter();
-        let title = preview.app.model.store.chosen().cloned().expect("a disc");
-        preview.app.model.store.pretend(title, &hdd, flux_core::store::Phase::Converting, 0.37, 0.0);
-        preview.shot("store-converting");
-        preview.app.model.store.active = None;
-        preview.app.model.store.account = None;
-        preview.press(&[pad::RB]);
-        preview.shot("store-arcade");
-        // Searching.
-        preview.press(&[pad::Y]);
-        preview.shot("store-search-keys");
-        preview.press(&[pad::A, pad::START]);
-        preview.shot("store-searched");
-        // A download is offered first, and accepting it asks for the sign-in.
-        preview.press(&[pad::A]);
-        preview.shot("store-offer");
-        preview.press(&[pad::A]);
-        preview.shot("store-signin");
-        preview.press(&[pad::A]);
-        preview.shot("store-email");
-        preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::A, pad::START]);
-        preview.press(&[pad::A, pad::RIGHT, pad::A]);
-        preview.shot("store-password");
-        preview.press(&[pad::RB]);
-        preview.shot("store-password-shown");
-        // Away from the keyboard, the form and the offer.
-        preview.press(&[pad::B, pad::B, pad::B]);
-        // A download under way.
-        let title = preview.app.model.store.chosen().cloned().expect("a title");
-        preview.app.model.store.pretend(title, &hdd, flux_core::store::Phase::Downloading, 0.42, 4.1e6);
-        preview.shot("store-downloading");
-        // A disc converted as it comes.
-        if let Some(active) = &mut preview.app.model.store.active {
-            active.beside = Some(flux_core::store::Beside { unpacking: false, done: active.total * 3 / 10, total: active.total });
-        }
-        preview.shot("store-converting-too");
-        if let Some(active) = &mut preview.app.model.store.active {
-            active.beside = None;
-        }
-        preview.app.model.store.trouble = Some(("Abyss Odyssey".to_string(), "The archive is busy: try again in a minute".to_string()));
-        preview.app.model.store.active = None;
-        preview.shot("store-trouble");
-        let title = preview.app.model.store.chosen().cloned().expect("a title");
-        preview.app.model.store.pretend(title, &hdd, flux_core::store::Phase::Unpacking, 0.8, 0.0);
-        preview.press(&[pad::B]);
         preview.shot("store-card");
         return;
     }

@@ -8,6 +8,11 @@
 // packets lost besides, RATE=100 the port's megabits. ORDER=1 has the console
 // throw away what comes after a lost packet, so that it is all sent again.
 // EVERY=20 OUT=3 loses everything for 3 s in each 20.
+//
+// The two servers can differ, as the Archive's do. WAIT_MOST=900 makes each
+// answer take from WAIT up to that long. WAIT2, WAIT2_MOST and TRIP2 are the
+// same and the round trip for the second (10.9.0.3). FROM=40 SILENT=8 has the
+// first one's packets all lost for 8 s, 40 s in.
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -42,7 +47,7 @@ fn sum(parts: &[&[u8]]) -> u16 {
 }
 
 /// The port: what does not fit its buffer is gone.
-struct Port { free: Instant, rate: f64, buffer: f64, loss: f64, seed: u64, sent: u64, dropped: u64, order: bool, dead: [f64; 2], begun: Instant, out: Sender<(Instant, Vec<u8>)> }
+struct Port { free: Instant, rate: f64, buffer: f64, loss: f64, seed: u64, sent: u64, dropped: u64, order: bool, dead: [f64; 2], silent: [f64; 2], begun: Instant, out: Sender<(Instant, Vec<u8>)> }
 
 impl Port {
     fn pass(&mut self, packet: Vec<u8>) -> bool { self.carry(packet, true) }
@@ -55,7 +60,10 @@ impl Port {
         self.free = self.free.max(now);
         let queued = (self.free - now).as_secs_f64() * self.rate;
         let dead = self.dead[0] > 0.0 && self.begun.elapsed().as_secs_f64() % self.dead[0] > self.dead[0] - self.dead[1];
-        if dead || queued + packet.len() as f64 > self.buffer || ((self.seed >> 11) as f64 / 9007199254740992.0) < self.loss {
+        // The first server's way is gone for a while.
+        let since = self.begun.elapsed().as_secs_f64();
+        let silent = packet[12..16] == [10, 9, 0, 1] && since >= self.silent[0] && since < self.silent[0] + self.silent[1];
+        if dead || silent || queued + packet.len() as f64 > self.buffer || ((self.seed >> 11) as f64 / 9007199254740992.0) < self.loss {
             self.dropped += 1;
             return false;
         }
@@ -68,7 +76,7 @@ impl Port {
 /// Offsets count from the first byte sent; the sequence number is one more.
 struct Conn {
     key: Key, heard: u32, una: u64, next: u64, most: u64, window: u64, scale: u8, cwnd: f64,
-    dups: u32, recover: Option<u64>, timer: Option<Instant>, backoff: u32, pace: Instant,
+    dups: u32, recover: Option<u64>, timer: Option<Instant>, backoff: u32, pace: Instant, trip: Duration,
     end: u64, heads: BTreeMap<u64, Vec<u8>>, asked: Vec<u8>, waiting: VecDeque<(Instant, u64, u64)>,
     /// How far what has come goes with nothing missing, and when it says so of
     /// what it threw away.
@@ -172,7 +180,11 @@ fn main() {
     let argument = |n: usize| std::env::args().nth(n).unwrap().parse::<f64>().unwrap();
     let setting = |name: &str, usual: f64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(usual);
     let trip = Duration::from_secs_f64(argument(2) / 1000.0);
-    let wait = Duration::from_secs_f64(setting("WAIT", 300.0) / 1000.0);
+    let wait = setting("WAIT", 300.0);
+    // Each server's answers take from and to this long, in ms.
+    let waits = [[wait, setting("WAIT_MOST", wait)], [setting("WAIT2", wait), setting("WAIT2_MOST", setting("WAIT2", wait))]];
+    let trips = [trip, Duration::from_secs_f64(setting("TRIP2", argument(2)) / 1000.0)];
+    let mut dice = 0x2545_f491_4f6c_dd1du64;
     let (mut back, mut from) = { let t = tun("tb"); (t.try_clone().unwrap(), t) };
     let (out, queue) = channel::<(Instant, Vec<u8>)>();
     std::thread::spawn(move || for (at, packet) in queue {
@@ -180,8 +192,8 @@ fn main() {
         let _ = back.write(&packet);
     });
     let (heard, inbox) = channel::<(Instant, Vec<u8>)>();
-    std::thread::spawn(move || { let mut packet = [0; 2000]; loop { let n = from.read(&mut packet).unwrap(); heard.send((Instant::now() + trip, packet[..n].to_vec())).unwrap(); } });
-    let mut port = Port { free: Instant::now(), rate: setting("RATE", 100.0) * 1e6 / 8.0, buffer: argument(1), loss: setting("LOSS", 0.0), seed: 88172645463325252, sent: 0, dropped: 0, order: setting("ORDER", 0.0) > 0.0, dead: [setting("EVERY", 0.0), setting("OUT", 0.0)], begun: Instant::now(), out };
+    std::thread::spawn(move || { let mut packet = [0; 2000]; loop { let n = from.read(&mut packet).unwrap(); heard.send((Instant::now() + trips[usize::from(n > 19 && packet[19] == 3)], packet[..n].to_vec())).unwrap(); } });
+    let mut port = Port { free: Instant::now(), rate: setting("RATE", 100.0) * 1e6 / 8.0, buffer: argument(1), loss: setting("LOSS", 0.0), seed: 88172645463325252, sent: 0, dropped: 0, order: setting("ORDER", 0.0) > 0.0, dead: [setting("EVERY", 0.0), setting("OUT", 0.0)], silent: [setting("FROM", 0.0), setting("SILENT", 0.0)], begun: Instant::now(), out };
     let mut conns: HashMap<Key, Conn> = HashMap::new();
     let (mut coming, mut told) = (VecDeque::new(), Instant::now());
     let mut due = Instant::now();
@@ -192,8 +204,9 @@ fn main() {
             Err(_) => return,
         }
         let now = Instant::now();
-        while coming.front().is_some_and(|(at, _)| *at <= now) {
-            let p = coming.pop_front().unwrap().1;
+        // The nearer server's packets overtake the farther one's.
+        while let Some(due) = coming.iter().position(|(at, _)| *at <= now) {
+            let p = coming.remove(due).unwrap().1;
             if p.len() < 40 || p[0] >> 4 != 4 || p[9] != 6 { continue }
             let t = &p[(p[0] & 15) as usize * 4..];
             let short = |i: usize| u16::from_be_bytes([t[i], t[i + 1]]);
@@ -204,12 +217,13 @@ fn main() {
             if flags & 2 != 0 {
                 let (mut scale, mut i) = (0, 20);
                 while i < head { match t[i] { 0 => break, 1 => i += 1, kind => { if kind == 3 { scale = t[i + 2] } i += t[i + 1].max(2) as usize } } }
-                let conn = Conn { key, heard: long(4).wrapping_add(1), una: 0, next: 0, most: 0, window: u64::from(short(14)), scale, cwnd: 10.0, dups: 0, recover: None, timer: None, backoff: 0, pace: now, end: 0, heads: BTreeMap::new(), asked: Vec::new(), waiting: VecDeque::new(), got: 0, thrown: VecDeque::new() };
+                let conn = Conn { key, heard: long(4).wrapping_add(1), una: 0, next: 0, most: 0, window: u64::from(short(14)), scale, cwnd: 10.0, dups: 0, recover: None, timer: None, backoff: 0, pace: now, trip: trips[usize::from(p[19] == 3)], end: 0, heads: BTreeMap::new(), asked: Vec::new(), waiting: VecDeque::new(), got: 0, thrown: VecDeque::new() };
                 port.pass(conn.packet(0x12, 0, &[2, 4, 5, 0xb4, 1, 3, 3, 0], &[]));
                 conns.insert(key, conn);
                 continue;
             }
             let Some(conn) = conns.get_mut(&key) else { continue };
+            let trip = conn.trip;
             let data = &t[head..];
             let (before, window) = (conn.window, u64::from(short(14)) << conn.scale);
             conn.window = window;
@@ -220,6 +234,11 @@ fn main() {
                 while let Some(end) = conn.asked.windows(4).position(|w| w == b"\r\n\r\n") {
                     let text = String::from_utf8_lossy(&conn.asked.drain(..end + 4).collect::<Vec<_>>()).to_lowercase();
                     let range = text.lines().find_map(|l| l.strip_prefix("range: bytes=")).and_then(|r| r.split_once('-')).unwrap();
+                    dice ^= dice << 13;
+                    dice ^= dice >> 7;
+                    dice ^= dice << 17;
+                    let [least, most] = waits[usize::from(key.1[3] == 3)];
+                    let wait = Duration::from_secs_f64((least + (most - least).max(0.0) * (dice % 1000) as f64 / 1000.0) / 1000.0);
                     conn.waiting.push_back((now + wait, range.0.trim().parse().unwrap(), range.1.trim().parse().unwrap_or(LENGTH - 1)));
                 }
             }
@@ -227,8 +246,8 @@ fn main() {
             if flags & 1 != 0 { let reset = conn.packet(4, 1 + conn.next as u32, &[], &[]); port.pass(reset); conns.remove(&key); }
         }
         due = now + Duration::from_millis(50);
-        for conn in conns.values_mut() { if let Some(at) = conn.work(now, trip, &mut port) { due = due.min(at) } }
-        if let Some((at, _)) = coming.front() { due = due.min(*at) }
+        for conn in conns.values_mut() { if let Some(at) = conn.work(now, conn.trip, &mut port) { due = due.min(at) } }
+        if let Some(at) = coming.iter().map(|(at, _)| *at).min() { due = due.min(at) }
         due = due.max(now + Duration::from_micros(300));
         if told.elapsed() > Duration::from_secs(5) {
             eprintln!("  port: {} of {} packets dropped, {} connections", port.dropped, port.sent, conns.len());

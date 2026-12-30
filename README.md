@@ -101,13 +101,20 @@ one that does, at the first start with a network. When XboxUnity has none or doe
 again at a later start. The picture, developer and description shown by the
 game list come from Microsoft's store servers and go into a `Details` folder.
 
+What neither has of an Xbox 360 or arcade game comes from the
+[LaunchBox Games Database](https://gamesdb.launchbox-app.com): the front of the
+box, a wide picture, the description, rating (from that site's users), date,
+genre and makers. The game is known by its name or its title ID, so one in a
+badly named folder is still found.
+
 What is downloaded is shown at once and written to the drive afterwards, one
 file at a time, as USB drives can take seconds over each. The card stays while
 files are still being written, and says so when Flux is on a USB drive. A game
 started or a console switched off before then loses nothing but those files,
 which are downloaded again next time.
 
-This sends the title IDs of your games to those two services; turn it off under
+This sends the title IDs of your games to those two services (LaunchBox's
+server is only asked for pictures, by their file names); turn it off under
 Settings, Library, **Download game art**. **Scan drives again** looks once more
 for covers that were not found. Homebrew and emulators keep a blank case.
 
@@ -120,6 +127,13 @@ same reason uploads cannot be resumed (downloads can). Set the client to plain
 FTP, not FTPS or SFTP. Games cannot be started while a file is being moved.
 Cancelling an upload by closing the data connection alone looks to any FTP
 server like the end of the file, unless the client says how long it is first.
+
+**From another machine:** Flux does what a file called `remote.txt` in its own
+folder says, sent over FTP, and then deletes it: `status`, `restart` (start
+`flux.xex` anew, as after sending a new one), `download <file name in the
+Archive's list>` and `stop <file name>`, one to a line. It downloads only when
+nothing else is downloading. From the first of them on, `remote-status.txt` says
+how things go.
 
 **Disc drive:** the game in the drive is shown by name in every theme and can
 be started from there: in place of the tray card under NXE, on the Play button
@@ -284,31 +298,56 @@ same way. `boot.log` lists what was found.
 
 ## Marketplace
 
-The Marketplace has three pages. In NXE it is the channel above My Xbox, one
-press up, and in Blades the orange blade left of Home; in Prism and Coverflow,
-Start then **Marketplace** offers the three. B goes back from a page to them.
-(Start then Marketplace goes to the tab in NXE and Blades.)
+One store for everything that can be had: games, add-ons and homebrew. In NXE it
+is the channel above My Xbox, one press up, and in Blades the orange blade left
+of Home; in Prism and Coverflow, Start then **Marketplace** opens it. (Start then
+Marketplace goes to the tab in NXE and Blades.)
 
-| Page | What is on it | From |
-| --- | --- | --- |
-| Xbox 360 Games | Discs, Arcade and Indie games | The Internet Archive |
-| DLC | Add-ons and title updates | The Internet Archive |
-| Homebrew | Emulators, apps, homebrew games, dashboards and plugins | [ConsoleMods.org](https://consolemods.org) |
+Along the top are its pages, which LB and RB move between:
 
-The Marketplace looks like the theme you use:
-
-| Theme | The Marketplace |
+| Page | What is on it |
 | --- | --- |
-| NXE | A channel of cards in an orange room, then dark slates with a green line on your choice |
-| Blades | A blade of its own, then orange pages with ruled lists |
-| Prism | Large names on a dark screen, your choice in white |
-| Coverflow | As Prism, in its purple, over its floor |
+| Home | Featured games, add-ons for the games you have, what is popular, series and publishers, top rated, hidden gems and more, a row at a time. The featured games change daily |
+| Games | Every Xbox 360 disc game, by genre |
+| Arcade | Xbox LIVE Arcade games, by genre |
+| Indie | Xbox LIVE Indie Games, by genre |
+| Add-ons | The games that have add-ons or title updates, yours first |
+| Homebrew | Emulators, apps, homebrew games, dashboards and plugins from [ConsoleMods.org](https://consolemods.org) |
 
-A colour chosen under Appearance repaints it too. In every theme the list is on
-the left, more about the chosen title on the right, and the download under way
-along the bottom.
+Games are shown as tiles with the box's banner down the side. Choosing one opens
+its page: what it is, who made it, how players rated it, screenshots (A to fill
+the screen), games like it, and buttons to **Get** it, to see its **Add-ons**, or
+to **Play** it if it is on the console. A game's page in your own library has an
+**Add-ons** button too, which opens them in the store.
 
-### Games and DLC
+Games and add-ons come from the Internet Archive. Ratings, genres and dates are
+part of Flux, so the pages open at once; pictures and descriptions come from
+Microsoft's store servers as you look, if **Download game art** is on, and are
+kept in the `Store` and `Details` folders beside `flux.xex`. What Microsoft has
+nothing of comes from the
+[LaunchBox Games Database](https://gamesdb.launchbox-app.com) instead: the box,
+wide picture, screenshots, description, rating (from that site's users), date
+and makers. Some games, many of them Japanese or very obscure, have nothing in
+either.
+
+The store is laid out alike in every theme and takes each one's colours: NXE's
+orange room and dark slate, the Blades' orange pages, and the dark screens of
+Prism and Coverflow. A colour chosen under Appearance repaints it too. The
+download under way is shown in the corner.
+
+| | |
+| --- | --- |
+| D-pad or stick | Move about. Up from the top of a grid reaches the genres |
+| A | Open a game or a row's card; on its page, **Get**, then A again to download (for a disc game, the window below) |
+| B | Back, then to Home, then close |
+| LB / RB | The next page of the store |
+| Y | Search everything by name |
+| X | In a grid, change the order: most popular, top rated, newest or by name. In a list, choose the drive |
+| LT / RT | Jump down a grid or list; held, it gathers speed |
+| Start | Sign in, or sign out |
+| Back | Stop the download and clear what waits, after asking; what it had got is deleted |
+
+### Games and add-ons
 
 These are two Xbox 360 collections kept on the Internet Archive: the digital one
 (`microsoft_xbox360_digital_part1` to `part7`: Arcade titles, Indie games, some
@@ -320,25 +359,13 @@ an account, so Flux asks you to sign in the first time you download something.
 Add-ons and title updates go into the `Content` folder, where the game finds
 them. For an add-on to unlock, DashLaunch's `contpatch` may need to be on.
 
-Nothing is downloaded until you say so. Choosing a title first shows what it
-takes: how big the download is, how much it leaves on the drive, how much must
-be free while it installs, and a bar of the drive with all of that on it. X
-there picks another drive. If there is not room, it says how much more is
-needed.
-
-| | |
-| --- | --- |
-| A | See what the chosen title takes, then A again to download it (for a disc game, the window below) |
-| X | Choose which drive games are saved to; each press moves to the next |
-| Y | Search by name |
-| D-pad left / right, LB / RB | Change section |
-| LT / RT | Jump up or down the list a screenful; held, it gathers speed |
-| Start | Sign in, or sign out |
-| Back | Stop the download and clear what waits, after asking; what it had got is deleted |
-| B | Back to the three pages, and from there close |
+Nothing is downloaded until you say so. **Get** first shows what it takes: how
+big the download is, how much it leaves on the drive, how much must be free
+while it installs, and a bar of the drive with all of that on it. X there picks
+another drive. If there is not room, it says how much more is needed.
 
 A download is fetched over several connections at once, as download managers do:
-as many as the console's network port can keep up with, 16 to begin with and up
+as many as the console's network port can keep up with, 24 to begin with and up
 to 60 from a slow server. It comes from two of the Archive's servers where both
 have it.
 It shows a bar with how much has come, how fast and how long is left.
@@ -371,9 +398,9 @@ what is installed, and for what other downloads in line are still to take.
 
 ### Disc games
 
-Each game is one line, however many releases and discs it has. Press A and then
-A again to get it: Flux picks the release and the discs, and does whatever each
-disc needs.
+Each game is one tile, however many releases and discs it has. Press **Get** and
+then A again: Flux picks the release and the discs, and does whatever each disc
+needs.
 
 The window has:
 
@@ -424,7 +451,7 @@ The conversion is that of
 [iso2god-next](https://github.com/georgewoodall82/iso2god-next), and gives the
 same files.
 
-Indie games are listed with the Arcade games. The console starts them with its
+The console starts Indie games with its
 own Indie launcher, and only from the hard drive, so download them there. If one
 will not start, turn on `contpatch` and `fakelive` in DashLaunch.
 
@@ -444,7 +471,7 @@ to open.
 The lists are those of the Aurora script "Homebrew Store", by Derf, Cheato and
 Eduardo Henrique. They are fetched afresh each time you open the page, so what
 is new shows at once, and anything installed from here whose list now names
-another version is marked **Update** and gathered under an **Updates** section.
+another version is marked **Update** and gathered under **Updates**.
 No account is needed.
 
 Choosing an entry shows what it is and where it will go: `Apps`, `Homebrew`,

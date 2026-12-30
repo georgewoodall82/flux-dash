@@ -21,6 +21,24 @@ use crate::files::{self, FileManager};
 use crate::library::{Category, Game};
 use crate::picker::{self, Picker};
 
+/// The colour of a rating's stars, where the background is dark enough.
+const GOLD: Color = Color::rgb(0xffc83d);
+
+/// Five stars with `rating`, in hundredths, of them filled, `size` each, from
+/// `x`.
+fn stars(canvas: &mut Canvas, x: f32, cy: f32, size: f32, rating: u16, lit: Color, unlit: Color) {
+    for n in 0..5 {
+        let at = x + size * (n as f32 + 0.5);
+        canvas.icon(Icon::Star, at, cy, size, unlit);
+        let share = (f32::from(rating) / 100.0 - n as f32).clamp(0.0, 1.0);
+        if share > 0.0 {
+            canvas.clipped(Rect::new(at - size / 2.0, cy - size * 0.6, size * share, size * 1.2), |canvas| {
+                canvas.icon(Icon::Star, at, cy, size, lit);
+            });
+        }
+    }
+}
+
 struct Accent {
     name: &'static str,
     /// Light, middle and dark shades.
@@ -1137,7 +1155,7 @@ pub fn draw_overlays(canvas: &mut Canvas, art: &mut Art, model: &Model) {
             Overlay::Copy(job) => copy_window(canvas, model, job),
             Overlay::Keyboard(naming) => keyboard_window(canvas, model, naming),
             Overlay::Covers(picker) => cover_window(canvas, art, model, picker),
-            Overlay::Store => store::draw(canvas, model),
+            Overlay::Store => store::draw(canvas, art, model),
             // Drawn with the art it needs, before the windows over it.
             Overlay::Page(_) => {}
         }

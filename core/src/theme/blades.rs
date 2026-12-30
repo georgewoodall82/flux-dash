@@ -111,12 +111,15 @@ fn entries(model: &Model, vane: usize) -> Vec<Entry> {
     let act = |action| Does::Act(action);
     let category = |category| Filter::Category(category);
     match vane {
-        MARKET => Page::CHOICES
+        MARKET => Page::ALL
             .into_iter()
             .map(|page| {
                 let (icon, about) = match page {
-                    Page::Games => (Icon::Disc, "Discs, Arcade and Indie games from the Internet Archive."),
-                    Page::Dlc => (Icon::Star, "Add-ons and title updates for the games you play."),
+                    Page::Home => (Icon::Home, "What is popular, and what to play next."),
+                    Page::Games => (Icon::Disc, "Xbox 360 games from the Internet Archive."),
+                    Page::Arcade => (Icon::Arcade, "Xbox LIVE Arcade games."),
+                    Page::Indie => (Icon::Gamepad, "Xbox LIVE Indie Games."),
+                    Page::Addons => (Icon::Star, "Add-ons and title updates for the games you play."),
                     _ => (Icon::Homebrew, "Emulators, apps, games and dashboards from ConsoleMods."),
                 };
                 entry(icon, page.name(), "", about, act(Action::OpenStorePage(page)))
@@ -785,7 +788,7 @@ fn content(canvas: &mut Canvas, art: &mut Art, model: &Model, vane: usize, at: f
             y += 33.0;
         }
         if vane == MARKET {
-            let count = store::market_count(&model.store, Page::CHOICES[cursor.min(Page::CHOICES.len() - 1)]);
+            let count = store::market_count(&model.store, Page::ALL[cursor.min(Page::ALL.len() - 1)]);
             canvas.text(side, y + 6.0, Face::Small, ink.alpha(0.75), &count);
         }
     }

@@ -401,6 +401,16 @@ impl<'a> Canvas<'a> {
         self.turn = outer;
     }
 
+    /// As [`Self::sideways`] the other way up: top to the left, so that
+    /// lettering reads upward.
+    pub fn sideways_up(&mut self, rect: Rect, unit: f32, draw: impl FnOnce(&mut Self, Rect)) {
+        let across = Rect::new(rect.x, rect.y, rect.h / unit, rect.w / unit);
+        let to = [[rect.x, rect.bottom()], [rect.x, rect.y], [rect.right(), rect.y], [rect.right(), rect.bottom()]];
+        let outer = self.turn.replace(Warp::new(across, to));
+        draw(self, across);
+        self.turn = outer;
+    }
+
     /// Draws with everything outside `rect` cut off.
     pub fn clipped(&mut self, rect: Rect, draw: impl FnOnce(&mut Self)) {
         let x = |v: f32| (self.origin[0] + v * self.scale).round() as i32;

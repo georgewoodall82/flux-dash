@@ -499,7 +499,7 @@ fn decode(bytes: &[u8], limit: [u32; 2]) -> Option<Levels> {
 fn decode_file(path: &Path, limit: [u32; 2]) -> Option<(Levels, (u32, Option<u64>), String)> {
     let started = Instant::now();
     // From memory there is no time yet: it is taken when the copy is written.
-    let (bytes, stamp) = match drive::waiting(path) {
+    let (bytes, stamp) = match drive::kept(path).or_else(|| drive::waiting(path)) {
         Some(bytes) => {
             let length = u32::try_from(bytes.len()).ok()?;
             (bytes, (length, None))
@@ -533,9 +533,11 @@ fn decode_file(path: &Path, limit: [u32; 2]) -> Option<(Levels, (u32, Option<u64
 fn load(source: Source, cache: Option<&Path>, want_full: bool, limit: [u32; 2]) -> (Option<Levels>, Option<Saving>, Option<String>) {
     let (mut levels, saving, note) = match source {
         Source::File(path) => {
-            let saved = cache.map(|cache| saved_path(cache, &path, limit));
+            // What was just fetched is in memory: the drive is not so much
+            // as asked about it, and no copy of it is saved yet.
+            let saved = cache.filter(|_| drive::kept(&path).is_none()).map(|cache| saved_path(cache, &path, limit));
             // Nothing saved can have been made from a file not written yet.
-            let written = stamp(&path).filter(|_| drive::waiting(&path).is_none());
+            let written = saved.as_ref().filter(|_| drive::waiting(&path).is_none()).and_then(|_| stamp(&path));
             if let Some(levels) = written.and_then(|stamp| saved.as_deref().and_then(|saved| read_saved(saved, stamp, want_full, limit))) {
                 return (Some(levels), None, None);
             }
@@ -1075,6 +1077,22 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture just fetched is shown without the drive being asked for it.
+    #[test]
+    fn a_picture_just_fetched_is_loaded_from_memory() {
+        let folder = std::env::temp_dir().join(format!("flux-fetched-{}", std::process::id()));
+        let path = folder.join("58550EA6.jpg");
+        let png: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8, 8, 2, 0, 0, 0, 75, 109, 41, 220, 0, 0, 0, 17, 73, 68, 65, 84, 120, 218, 99, 80, 104, 56, 128, 21, 49, 12, 45, 9, 0, 58, 198, 88, 1, 255, 173, 207, 200, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+        drive::keep(path.clone(), png.to_vec());
+        drive::settle();
+        // Gone from the drive, it can only have come from memory.
+        fs::remove_file(&path).unwrap();
+        let (levels, saving, _) = load(Source::File(path), Some(&folder), true, LIMIT);
+        assert_eq!(levels.map(|levels| (levels.width, levels.height)), Some((8, 8)));
+        assert!(saving.is_none());
+        let _ = fs::remove_dir_all(folder);
+    }
 
     #[test]
     fn a_changed_cover_keeps_the_old_picture_until_the_new_one_is_here() {

@@ -45,14 +45,19 @@ In `core/src/`:
 | `coming.rs`, `theme/progress.rs` | Games in the library that are still downloading: what is said of them, and each theme's bar and covers |
 | `queue.rs` | The downloads not finished, kept in `download-queue.txt` to carry on with |
 | `homebrew.rs` | ConsoleMods' homebrew lists, install (`xbox360-7z`) and updates |
-| `store.rs`, `theme/store.rs` | The Marketplace (hub, Games, DLC, Homebrew): its state, and what every theme draws of it |
-| `theme/store/{nxe,blades,modern}.rs` | Its look in each theme (`modern` is Prism and Coverflow) |
+| `store.rs`, `store/browse.rs` | The Marketplace: its state, and getting about its pages, grids, game pages and lists |
+| `shop.rs` | The store's games: one a game, with add-ons matched to them, series, genres and the front page's rows |
+| `shopart.rs` | Fetching the store's pictures and descriptions from Microsoft, and keeping them |
+| `launchbox.rs` | LaunchBox's pictures and facts, for what Microsoft has nothing of |
+| `theme/store.rs`, `theme/store/{front,grid,game,tile}.rs` | What every theme draws of the store, laid out after omni360's (none of its code or pictures) |
+| `theme/store/{nxe,blades,modern}.rs` | Its colours and walls in each theme (`modern` is Prism and Coverflow) |
 | `parallel.rs` | One file over several connections and servers, handed on in order |
 | `drive.rs` | The one thread that writes what is downloaded, and reading it from memory meanwhile |
 | `iso.rs` | Making a disc image Games on Demand or a folder as it comes (`xbox360-god`) |
 | `picker.rs` | Choosing a game's cover from XboxUnity's |
 | `updates.rs` | Title updates |
 | `ftp.rs` | The FTP server |
+| `remote.rs` | Commands from another machine (`remote.txt`), and `remote-status.txt` |
 | `files.rs` | File manager and copying |
 | `config.rs` | `flux.ini`: settings, favourites, recent and hidden games |
 | `input.rs`, `keyboard.rs` | Controller input, on-screen keyboard |
@@ -148,6 +153,25 @@ the CPU driver.
   dates are checked against the console clock, so a wrong date fails sign-in.
   A 650 KB list took about 10 s over TLS in Xenia, one reason the list is now
   baked in.
+- `core/assets/store.bin` is each title id's rating, genres, date, makers and
+  how many screenshots it has, from Microsoft's catalogue:
+  `python3 tools/gen_store.py [cache folder]`. Run it after `games.bin` or
+  `title_ids.tsv` changes. An id with no ratings and no screenshots is often a
+  placeholder matched in place of the game's real id (Modern Warfare 3 and Halo
+  3: ODST were).
+- `core/assets/launchbox.bin` is what LaunchBox has of each Xbox 360 game, by
+  name and title id: `python3 tools/gen_launchbox.py <folder>` (it downloads
+  their 115 MB `Metadata.zip` and XboxUnity's list of titles there). Run it
+  after `games.bin` changes. `tools/launchbox_ids.tsv` links each title id to
+  LaunchBox's number for the game. A link there is kept, so put a wrong one right
+  in that file. The script links those whose names match; about 240 more were
+  picked by a model and checked. A lookup tries the name first, as editions share
+  a title id. XboxUnity's IPv6 address did not answer from the PC, costing a
+  timeout a request, so the script asks for the whole list at once. The store takes from
+  it, field by field, what Microsoft has nothing of: with no title id, no record
+  in `store.bin`, or an answer of 404 or the blank "Xbox LIVE" box
+  (`covers::blank`). Grand Theft Auto: Episodes from Liberty City is one. Many of
+  their picture names begin with a word (`r2_`). The library does not use it.
 - `core/assets/games.bin` is what the digital parts 1 to 7 and the 38 disc image
   items hold, made by `python3 tools/gen_games.py` from the Archive's metadata
   (no sign-in needed). Run it again only if the collection changes. `Title::item`
@@ -200,6 +224,12 @@ the CPU driver.
   the fork's std allows 128 stream sockets
   (`cfgSockMaxStreamSockets`; closed ones count for a while). The "over N
   connections" in `boot.log` shows how many the console really opened.
+- Skyrim (two servers) held 6 MB/s with stalls, then 10.2 to 11.2 MB/s, the port
+  all but full, once: a connection was judged slow by its own answer and not the
+  usual wait, connections moved to the server quicker to answer, requests were
+  long enough that waiting was a tenth of the time (a fourth left 8 MB/s), 24
+  began instead of 16, and a limit set by one hiccup was forgotten after 40 s.
+  One silence in six minutes took 10 s to get over.
 - **Too many connections are far worse than too few.** The console's port is
   100 Mbit, about 11 MB/s. With 60 connections Portal 2 swung between 2 and
   9 MB/s, 20 to 60 of them falling silent at once. At the same minutes the PC, on
@@ -277,6 +307,10 @@ the CPU driver.
   server: one failure used to make Flux forget how fast a server was. Now it does
   only after 12 s of nothing. `boot.log` says why connections were lost
   ("archive: lost:").
+- `push.sh` can give its two servers different waits, round trips and a silence
+  (see `push.rs`). `TRIP=200 WAIT=100 WAIT_MOST=500` came near the console. It
+  was never exact (it gained from more connections less than the console did),
+  so try a change on the console too.
 - `ORDER=1 tools/netsim/push.sh 16 60 4` runs the downloader through a network
   like the console's, to servers that go on sending whatever is lost. With
   `ORDER=1` what comes after a lost packet is thrown away, which gives the swings
@@ -326,6 +360,18 @@ the CPU driver.
 - To try installing in Xenia, point `homebrew::REPOSITORY` at an `http.server`
   on the PC and let `store_drives` take the "Dashboard folder", in a throwaway
   build. Xenia does not list what was moved until it is restarted.
+
+## Trying a build on the console
+
+- With the console's FTP mounted on the PC (the user types the password), copy
+  `flux.xex` over, then write `restart` to `remote.txt` beside it. `download`,
+  `stop` and `status` work the same way (`remote.rs`). Only the first start of a
+  build with `remote.rs`, or one that crashed, needs a hand.
+- **The mount shows stale files**: gvfs keeps a folder's listing and reads a
+  file only up to the size in it, so `boot.log` seemed to stop growing. Writing
+  any file into the folder (`status` to `remote.txt`) makes it look again.
+- A test download is stopped afterwards, which deletes it. Do not stop one the
+  user started.
 
 ## Covers
 
@@ -388,6 +434,9 @@ the CPU driver.
 - A USB drive can take seconds over a file. Write downloads with `drive::file`
   and read them with `drive::read` or `drive::exists`, so nothing on screen
   waits for the drive.
+- On the user's stick a 60 KB picture took 2 to 4 s to read back while others
+  were being written. What is fetched to be looked at is shown from memory:
+  `drive::keep`, which also writes it, one file at a time.
 - Never block the drawing thread. Start background work on a new thread that
   calls `platform.worker()` first, which moves it to another core.
 - The networking can listen and connect, but not to loopback. HTTP only, no TLS.

@@ -31,6 +31,7 @@
 //! - Nothing that goes wrong with a server ends the download until nothing at
 //!   all has come for minutes.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io;
 use std::ops::ControlFlow;
@@ -102,6 +103,10 @@ const SETTLE: Duration = Duration::from_millis(500);
 const HOPELESS: u32 = 2;
 /// Chunks a server must have been timed over before it is judged by them.
 const JUDGED: u32 = 6;
+/// Asking for this many times as much as comes during the wait leaves a
+/// connection waiting a tenth of its time. A fourth, which was enough on paper,
+/// left the console short of 8 MB/s with as many connections as it may have.
+const WORTH: f64 = 9.0;
 /// The last chunks are down to this part of a whole one.
 const LEAST: u64 = 8;
 /// A connection this many times slower than is usual leaves its chunk to
@@ -196,6 +201,13 @@ impl Source {
         self.typical + self.wait / at_once(self.wait, self.typical, most) as u32
     }
 
+    /// How long a chunk is in coming from it once asked for. The rest stop when
+    /// there is no more room to wait for one in, so a server that keeps requests
+    /// waiting holds them up however many chunks it is asked for at once.
+    fn answer(&self) -> Duration {
+        self.typical + self.wait
+    }
+
     /// Nothing has come from it for a while, though it was asked.
     fn failing(&self) -> bool {
         self.trouble >= TRIES && self.heard.is_none_or(|heard| heard.elapsed() > FORGOTTEN)
@@ -207,9 +219,9 @@ impl Source {
 }
 
 /// How many chunks to ask for at once so that waiting for the answer is a
-/// fourth of the time or less.
+/// tenth of the time or less.
 fn at_once(wait: Duration, typical: Duration, most: u64) -> u64 {
-    if typical.is_zero() { 1 } else { ((wait.as_secs_f64() * 3.0 / typical.as_secs_f64()).ceil() as u64).clamp(1, most) }
+    if typical.is_zero() { 1 } else { ((wait.as_secs_f64() * WORTH / typical.as_secs_f64()).ceil() as u64).clamp(1, most) }
 }
 
 /// What there is of a chunk whose connection was lost.
@@ -276,6 +288,10 @@ impl Crowd {
     /// middle of an answer, `quiet` out of `busy` have gone silent. `room` is
     /// whether there is any to ask for more in. Says whether it changed.
     fn steer(&mut self, now: Instant, heard: u64, quiet: usize, busy: usize, room: bool, plan: &Plan) -> bool {
+        // What was too many once need not be for ever.
+        if self.cut.is_some_and(|cut| now - cut >= SURE) {
+            self.ceiling = usize::MAX;
+        }
         if quiet >= SEVERAL.max(busy.div_ceil(4)) {
             if self.back.is_some_and(|back| now - back < AGAIN) {
                 (self.proven, self.back) = (None, None);
@@ -457,8 +473,9 @@ impl State {
         if !current.judged() || current.on < 2 {
             return None;
         }
-        let to = self.fastest(from, most)?;
-        let clearly = self.sources[to].cost(most) * 3 < current.cost(most) * 2 && self.moved.elapsed() >= SETTLE;
+        let others = self.sources.iter().enumerate().filter(|(number, source)| *number != from && source.judged());
+        let to = others.min_by_key(|(_, source)| source.answer()).map(|(number, _)| number)?;
+        let clearly = self.sources[to].answer() * 3 < current.answer() * 2 && self.moved.elapsed() >= SETTLE;
         if !(clearly || self.hopeless(from, most)) {
             return None;
         }
@@ -688,16 +705,16 @@ impl Shared {
                 ranges.reconnect();
             }
             let (had, asked) = (bytes.length, Instant::now());
-            let (mut beaten, mut crawling, mut began) = (false, false, None);
+            let (mut beaten, mut crawling, began) = (false, false, Cell::new(None::<Instant>));
             let (mut last, mut gap) = (None::<Instant>, Duration::ZERO);
             let fetched = ranges.stream(at + had, length - had, &mut || {
-                began = Some(Instant::now());
+                began.set(Some(Instant::now()));
                 let mut state = self.lock();
                 let wait = asked.elapsed();
                 state.wait = blend(state.wait, state.waits, wait);
                 state.waits += 1;
                 state.sources[to].waited(wait);
-                state.sending[number] = began;
+                state.sending[number] = began.get();
                 if let Some(out) = state.out.get_mut(&at).filter(|out| out.waiting) {
                     (out.waiting, out.since) = (false, Instant::now());
                 }
@@ -713,25 +730,26 @@ impl Shared {
                 state.sending[number] = Some(now);
                 self.steer(&mut state);
                 beaten = state.has(at);
-                let taken = asked.elapsed().saturating_sub(state.wait);
+                // Since this answer began: servers differ in how long they take to.
+                let taken = began.get().map_or(Duration::ZERO, |began| began.elapsed());
                 crawling = !beaten && bytes.length < length && self.crawling(&mut state, to, at, bytes.length - had, taken);
                 !beaten && !crawling && !self.over.load(Ordering::Relaxed)
             });
             // How long a whole chunk would have taken.
-            let took = began.filter(|_| gap < GAP).map(|began| began.elapsed().mul_f64(self.plan.chunk as f64 / (bytes.length - had).max(1) as f64));
+            let took = began.get().filter(|_| gap < GAP).map(|began| began.elapsed().mul_f64(self.plan.chunk as f64 / (bytes.length - had).max(1) as f64));
             let mut state = self.lock();
             state.sending[number] = None;
             // Another connection got there first: nothing has gone wrong.
             if beaten || state.has(at) {
                 // From a few bytes there is no telling, unless it was at it for
                 // far longer than others are.
-                let enough = bytes.length - had >= self.plan.chunk / 4 || began.is_some_and(|began| began.elapsed() > state.typical * HOPELESS);
+                let enough = bytes.length - had >= self.plan.chunk / 4 || began.get().is_some_and(|began| began.elapsed() > state.typical * HOPELESS);
                 self.received.fetch_sub(bytes.length, Ordering::Relaxed);
                 state.take_back(bytes);
                 // A server too slow ever to be first must be seen to be.
                 match took {
                     Some(took) if enough && took > state.sources[to].typical => state.sources[to].took(took),
-                    None if began.is_none() => state.sources[to].waited(asked.elapsed()),
+                    None if began.get().is_none() => state.sources[to].waited(asked.elapsed()),
                     _ => {}
                 }
                 if let Some(better) = state.faster(to, self.plan.most) {
@@ -778,7 +796,7 @@ impl Shared {
             };
             failed += 1;
             state.lost += 1;
-            let reason = format!("{} {} after {:.0} s: {}", server(&state.sources[to].url), if began.is_some() { "sending" } else { "silent" }, asked.elapsed().as_secs_f32(), match &why {
+            let reason = format!("{} {} after {:.0} s: {}", server(&state.sources[to].url), if began.get().is_some() { "sending" } else { "silent" }, asked.elapsed().as_secs_f32(), match &why {
                 Failure::Network(error) => format!("{:?} {error}", error.kind()),
                 Failure::Refused(status) => status.to_string(),
                 _ => "whole".to_string(),
@@ -1042,6 +1060,9 @@ pub(crate) mod tests {
         /// Paced, and once this long has gone by every connection there is
         /// falls silent in the middle of what it is sending. New ones are fine.
         Silenced(u64, Duration),
+        /// Paced, and one reply in this many begins this long after it is asked
+        /// for.
+        Late(u64, usize, Duration),
         /// Sends the end of the file, and nothing once this much has gone out.
         GoneAfter(u64),
         /// As the Archive is over the internet: half a second to connect and a
@@ -1177,6 +1198,11 @@ pub(crate) mod tests {
                             return;
                         }
                     }
+                    if let Manner::Late(_, one_in, wait) = manner {
+                        if replies.fetch_add(1, Ordering::SeqCst) % one_in == one_in - 1 {
+                            std::thread::sleep(wait);
+                        }
+                    }
                     if let Manner::Far(_, port) = manner {
                         std::thread::sleep(Duration::from_millis(if fresh { 700 } else { 160 }) + port.wait);
                         fresh = false;
@@ -1203,7 +1229,7 @@ pub(crate) mod tests {
                                 std::thread::sleep(Duration::from_secs_f64(gone as f64 / speed).saturating_sub(started.elapsed()));
                             }
                         }
-                        Manner::Paced(rate) | Manner::Silenced(rate, _) => {
+                        Manner::Paced(rate) | Manner::Silenced(rate, _) | Manner::Late(rate, ..) => {
                             let started = Instant::now();
                             for (number, piece) in part.chunks((rate / 50).max(1) as usize).enumerate() {
                                 if let Manner::Silenced(_, after) = manner {
@@ -1366,6 +1392,19 @@ pub(crate) mod tests {
         eprintln!("beside a hopeless server: {:?}", started.elapsed());
     }
 
+    /// An answer slow to begin is no sign of a slow connection: ones judged by
+    /// the usual wait were dropped, and made again and again.
+    #[test]
+    fn an_answer_slow_to_begin_does_not_lose_its_connection() {
+        let body = noise(2_000_000);
+        let server = serve(body.clone(), Manner::Late(100_000, 9, Duration::from_millis(800)));
+        let got = get(&[&server], Plan { chunk: 10_000, most: 1, connections: 8, at_most: 8, silence: [Duration::from_secs(5); 2], ..CONSOLE }, 0, body.len());
+        got.result.unwrap();
+        assert!(got.bytes == body);
+        eprintln!("replies slow to begin: {} connections made", server.connections());
+        assert!(server.connections() <= 10, "{}", server.connections());
+    }
+
     /// The console's own plan at its own speed, with two good servers and a
     /// slow one, as it met them: how much of what the port can carry is had.
     /// Prints it; run it before and after changing how chunks are shared out.
@@ -1403,7 +1442,7 @@ pub(crate) mod tests {
         let urls: Vec<String> = urls.split(',').map(str::to_string).collect();
         let connections = std::env::var("FLUX_NET_CONNECTIONS").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
         let number = |name: &str, usual: usize| std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(usual);
-        let plan = Plan { connections, at_most: number("FLUX_NET_MOST", connections), enough: 9_500_000, chunk: 512 << 10, most: 4, window: 160, patience: Duration::from_secs(2), silence: [Duration::from_secs(10), Duration::from_secs(number("FLUX_NET_SILENCE", 4) as u64)], give_up: Duration::from_secs(180) };
+        let plan = Plan { connections, at_most: number("FLUX_NET_MOST", connections), enough: number("FLUX_NET_ENOUGH", 11_400_000) as u64, chunk: 512 << 10, most: 4, window: 160, patience: Duration::from_secs(2), silence: [Duration::from_secs(10), Duration::from_secs(number("FLUX_NET_SILENCE", 4) as u64)], give_up: Duration::from_secs(180) };
         let seconds = std::env::var("FLUX_NET_SECONDS").ok().and_then(|n| n.parse().ok()).unwrap_or(40.0);
         let (started, mut had, mut lots, mut wrote) = (Instant::now(), 0, vec![0; (seconds / 2.0) as usize], 0.0);
         let _ = fetch(&urls, &Credentials::default(), 0, 2_900_000_000, plan, &[], &AtomicBool::new(false), &mut |lot| {
@@ -1477,6 +1516,21 @@ pub(crate) mod tests {
             let (most, cuts) = settles(80 + 14, line);
             assert!((22..=30).contains(&most) && cuts == 1, "{most} after {cuts} cuts");
         }
+    }
+
+    #[test]
+    fn what_was_too_many_once_is_forgotten_after_a_while() {
+        let plan = Plan { connections: 16, at_most: 60, enough: 9_500_000, ..SMALL };
+        let mut crowd = Crowd::new(24);
+        let began = crowd.since;
+        // Several fall silent.
+        crowd.steer(began + Duration::from_secs(10), 90_000_000, 12, 24, true, &plan);
+        assert_eq!(crowd.ceiling, 24);
+        crowd.steer(began + Duration::from_secs(20), 180_000_000, 0, 16, true, &plan);
+        assert_eq!(crowd.ceiling, 24);
+        // Fewer got more, so only time forgets it.
+        crowd.steer(began + Duration::from_secs(10) + SURE, 900_000_000, 0, 16, true, &plan);
+        assert_eq!(crowd.ceiling, usize::MAX);
     }
 
     #[test]

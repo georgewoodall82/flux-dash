@@ -87,7 +87,7 @@ fn cards(model: &Model, section: Section) -> Vec<Card> {
                 Card::Section { label: "System Settings", icon: Icon::Gear, section: SETTINGS },
             ]
         }
-        Section::Marketplace => Page::CHOICES.into_iter().map(Card::Store).collect(),
+        Section::Marketplace => Page::ALL.into_iter().map(Card::Store).collect(),
         Section::Files => {
             let mut cards = vec![action(Icon::Folder, "File Manager", "All drives", Action::Files(None))];
             cards.extend(model.volumes.iter().map(|v| {

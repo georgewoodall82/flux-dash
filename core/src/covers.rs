@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use crate::details;
 use crate::drive;
 use crate::http;
+use crate::launchbox;
 use crate::theme::WRAP_SPINE;
 
 /// The most a cover or a list of covers may weigh.
@@ -47,6 +48,16 @@ const RETRY: &str = "retry";
 pub const FRONTS: &str = "Fronts";
 /// The share of a store picture's height that the banner at its top takes.
 pub const STORE_BANNER: f32 = 38.0 / 300.0;
+
+/// How long the store's picture of nothing is, a box that says Xbox LIVE, and
+/// its sum: it comes where an id is known and has no picture.
+pub const BLANK_LENGTH: usize = 7095;
+const BLANK_SUM: u64 = 0x27af_342d_59d7_2428;
+
+/// Whether this is that box.
+pub fn blank(picture: &[u8]) -> bool {
+    picture.len() == BLANK_LENGTH && picture.iter().fold(0xcbf2_9ce4_8422_2325u64, |sum, &byte| (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)) == BLANK_SUM
+}
 /// Wraps whose fronts are looked at for one like the store's.
 const LOOKED_AT: usize = 8;
 /// How alike two fronts are, at least, when they are of the same art. Scans of
@@ -60,12 +71,16 @@ pub struct Sources {
     pub unity: String,
     pub store: String,
     pub catalog: String,
+    /// Where LaunchBox keeps its pictures.
+    pub scans: String,
 }
 
 impl Default for Sources {
     fn default() -> Self {
         let details = details::Sources::default();
-        Self { unity: "http://xboxunity.net".into(), store: details.store, catalog: details.catalog }
+        Self { unity: "http://xboxunity.net".into(), store: details.store, catalog: details.catalog,
+            scans: launchbox::SERVER.to_string(),
+        }
     }
 }
 
@@ -88,6 +103,8 @@ pub struct Want {
     pub title_id: u32,
     pub cover: bool,
     pub details: bool,
+    /// What LaunchBox has of the game, for where the others have nothing.
+    pub theirs: Option<&'static launchbox::Game>,
 }
 
 /// How far a run has got.
@@ -278,7 +295,7 @@ pub(crate) fn remove(dir: &Path, stem: &str) {
 
 /// Where the store keeps a title's front. Indie games, whose ids start 5855,
 /// have theirs somewhere of their own.
-fn front_address(store: &str, title_id: u32) -> String {
+pub(crate) fn front_address(store: &str, title_id: u32) -> String {
     if title_id >> 16 == 0x5855 {
         format!("{store}/content/xna/assets/{title_id:08X}_World/xboxboxart.jpg")
     } else {
@@ -290,7 +307,7 @@ fn front_address(store: &str, title_id: u32) -> String {
 /// none.
 fn store_front(sources: &Sources, title_id: u32) -> Result<Option<Vec<u8>>, String> {
     match http::get(&front_address(&sources.store, title_id), LIMIT) {
-        Ok(picture) if picture.status == 200 && picture_type(&picture.body).is_some() => Ok(Some(picture.body)),
+        Ok(picture) if picture.status == 200 && picture_type(&picture.body).is_some() && !blank(&picture.body) => Ok(Some(picture.body)),
         Ok(picture) if picture.status >= 500 => Err(format!("the store gave status {}", picture.status)),
         Ok(_) => Ok(None),
         Err(error) => Err(format!("the store: {error}")),
@@ -418,6 +435,21 @@ pub fn fetch(sources: &Sources, title_id: u32, have_front: bool, official: Optio
         // With XboxUnity down, the store not having it settles nothing.
         Ok(None) => unity_down.map_or(Found::Nothing, Found::Unreachable),
         Err(why) => Found::Unreachable(unity_down.unwrap_or(why)),
+    }
+}
+
+/// Where one of LaunchBox's pictures of a game is.
+fn scan(sources: &Sources, number: Option<u32>) -> Option<String> {
+    number.and_then(launchbox::file).map(|file| format!("{}/{file}", sources.scans))
+}
+
+/// The front of the box as LaunchBox has it, for a game no one else has one of.
+fn scanned(url: &str) -> Found {
+    match http::get(url, LIMIT) {
+        Ok(picture) if picture.status == 200 && picture_type(&picture.body).is_some() => Found::Picture { bytes: picture.body, again: false },
+        Ok(picture) if picture.status >= 500 => Found::Unreachable(format!("LaunchBox gave status {}", picture.status)),
+        Ok(_) => Found::Nothing,
+        Err(error) => Found::Unreachable(format!("LaunchBox: {error}")),
     }
 }
 
@@ -676,7 +708,9 @@ fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, wor
             }
             let official = held.as_ref().map(|bytes| bytes.as_slice()).or(new_front.as_deref());
             let mut theirs = false;
-            if !have_front || drive::exists(&marker(dir, title_id, RETRY)) {
+            // A front kept just now is to be bettered, though the drive may
+            // not have its mark yet.
+            if !have_front || fronts.contains(&title_id) || drive::exists(&marker(dir, title_id, RETRY)) {
                 let found = Mutex::new(Found::Nothing);
                 patiently(&|| {
                     let new = fetch(sources, title_id, have_front, official);
@@ -684,7 +718,12 @@ fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, wor
                     *found.lock().unwrap_or_else(PoisonError::into_inner) = new;
                     unreached
                 });
-                let found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
+                let mut found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
+                if found == Found::Nothing
+                    && let Some(url) = scan(sources, want.theirs.and_then(|theirs| theirs.front))
+                {
+                    found = scanned(&url);
+                }
                 if let Found::Unreachable(why) = &found {
                     reached = false;
                     send(Event::Note(format!("cover {title_id:08X}: {why}")));
@@ -726,8 +765,9 @@ fn run(sources: &Sources, folders: &Folders, wants: &[Want], wait: Duration, wor
         if want.details {
             let fetching = Instant::now();
             let fetched = Mutex::new(Err(String::new()));
+            let spare = scan(sources, want.theirs.and_then(|theirs| theirs.back.or_else(|| theirs.shots().first().copied())));
             patiently(&|| {
-                let new = details::fetch(&store, &folders.details, title_id);
+                let new = details::fetch(&store, &folders.details, title_id, spare.as_deref());
                 let unreached = new.is_err();
                 *fetched.lock().unwrap_or_else(PoisonError::into_inner) = new;
                 unreached
@@ -827,6 +867,31 @@ mod tests {
         assert!(wraps("<html>\"oops").is_empty());
     }
 
+    /// A game no one else has a cover or a picture of has LaunchBox's.
+    #[test]
+    fn a_game_the_others_lack_has_launchbox_s_pictures() {
+        let base = serve(|path, _| {
+            let theirs = launchbox::game(None, "Halo 3").expect("in the table");
+            let is = |number: Option<u32>| number.and_then(launchbox::file).is_some_and(|file| path.trim_start_matches('/') == file);
+            match path {
+                "/api/Covers/00000009" => (200, b"[]".to_vec()),
+                _ if is(theirs.front) => (200, JPEG.to_vec()),
+                _ if is(theirs.back) => (200, SMALL.to_vec()),
+                _ => (404, Vec::new()),
+            }
+        });
+        let theirs = launchbox::game(None, "Halo 3").expect("in the table");
+        let sources = Sources { unity: base.clone(), store: base.clone(), scans: base.clone(), catalog: base };
+        let dir = std::env::temp_dir().join(format!("flux-scans-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let folders = Folders { covers: dir.clone(), details: dir.join("details") };
+        run(&sources, &folders, &[Want { title_id: 9, cover: true, details: true, theirs: Some(theirs) }], Duration::ZERO, || {}, &|_| {});
+        drive::settle();
+        assert_eq!(fs::read(dir.join("00000009.jpg")).unwrap(), JPEG);
+        assert_eq!(fs::read(details::picture(&folders.details, 9).unwrap()).unwrap(), SMALL);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn takes_the_wrap_then_the_store_front() {
         let base = serve(|path, own| match path {
@@ -840,7 +905,7 @@ mod tests {
             "/api/Covers/00000004" => (200, b"[]".to_vec()),
             _ => (404, Vec::new()),
         });
-        let sources = Sources { unity: base.clone(), store: base.clone(), catalog: base };
+        let sources = Sources { unity: base.clone(), store: base.clone(), scans: base.clone(), catalog: base };
         let picture = |again| Found::Picture { bytes: JPEG.to_vec(), again };
         assert_eq!(fetch(&sources, 1, false, None), picture(false));
         assert_eq!(fetch(&sources, 2, false, None), picture(false));
@@ -856,7 +921,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let events = Mutex::new(Vec::new());
         let folders = Folders { covers: dir.clone(), details: dir.join("details") };
-        let wants = |ids: &[u32]| ids.iter().map(|&title_id| Want { title_id, cover: true, details: true }).collect::<Vec<_>>();
+        let wants = |ids: &[u32]| ids.iter().map(|&title_id| Want { title_id, cover: true, details: true, theirs: None }).collect::<Vec<_>>();
         run(&sources, &folders, &wants(&[1, 3, 4]), Duration::ZERO, || {}, &|event| events.lock().unwrap().push(event));
         let events = events.into_inner().unwrap();
         drive::settle();
@@ -936,7 +1001,7 @@ mod tests {
             "/front1" => (200, front(1, 220)),
             _ => (404, Vec::new()),
         });
-        let sources = Sources { unity: base.clone(), store: base.clone(), catalog: base };
+        let sources = Sources { unity: base.clone(), store: base.clone(), scans: base.clone(), catalog: base };
         let official = front(0, 219);
         assert_eq!(fetch(&sources, 1, false, Some(&official)), Found::Picture { bytes: wrap(0), again: false });
         assert_eq!(fetch(&sources, 1, false, None), Found::Picture { bytes: wrap(1), again: false });
@@ -971,11 +1036,11 @@ mod tests {
         // A port that nothing listens on.
         let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let nothing = format!("http://{closed}");
-        let sources = Sources { unity: nothing.clone(), store: nothing.clone(), catalog: nothing };
+        let sources = Sources { unity: nothing.clone(), store: nothing.clone(), scans: nothing.clone(), catalog: nothing };
         let dir = std::env::temp_dir().join(format!("flux-offline-{}", std::process::id()));
         let events = Mutex::new(Vec::new());
         let folders = Folders { covers: dir.clone(), details: dir.join("details") };
-        let wants: Vec<Want> = (1..=5).map(|title_id| Want { title_id, cover: true, details: true }).collect();
+        let wants: Vec<Want> = (1..=5).map(|title_id| Want { title_id, cover: true, details: true, theirs: None }).collect();
         run(&sources, &folders, &wants, Duration::ZERO, || {}, &|event| events.lock().unwrap().push(event));
         assert!(matches!(events.lock().unwrap().last(), Some(Event::Done { got: Progress { covers: 0, .. }, offline: true })));
         assert!(details::wanted(&folders.details, 1), "an unreachable game is asked about again");

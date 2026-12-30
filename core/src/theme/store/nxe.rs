@@ -1,7 +1,7 @@
 //! The Marketplace as the New Xbox Experience had it: an orange room, a row of
 //! cards to choose from, and dark slates with a lime line for what is chosen.
 
-use super::{Look, button_badge, drive, nothing, place_text, scrollbar, standing};
+use super::Look;
 use crate::app::Model;
 use crate::assets::{Face, Icon};
 use crate::canvas::{Canvas, Color, Rect};
@@ -23,9 +23,6 @@ const INK: Color = Color::rgb(0xeef2f6);
 const DIM: Color = Color::rgb(0xa9b5c0);
 const LIME: [Color; 2] = [Color::rgb(0x9ecb33), Color::rgb(0x659618)];
 
-/// The slate the list is on; its tabs are along the top.
-const SLATE: Rect = Rect { x: 88.0, y: 164.0, w: 712.0, h: 436.0 };
-
 pub(super) fn look(model: &Model) -> Look {
     Look {
         theme: model.config.theme,
@@ -44,10 +41,13 @@ pub(super) fn look(model: &Model) -> Look {
         good: Color::rgb(0xbce860),
         amber: Color::rgb(0xffcf5a),
         red: Color::rgb(0xff9a88),
-        list: Rect::new(100.0, 212.0, 684.0, 0.0),
-        row: 52.0,
-        panel: Rect::new(820.0, 168.0, 372.0, 432.0),
-        dock: Rect::new(88.0, 608.0, 1104.0, 48.0),
+        star: crate::theme::GOLD,
+        wallpaper: 0.30,
+        content: Rect::new(64.0, 108.0, 1152.0, 540.0),
+        list: Rect::new(64.0, 162.0, 750.0, 0.0),
+        row: 60.0,
+        panel: Rect::new(844.0, 162.0, 372.0, 436.0),
+        dock: Rect::new(860.0, 654.0, 356.0, 62.0),
         radius: 6.0,
     }
 }
@@ -56,23 +56,6 @@ fn slate(canvas: &mut Canvas, at: Rect) {
     canvas.shadow(at.offset(0.0, 10.0), 8.0, 24.0, 0.40);
     canvas.round_gradient(at, 6.0, Color::rgb(0x414c57).alpha(0.97), Color::rgb(0x2b333b).alpha(0.97));
     canvas.round_frame(at, 6.0, 1.0, Color::WHITE.alpha(0.14));
-}
-
-/// The names of where this is, up to the large one.
-fn names(canvas: &mut Canvas, names: &[&str], mut cy: f32) {
-    for (above, name) in names.iter().rev().enumerate() {
-        let (face, alpha, step) = match above {
-            0 => (Face::Title, 1.0, 42.0),
-            1 => (Face::Heading, 0.56, 31.0),
-            _ => (Face::Body, 0.34, 26.0),
-        };
-        canvas.text_mid(room::ROW_X + 1.0, cy + 2.0, face, Color::BLACK.alpha(0.3 * alpha), name);
-        canvas.text_mid(room::ROW_X, cy, face, Color::WHITE.alpha(alpha), name);
-        if above == 0 {
-            canvas.round_rect(Rect::new(room::ROW_X - 14.0, cy - 4.5, 9.0, 9.0), 1.0, Color::WHITE);
-        }
-        cy -= step;
-    }
 }
 
 /// The Marketplace's walls.
@@ -86,55 +69,18 @@ pub(super) fn walls(canvas: &mut Canvas, model: &Model) {
     }
 }
 
-/// The room, where this is, and on a page its two slates.
-pub(super) fn backdrop(canvas: &mut Canvas, model: &Model, look: &Look, listing: bool) {
+/// The room, and a slate for the pages to be read on.
+pub(super) fn backdrop(canvas: &mut Canvas, model: &Model, look: &Look) {
     walls(canvas, model);
-    let store = &model.store;
-    names(canvas, &["Files", "Marketplace", store.page.name()], 122.0);
-    room::gamer_card(canvas, model, model.gamerpic);
-    if !listing {
-        return;
-    }
+    let under = Rect::new(look.content.x - 26.0, look.content.y - 12.0, look.content.w + 52.0, look.content.h + 18.0);
+    canvas.shadow(under.offset(0.0, 10.0), 8.0, 24.0, 0.40);
+    canvas.round_gradient(under, 8.0, Color::rgb(0x39434d).alpha(0.94), Color::rgb(0x1f252b).alpha(0.95));
+    canvas.round_frame(under, 8.0, 1.0, Color::WHITE.alpha(0.14));
+}
 
-    // With nothing to show there is nothing beside the list either, and the
-    // one slate takes the room of both.
-    let empty = nothing(store).is_some();
-    let under = if empty { Rect { w: look.panel.right() - SLATE.x, ..SLATE } } else { SLATE };
-    slate(canvas, under);
-    if !empty {
-        slate(canvas, look.panel);
-    }
-    canvas.smooth_corners(Rect::new(under.x, under.y, under.w, 44.0), [6.0, 6.0, 0.0, 0.0], Color::rgb(0x5a6773), Color::rgb(0x48535e));
-
-    let tabs = store.tabs();
-    let wide = |canvas: &Canvas, face: Face, gap: f32| tabs.iter().map(|tab| canvas.measure(face, &tab.name()) + gap).sum::<f32>();
-    // The store has many lists, which sit closer and smaller.
-    let (face, gap) = if wide(canvas, Face::Body, 30.0) <= SLATE.w - 24.0 {
-        (Face::Body, 30.0)
-    } else {
-        let room = (SLATE.w - 24.0 - wide(canvas, Face::Small, 0.0)) / tabs.len() as f32;
-        (Face::Small, room.clamp(8.0, 26.0))
-    };
-    let mut x = SLATE.x + 12.0;
-    for (i, tab) in tabs.iter().enumerate() {
-        let name = tab.name();
-        let width = canvas.measure(face, &name) + gap;
-        let on = i == store.tab;
-        canvas.text_mid_center(x + width / 2.0, SLATE.y + 22.0, face, if on { Color::WHITE } else { DIM }, &name);
-        if on {
-            canvas.rect(Rect::new(x + gap * 0.3, SLATE.y + 40.0, width - gap * 0.6, 3.0), look.fill);
-        }
-        x += width;
-    }
-
-    // Under the list: what is searched for, and where in it the cursor is.
-    let foot = SLATE.bottom() - 14.0;
-    button_badge(canvas, SLATE.x + 26.0, foot, 10.0, 'Y', Color::rgb(0xe0a40c), Color::WHITE);
-    let (words, ink) = if store.query.is_empty() { ("Search".to_string(), DIM) } else { (format!("Search: {}", store.query), INK) };
-    let words = canvas.fit(Face::Small, &words, 420.0);
-    canvas.text_mid(SLATE.x + 44.0, foot, Face::Small, ink, &words);
-    canvas.text_mid_right(under.right() - 18.0, foot, Face::Small, DIM, &place_text(store));
-    scrollbar(canvas, look, store, SLATE.right() - 9.0);
+pub(super) fn panel(canvas: &mut Canvas, panel: Rect) {
+    canvas.round_rect(panel, 6.0, Color::WHITE.alpha(0.07));
+    canvas.round_frame(panel, 6.0, 1.0, Color::WHITE.alpha(0.14));
 }
 
 pub(super) fn line(canvas: &mut Canvas, look: &Look, at: Rect, chosen: bool) -> (Color, Color) {
@@ -153,20 +99,6 @@ pub(super) fn dock_frame(canvas: &mut Canvas, _look: &Look, area: Rect, bad: boo
     }
 }
 
-/// With nothing downloading, the floor says which drive and whose account.
-pub(super) fn status(canvas: &mut Canvas, model: &Model, look: &Look) {
-    let (icon, name, free, _) = drive(model);
-    let y = look.dock.cy();
-    canvas.icon(icon, look.dock.x + 12.0, y, 22.0, Color::WHITE);
-    let words = if free.is_empty() { name } else { format!("{name}  ·  {free}") };
-    canvas.text_mid(look.dock.x + 34.0, y + 1.0, Face::Body, Color::BLACK.alpha(0.3), &words);
-    canvas.text_mid(look.dock.x + 34.0, y, Face::Body, Color::WHITE, &words);
-    let (_, who, below) = standing(&model.store);
-    let words = if model.store.page == Page::Homebrew || model.store.account.is_none() { who } else { format!("{below} as {who}") };
-    canvas.text_mid_right(look.dock.right() - 4.0, y + 1.0, Face::Body, Color::BLACK.alpha(0.3), &words);
-    canvas.text_mid_right(look.dock.right() - 4.0, y, Face::Body, Color::WHITE, &words);
-}
-
 pub(super) fn sheet(canvas: &mut Canvas, card: Rect) {
     canvas.shadow(card.offset(0.0, 16.0), 10.0, 48.0, 0.65);
     canvas.round_gradient(card, 8.0, Color::rgb(0x47535f), Color::rgb(0x272e36));
@@ -176,9 +108,12 @@ pub(super) fn sheet(canvas: &mut Canvas, card: Rect) {
 /// The colours of a card, top to foot.
 fn shades(page: Page) -> [u32; 2] {
     match page {
+        Page::Home => [0x9ecb33, 0x2f5a0c],
         Page::Games => [0xa4d22c, 0x3c6e10],
-        Page::Dlc => [0xf8a51c, 0x9a3c08],
-        Page::Homebrew | Page::Hub => [0xd64a68, 0x6a1430],
+        Page::Arcade => [0xf8a51c, 0x9a3c08],
+        Page::Indie => [0x3aa8e8, 0x124c86],
+        Page::Addons => [0x9a78e0, 0x3b2380],
+        Page::Homebrew => [0xd64a68, 0x6a1430],
     }
 }
 

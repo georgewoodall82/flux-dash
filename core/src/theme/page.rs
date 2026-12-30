@@ -3,7 +3,7 @@
 use super::{Key, case, colours as colours_of, legend, prism, progress, wrap};
 use crate::app::Model;
 use crate::art::Art;
-use crate::assets::{Face, Icon};
+use crate::assets::Face;
 use crate::config::ThemeKind;
 use crate::canvas::{Canvas, Color, Rect};
 use crate::page::{self, Page};
@@ -18,20 +18,6 @@ const LEFT: f32 = 460.0;
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
-}
-
-/// Five stars with `rating`, in hundredths, of them filled.
-fn stars(canvas: &mut Canvas, x: f32, y: f32, rating: u16, fill: Color, alpha: f32) {
-    for n in 0..5 {
-        let at = x + n as f32 * 30.0;
-        canvas.icon(Icon::Star, at, y, 30.0, Color::WHITE.alpha(0.18 * alpha));
-        let share = (f32::from(rating) / 100.0 - n as f32).clamp(0.0, 1.0);
-        if share > 0.0 {
-            canvas.clipped(Rect::new(at - 15.0, y - 18.0, 30.0 * share, 36.0), |canvas| {
-                canvas.icon(Icon::Star, at, y, 30.0, fill.alpha(alpha));
-            });
-        }
-    }
 }
 
 /// `2010-07-06` as `6 July 2010`.
@@ -97,7 +83,7 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, page: &Page) {
     let slide = (1.0 - words) * 30.0;
     let x = LEFT + slide;
     let room = WIDTH - 60.0 - LEFT;
-    let info = page::published(game).map(|id| art.details.get(id)).unwrap_or_default();
+    let info = page::info(art, game);
     let dim = Color::WHITE.alpha(0.66);
 
     let name = canvas.fit(Face::Title, &game.name, room);
@@ -133,13 +119,13 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, page: &Page) {
         across += width + 8.0;
     }
 
-    let gold = Color::rgb(0xffc83d);
+    let gold = super::GOLD;
     if info.rating > 0 {
-        stars(canvas, x + 15.0, 228.0, info.rating, gold, 1.0);
+        super::stars(canvas, x, 228.0, 30.0, info.rating, gold, Color::WHITE.alpha(0.18));
         let text = format!("{:.1} out of 5  ·  {} ratings", f32::from(info.rating) / 100.0, grouped(info.ratings));
         canvas.text(x + 160.0, 217.0, Face::Small, dim, &text);
     } else {
-        stars(canvas, x + 15.0, 228.0, 0, gold, 1.0);
+        super::stars(canvas, x, 228.0, 30.0, 0, gold, Color::WHITE.alpha(0.18));
         canvas.text(x + 160.0, 217.0, Face::Small, dim, "Not rated");
     }
 

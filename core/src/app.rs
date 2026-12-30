@@ -1,11 +1,11 @@
 //! The dashboard: what it knows, what the buttons do, what is on screen.
 
-use std::collections::HashMap;
+use std::collections::{HashSet, HashMap};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xbox360_draw::draw::{DrawList, TextureId};
 use xbox360_draw::texture::TextureStore;
@@ -30,6 +30,7 @@ use crate::keyboard::{Keyboard, Typed};
 use crate::library::{self, Category, DISC_VOLUME, Game, Scanner};
 use crate::page::{self, Page};
 use crate::picker::{self, Picker, Press};
+use crate::remote::{Command, Remote};
 use crate::homebrew;
 use crate::store::{self, Ask, Event, Field, Store};
 use crate::updates::{self, Held, Offer, Places};
@@ -151,6 +152,8 @@ pub enum Action {
     OpenStore,
     /// One of the Marketplace's pages, from the theme's tab for it.
     OpenStorePage(store::Page),
+    /// The add-ons of the game with this title id.
+    StoreAddons(u32),
     StoreSignOut,
     /// Stops the downloads and deletes what they had got.
     StoreStop,
@@ -661,6 +664,8 @@ pub struct App<P: Platform> {
     downloads: Option<Downloader>,
     /// A disc's game appeared while they were.
     fetch_again: bool,
+    /// Titles asked about since the start.
+    tried_theirs: HashSet<u32>,
     watcher: Option<disc::Watcher>,
     /// What the drive holds.
     drive: Option<Disc>,
@@ -699,6 +704,11 @@ pub struct App<P: Platform> {
     on_market: bool,
     /// When the memory left was last noted, while getting games.
     memory_noted: Option<Instant>,
+    /// What another machine asks of the dashboard, the download it asked for
+    /// that has not begun, and how long since it was told how things are.
+    remote: Remote,
+    asked_for: Option<String>,
+    remote_told: f32,
 }
 
 /// A download that is done, until it is known what game it brought.
@@ -767,8 +777,10 @@ impl<P: Platform> App<P> {
         };
         // Copies of pictures are saved by it as well as downloads.
         drive::start(platform.worker());
+        crate::launchbox::prepare(platform.worker());
+        let remote = Remote::watch(home.clone(), platform.worker());
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
-        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, coming_stale: true, landings: Vec::new(), resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false, memory_noted: None };
+        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, tried_theirs: HashSet::new(), watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, coming_stale: true, landings: Vec::new(), resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false, memory_noted: None, remote, asked_for: None, remote_told: 0.0 };
         app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
         app.rescan();
         app.resume_in = (app.model.store.restore(&home) > 0).then_some(RESUME_AFTER);
@@ -1230,19 +1242,28 @@ impl<P: Platform> App<P> {
         }
         let home = self.platform.home_dir();
         let folders = Folders { covers: home.join("Covers"), details: home.join("Details") };
+        let mut tried = std::mem::take(&mut self.tried_theirs);
         let wants: Vec<Want> = store_ids(&self.model.games)
             .into_iter()
             .filter_map(|title_id| {
+                let theirs = self.model.games.iter().filter(|game| game.title_id == Some(title_id)).find_map(page::theirs);
+                // What LaunchBox has and is not here yet is asked for once
+                // each start, whatever the others said before.
+                let untried = !tried.contains(&title_id);
+                let scan = untried && theirs.is_some_and(|theirs| theirs.front.is_some());
+                let wide = untried && theirs.is_some_and(|theirs| theirs.back.is_some() || !theirs.shots().is_empty());
                 // A cover the user put there is left alone.
                 let cover = self.model.games.iter().filter(|game| game.title_id == Some(title_id)).any(|game| {
                     let fetched = game.cover.as_deref().is_some_and(|path| path.starts_with(&folders.covers));
                     // Nor one fetched already and not yet written.
-                    (game.cover.is_none() || fetched) && !covers::on_the_way(&folders.covers, title_id) && covers::wanted(&folders.covers, title_id, game.cover.is_some())
+                    (game.cover.is_none() || fetched) && !covers::on_the_way(&folders.covers, title_id) && (covers::wanted(&folders.covers, title_id, game.cover.is_some()) || (scan && game.cover.is_none()))
                 });
-                let details = details::wanted(&folders.details, title_id);
-                (cover || details).then_some(Want { title_id, cover, details })
+                let details = details::wanted(&folders.details, title_id) || (wide && details::picture(&folders.details, title_id).is_none());
+                (cover || details).then_some(Want { title_id, cover, details, theirs })
             })
             .collect();
+        tried.extend(wants.iter().map(|want| want.title_id));
+        self.tried_theirs = tried;
         if !wants.is_empty() {
             self.platform.note(&format!("fetching what {} titles are missing", wants.len()));
             self.downloads = Downloader::start(folders, wants, self.platform.worker());
@@ -1545,13 +1566,22 @@ impl<P: Platform> App<P> {
     /// Has the Marketplace find out what there is and what is installed.
     fn ready_store(&mut self) {
         let games = self.model.games.iter().filter(|game| !game.is_awaited()).map(|game| game.name.clone()).collect();
+        self.open_stock();
         self.model.store.open(self.platform.home_dir(), games, self.platform.worker());
+    }
+
+    /// Readies the store's pictures, and tells it what is on the console.
+    fn open_stock(&mut self) {
+        let mine = self.model.games.iter().filter(|game| !game.is_awaited()).filter_map(|game| game.title_id).collect();
+        let day = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| (since.as_secs() / 86_400) as u32);
+        let online = self.platform.online() && self.model.config.download_covers;
+        self.model.store.stock.open(&self.platform.home_dir(), online, details::Sources::default(), self.platform.worker());
+        self.model.store.stock_up(mine, day);
     }
 
     fn open_store_page(&mut self, page: store::Page) {
         self.ready_store();
         self.model.store.tabbed = true;
-        self.model.store.hub = store::Page::CHOICES.iter().position(|&choice| choice == page).unwrap_or(0);
         self.model.overlays.push(Overlay::Store);
         self.model.store.enter(page, self.platform.home_dir(), download_places(&self.platform));
     }
@@ -1591,11 +1621,15 @@ impl<P: Platform> App<P> {
             Ask::Nothing => return false,
             Ask::Moved => {}
             Ask::Close => drop(self.model.overlays.pop()),
-            Ask::Download(title) => self.store_download(title),
-            Ask::Enter(page) => {
+            Ask::Download(at) => self.store_download(at),
+            Ask::Turn(page) => {
                 let home = self.platform.home_dir();
                 self.model.store.enter(page, home, download_places(&self.platform));
             }
+            Ask::Play(id) => match self.model.games.iter().position(|game| game.title_id == Some(id) && !game.is_awaited()) {
+                Some(index) => self.perform(Action::Launch(index)),
+                None => self.model.show("That game is no longer here"),
+            },
             Ask::NextDrive => {
                 self.step_store_drive(1);
                 self.measure_offer();
@@ -1634,11 +1668,11 @@ impl<P: Platform> App<P> {
     }
 
     /// Offers a game, saying what it takes, before anything is downloaded.
-    fn store_download(&mut self, title: archive::Title) {
+    fn store_download(&mut self, at: usize) {
         let model = &mut self.model;
+        let Some(title) = model.store.title_at(at).cloned() else { return };
         // A game from discs is asked about as one, whichever stands for it.
-        let set = model.store.chosen().and_then(|_| model.store.set_of(model.store.shown[model.store.at]));
-        if let Some(set) = set {
+        if let Some(set) = model.store.set_of(at) {
             model.store.open_pick(set, &model.config.store_region);
             // What is free has changed since the drives were last looked at.
             model.volumes = self.platform.volumes();
@@ -1744,6 +1778,64 @@ impl<P: Platform> App<P> {
         true
     }
 
+    /// Does what was asked from another machine, and says how things go. True
+    /// when the screen is to change.
+    fn follow_remote(&mut self, dt: f32) -> bool {
+        self.remote_told += dt;
+        if self.remote_told >= 1.0 {
+            self.remote_told = 0.0;
+            let download = self.model.store.active.as_ref().map_or_else(
+                || format!("not downloading; {} waiting", self.model.store.waiting()),
+                |active| format!("downloading {}: {} of {} bytes at {:.0} KB/s", active.title.file, active.done, active.total, active.speed / 1024.0),
+            );
+            self.remote.say(download);
+        }
+        let mut changed = false;
+        while let Some(command) = self.remote.next() {
+            match command {
+                Command::Status => {}
+                Command::Restart => {
+                    let own = self.platform.home_dir().join("flux.xex");
+                    if let Err(why) = self.platform.launch(&own, LaunchKind::Xex) {
+                        self.remote.note(&format!("remote: could not restart: {why}"));
+                    }
+                }
+                Command::Download(file) => {
+                    self.model.store.read_list(self.platform.worker());
+                    self.asked_for = Some(file);
+                }
+                Command::Stop(file) => {
+                    let stopped = self.model.store.stop_these(std::slice::from_ref(&file));
+                    self.model.store.start_next(download_places(&self.platform));
+                    self.remote.note(&format!("remote: {} {file}", if stopped { "stopped" } else { "was not downloading" }));
+                    self.coming_stale = true;
+                    changed = true;
+                }
+            }
+        }
+        // Once the Archive's list has been read.
+        if self.asked_for.is_some() && !self.model.store.titles.is_empty() {
+            let Some(file) = self.asked_for.take() else { return changed };
+            let title = self.model.store.titles.iter().find(|title| title.file == file).cloned();
+            let drive = self.model.store_volume().map(|volume| (volume.root.clone(), volume.name.clone()));
+            let said = match (title, drive) {
+                // A download of the user's own is never put behind one of these.
+                _ if self.model.store.downloads().next().is_some() => "something else is downloading".to_string(),
+                (None, _) => format!("not in the list: {file}"),
+                (_, None) => "there is no drive to put games on".to_string(),
+                (Some(title), Some((root, drive))) => {
+                    self.model.store.enqueue(title, root, drive, false, None);
+                    self.model.store.start_next(download_places(&self.platform));
+                    self.coming_stale = true;
+                    changed = true;
+                    if self.model.store.active.is_some() { format!("began {file}") } else { "it waits to be signed in".to_string() }
+                }
+            };
+            self.remote.note(&format!("remote: {said}"));
+        }
+        changed
+    }
+
     /// Takes in what the threads getting games have said. True when the
     /// screen is to change.
     fn take_store(&mut self) -> bool {
@@ -1759,6 +1851,7 @@ impl<P: Platform> App<P> {
         if let Some(trace) = crate::http::take_trace() {
             for line in trace.lines() {
                 self.platform.note(line);
+                self.remote.note(line);
             }
         }
         for event in self.model.store.poll() {
@@ -1767,6 +1860,7 @@ impl<P: Platform> App<P> {
             let home = self.platform.home_dir();
             match event {
                 Event::Progress => {}
+                Event::About(id, info) => self.art.details.put(id, info),
                 Event::Note(name, note) => self.model.show(format!("{name}: {note}")),
                 Event::Listed(took) => self.platform.note(&format!("archive: list of {} titles in {took} ms", self.model.store.titles.len())),
                 Event::Checked(Ok(count), took) => self.platform.note(&format!("homebrew: {count} packages in {took} ms")),
@@ -1791,8 +1885,8 @@ impl<P: Platform> App<P> {
                             homebrew::mark_installed(&home, &record);
                             self.model.store.brew_installed.retain(|old| old.key != record.key);
                             self.model.store.brew_installed.push(record);
-                            // The Updates tab may have gone.
-                            self.model.store.refilter();
+                            // The updates there were may have gone.
+                            self.model.store.refresh();
                         }
                         None => {
                             archive::mark_installed(&home, &title.file, &path);
@@ -1805,6 +1899,10 @@ impl<P: Platform> App<P> {
                         self.land(&title, &path);
                     } else if self.model.store.active.is_none() && !matches!(title.kind, Kind::AddOn | Kind::Update) {
                         self.rescan();
+                    }
+                    // An open store learns of what can now be played.
+                    if self.model.overlays.iter().any(|overlay| matches!(overlay, Overlay::Store)) {
+                        self.open_stock();
                     }
                 }
                 Event::Done(title, Err(why), _) => {
@@ -2166,8 +2264,14 @@ impl<P: Platform> App<P> {
                 let under_way = model.store.active.as_ref().is_some_and(|active| files.iter().any(|file| *file == active.title.file));
                 model.show(if under_way { "Downloading" } else { "It is next to download" });
             }
+            Action::StoreAddons(id) => {
+                self.ready_store();
+                self.model.store.tabbed = false;
+                self.model.overlays.push(Overlay::Store);
+                self.model.store.show_addons(id);
+            }
             Action::StoreSignIn => {
-                self.open_store_page(store::Page::Games);
+                self.open_store_page(store::Page::Home);
                 self.model.store.show_form();
             }
             Action::StepStoreDrive(by) => self.step_store_drive(by),
@@ -2176,6 +2280,8 @@ impl<P: Platform> App<P> {
                     // The 2D list has no case to fly from.
                     let spin = model.config.game_list() != GameList::List;
                     model.overlays.push(Overlay::Page(Page::new(index, spin)));
+                    // Whether the store has add-ons for it is to be known.
+                    model.store.read_list(self.platform.worker());
                 }
             }
             Action::Eject => self.set_tray(true),
@@ -2382,7 +2488,7 @@ impl<P: Platform> App<P> {
             Some(Overlay::Keyboard(naming)) => (naming.keys.row * 16 + naming.keys.column, None),
             Some(Overlay::Covers(picker)) => (picker.at, None),
             // The page too, so that going into one sounds as going into anything.
-            Some(Overlay::Store) => (model.store.at + 100_000 * model.store.hub * usize::from(model.store.page == store::Page::Hub), None),
+            Some(Overlay::Store) => (model.store.whereabouts(), None),
             _ => (0, None),
         };
         Place { overlays: model.overlays.len(), selected, folder, channel, inside, card }
@@ -2413,10 +2519,11 @@ impl<P: Platform> App<P> {
                         Typing::Name(game) => self.rename(&game, &text),
                         Typing::FtpPassword => self.set_ftp_password(&text),
                         Typing::StoreSearch => {
-                            let store = &mut self.model.store;
-                            store.query = text.trim().to_string();
-                            (store.at, store.first) = (0, 0);
-                            store.refilter();
+                            // Homebrew is looked through too.
+                            if self.model.store.brew.is_empty() {
+                                self.model.store.fetch_homebrew(self.platform.home_dir(), download_places(&self.platform));
+                            }
+                            self.model.store.search(&text);
                         }
                         Typing::StoreEmail => {
                             self.model.store.set_field(Field::Email, &text);
@@ -2595,6 +2702,9 @@ impl<P: Platform> App<P> {
         if self.take_store() {
             redraw = Redraw::Yes;
         }
+        if self.follow_remote(dt) {
+            redraw = Redraw::Yes;
+        }
         if self.resume_downloads(dt) {
             self.coming_stale = true;
             redraw = Redraw::Yes;
@@ -2641,7 +2751,7 @@ impl<P: Platform> App<P> {
             }
         }
 
-        let moving = nxe::step(&mut self.model, dt) | coverflow::step(&mut self.model, dt) | blades::step(&mut self.model, dt) | prism::step(&mut self.model, &mut self.art, dt) | self.model.disc_in.step(dt) | self.model.store.slide.step(dt);
+        let moving = nxe::step(&mut self.model, dt) | coverflow::step(&mut self.model, dt) | blades::step(&mut self.model, dt) | prism::step(&mut self.model, &mut self.art, dt) | self.model.disc_in.step(dt) | self.model.store.step(dt);
         if moving || self.art.is_loading() {
             redraw = Redraw::Yes;
         }
@@ -2681,7 +2791,7 @@ impl<P: Platform> App<P> {
 
     /// Whether something is still being loaded in the background.
     pub fn busy(&self) -> bool {
-        self.art.is_loading() || self.downloads.is_some()
+        self.art.is_loading() || self.downloads.is_some() || (matches!(self.model.overlays.last(), Some(Overlay::Store)) && self.model.store.stock.busy())
     }
 
     /// Draws the screen into `list`, scaled to `width` by `height` pixels.

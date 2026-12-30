@@ -8,8 +8,11 @@ use std::path::{Path, PathBuf};
 
 use crate::drive;
 use crate::http;
+use crate::launchbox;
 
 const PICTURE_LIMIT: usize = 2 << 20;
+/// A wide picture from elsewhere may be larger.
+const SPARE_LIMIT: usize = 4 << 20;
 const CATALOG_LIMIT: usize = 1 << 20;
 /// The longest description kept, in characters.
 const ABOUT_LIMIT: usize = 620;
@@ -30,6 +33,19 @@ pub struct Info {
 }
 
 impl Info {
+    /// Takes from LaunchBox what is not known.
+    pub fn fill(&mut self, theirs: &launchbox::Game) {
+        let genre = theirs.genres.split(',').next().unwrap_or_default();
+        for (field, other) in [(&mut self.developer, theirs.developer), (&mut self.publisher, theirs.publisher), (&mut self.genre, genre), (&mut self.released, theirs.released), (&mut self.about, theirs.about)] {
+            if field.is_empty() {
+                *field = other.to_string();
+            }
+        }
+        if self.rating == 0 {
+            (self.rating, self.ratings) = (theirs.rating, theirs.ratings);
+        }
+    }
+
     /// One `key=value` to a line, with the store's name for the title.
     fn serialize(&self, name: &str) -> String {
         format!(
@@ -120,7 +136,7 @@ fn description(reduced: Option<String>, full: Option<String>) -> String {
     let opening: String = reduced.chars().take(40).collect();
     let from = if opening.is_empty() { 0 } else { full.find(&opening).unwrap_or(0) };
     // What the store says about selling it is no description of it.
-    const SELLING: [&str; 5] = ["This game supports", "This content supports", "There are no refunds", "For more information, see", "Online features require"];
+    const SELLING: [&str; 6] = ["The Games on Demand version supports", "This game supports", "This content supports", "There are no refunds", "For more information, see", "Online features require"];
     let kept: Vec<&str> = full[from..].split_inclusive(". ").filter(|sentence| !SELLING.iter().any(|start| sentence.starts_with(start))).collect();
     let kept = kept.concat();
     // A list of features set out after it reads badly run into one line.
@@ -179,7 +195,7 @@ pub fn wanted(dir: &Path, title_id: u32) -> bool {
 /// Fetches and saves what the store has for `title_id`, and gives it back
 /// with the store's name for the title. When the store could not be asked, nothing is settled
 /// and it is asked again another time.
-pub fn fetch(store: &Sources, dir: &Path, title_id: u32) -> Result<(Info, String), String> {
+pub fn fetch(store: &Sources, dir: &Path, title_id: u32, spare: Option<&str>) -> Result<(Info, String), String> {
     let product = format!("66acd000-77fe-1000-9115-d802{title_id:08x}");
     let address = format!("{}/marketplacecatalog/v1/product/en-US/{product}?bodytypes=1.3&detailview=detaillevel5&pagenum=1&pagesize=1&stores=1&tiers=2.3&offerfilter=1&producttypes=1.5.18.19.20.21.22.23.30.34.37.46.47.61", store.catalog);
     let answer = http::get(&address, CATALOG_LIMIT).map_err(|error| format!("the catalogue: {error}"))?;
@@ -193,8 +209,12 @@ pub fn fetch(store: &Sources, dir: &Path, title_id: u32) -> Result<(Info, String
     if picture.status >= 500 {
         return Err(format!("the store gave status {}", picture.status));
     }
-    let pictured = picture.status == 200 && picture.body.starts_with(&[0xff, 0xd8, 0xff]);
-    if pictured {
+    let jpeg = |answer: &http::Response| answer.status == 200 && answer.body.starts_with(&[0xff, 0xd8, 0xff]);
+    // Where the store has no picture, `spare` is where another is. Without it
+    // the rest still stands.
+    let picture = if jpeg(&picture) { Some(picture) } else { spare.and_then(|url| http::get(url, SPARE_LIMIT).ok()).filter(jpeg) };
+    let pictured = picture.is_some();
+    if let Some(picture) = picture {
         let (to, part) = (file(dir, title_id, "jpg"), file(dir, title_id, "part"));
         drive::file(to.clone(), picture.body, move |bytes| drive::replace(&to, &part, bytes));
     }

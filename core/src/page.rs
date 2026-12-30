@@ -4,9 +4,12 @@
 //! and the words come in behind it.
 
 use crate::app::{Action, MenuKind, Model};
+use crate::art::Art;
 use crate::assets::Icon;
 use crate::coming::Stage;
+use crate::details::Info;
 use crate::input::Button;
+use crate::launchbox;
 use crate::library::{Category, DISC_VOLUME, Game};
 
 /// Seconds the case takes to arrive; it leaves in half that.
@@ -36,6 +39,22 @@ pub struct Choice {
 /// made up.
 pub fn published(game: &Game) -> Option<u32> {
     game.title_id.filter(|&id| id != 0 && matches!(game.category, Category::Xbox360 | Category::Arcade | Category::Originals))
+}
+
+/// What LaunchBox has of this game. Homebrew is not looked up: a name of its
+/// own may be a published game's.
+pub fn theirs(game: &Game) -> Option<&'static launchbox::Game> {
+    matches!(game.category, Category::Xbox360 | Category::Arcade).then(|| launchbox::game(game.title_id.filter(|&id| id != 0), &game.name)).flatten()
+}
+
+/// What is known of a game: what was fetched for its title id, with what that
+/// leaves out as LaunchBox has it.
+pub fn info(art: &mut Art, game: &Game) -> Info {
+    let mut info = published(game).map(|id| art.details.get(id)).unwrap_or_default();
+    if let Some(theirs) = theirs(game) {
+        info.fill(theirs);
+    }
+    info
 }
 
 pub fn choices(model: &Model, index: usize) -> Vec<Choice> {
@@ -81,6 +100,10 @@ pub fn choices(model: &Model, index: usize) -> Vec<Choice> {
     // Updates are for this console's games.
     if published(game).is_some() && game.category != Category::Originals {
         list.push(choice(Icon::Refresh, "Updates", Action::Updates(index)));
+    }
+    // What adds to it, from the store.
+    if let Some(id) = published(game).filter(|&id| game.category != Category::Originals && model.store.addons_of(id) > 0) {
+        list.push(choice(Icon::Gamepad, "Add-ons", Action::StoreAddons(id)));
     }
     // Another of its discs is on its way to the same place, so that is to be
     // stopped before the game can go.

@@ -352,6 +352,63 @@ fn request(url: &str, call: &Call, limit: usize, total: Duration, arrived: &mut 
     }
 }
 
+/// A connection kept open for many small files from one server, such as the
+/// store's pictures: the console has few sockets to spare for one each.
+#[derive(Default)]
+pub struct Kept {
+    /// The server it leads to, as its host and port.
+    link: Option<(String, Link)>,
+}
+
+impl Kept {
+    /// Fetches `url`: its status and, up to `limit` bytes, its body. Redirects
+    /// are not followed.
+    pub fn get(&mut self, url: &str, limit: usize) -> io::Result<(u16, Vec<u8>)> {
+        let (_, host, port, _) = split(url).ok_or_else(|| bad("not an http address"))?;
+        let server = format!("{host}:{port}");
+        let mut held = self.link.take().filter(|(to, _)| *to == server).map(|(_, link)| link);
+        loop {
+            let reused = held.is_some();
+            let mut link = match held.take() {
+                Some(link) => link,
+                None => dial(url, IDLE_TIMEOUT, &|_| {})?,
+            };
+            let call = Call { keep: true, ..Call::default() };
+            match ask(&mut link, url, &call).and_then(|()| reply(&mut link, limit)) {
+                Ok((status, head, body)) => {
+                    if !header(&head, "Connection").is_some_and(|v| v.eq_ignore_ascii_case("close")) {
+                        self.link = Some((server, link));
+                    }
+                    return Ok((status, body));
+                }
+                // The server closed the connection while it waited.
+                Err(error) if reused && !silent(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// Reads one whole reply from a link that stays open after it.
+fn reply(link: &mut Link, limit: usize) -> io::Result<(u16, String, Vec<u8>)> {
+    let started = Instant::now();
+    let mut received = Vec::new();
+    let mut chunk = vec![0; 16 << 10];
+    loop {
+        let read = link.read(&mut chunk)?;
+        received.extend_from_slice(&chunk[..read]);
+        if received.len() > limit + HEADERS {
+            return Err(bad("too large"));
+        }
+        if let Some(answer) = parse(&received, read == 0)? {
+            return Ok(answer);
+        }
+        if started.elapsed() > TOTAL_TIMEOUT {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+    }
+}
+
 /// Fetches `url`, following redirects. A body over `limit` bytes is an error.
 pub fn get(url: &str, limit: usize) -> io::Result<Response> {
     get_within(url, limit, TOTAL_TIMEOUT)

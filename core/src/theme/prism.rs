@@ -508,7 +508,7 @@ fn action(canvas: &mut Canvas, x: f32, y: f32, letter: &str, label: &str, bright
 #[allow(clippy::too_many_arguments)]
 fn words(canvas: &mut Canvas, art: &mut Art, model: &Model, index: usize, x: f32, width: f32, foot: f32, palette: Palette) {
     let Some(game) = model.games.get(index) else { return };
-    let info = page::published(game).map(|id| art.details.get(id)).unwrap_or_default();
+    let info = page::info(art, game);
     let about = if info.about.is_empty() {
         match game.category {
             Category::Homebrew => "A homebrew program.".to_string(),

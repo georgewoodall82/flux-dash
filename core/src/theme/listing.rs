@@ -6,15 +6,10 @@ use crate::app::Model;
 use crate::art::Art;
 use crate::assets::{Face, Icon};
 use crate::canvas::{Canvas, Color, Rect};
-use crate::library::{Category, Game};
+use crate::library::Category;
 use crate::theme;
 
 const ROW: f32 = 70.0;
-
-/// The store knows nothing of homebrew, whose title ids are made up.
-fn store_id(game: &Game) -> Option<u32> {
-    game.title_id.filter(|&id| id != 0 && matches!(game.category, Category::Xbox360 | Category::Arcade | Category::Originals))
-}
 
 /// A rectangle with its top left and bottom right corners cut.
 pub fn chamfered(canvas: &mut Canvas, rect: Rect, cut: f32, color: Color) {
@@ -71,7 +66,7 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize], 
             canvas.rect(picture.inset(-1.0), Color::BLACK.alpha(0.5));
             theme::tile(canvas, art, index, game, picture);
             let room = row.w - 82.0 - if game.coming.is_some() { 190.0 } else { 104.0 };
-            let developer = store_id(game).map(|id| art.details.get(id).developer).filter(|d| !d.is_empty()).unwrap_or_else(|| game.volume.clone());
+            let developer = Some(crate::page::info(art, game).developer).filter(|d| !d.is_empty()).unwrap_or_else(|| game.volume.clone());
             let name = canvas.fit(Face::Body, &game.name, room);
             canvas.text_shadowed(row.x + 78.0, row.y + 10.0, Face::Body, Color::WHITE, &name);
             let developer = canvas.fit(Face::Body, &developer, room);
@@ -113,7 +108,7 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, games: &[usize], 
     let frame = Rect::new(side.x, side.y, side.w, (side.w * 9.0 / 16.0).round());
     canvas.rect(frame.inset(-2.0), Color::BLACK.alpha(0.55));
     canvas.rect(frame, Color::rgb(0x0b0f15));
-    let info = store_id(game).map(|id| art.details.get(id)).unwrap_or_default();
+    let info = crate::page::info(art, game);
     match info.picture.as_deref().and_then(|path| art.file(path)) {
         Some(picture) => {
             let across = frame.w * canvas.scale();

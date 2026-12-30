@@ -1,83 +1,32 @@
-//! The Marketplace: a page each for the Internet Archive's games, its add-ons
-//! and ConsoleMods' homebrew, searching them, signing in, and the downloads
-//! waiting and under way. What needs the console, the settings or other screens
+//! The Marketplace: the Internet Archive's games and add-ons and ConsoleMods'
+//! homebrew as one store (finding a way round it is in [`browse`]), signing in,
+//! and the downloads waiting and under way. What needs the console, the settings or other screens
 //! is asked of the app by what a button returns.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use crate::archive::{self, Account, Install, Kind, Progress, Section, Space, Title};
+use crate::archive::{self, Account, Install, Kind, Progress, Space, Title};
 use crate::discsets::Sets;
 use crate::pick::{self, Pick, Response};
-use crate::anim::Smooth;
+use crate::details;
 use crate::drive;
 use crate::homebrew::{self, Catalogue, Installed};
 use crate::queue::{self, Waiting};
 use crate::input::Button;
 use crate::platform::Volume;
+use crate::shop::Shop;
+use crate::shopart::Stock;
+
+mod browse;
+pub use browse::*;
 
 /// Titles in view at once.
 pub const ROWS: usize = 7;
-
-/// A page of the Marketplace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Page {
-    /// Where one of the others is chosen.
-    Hub,
-    Games,
-    Dlc,
-    Homebrew,
-}
-
-impl Page {
-    /// Those the hub offers.
-    pub const CHOICES: [Self; 3] = [Self::Games, Self::Dlc, Self::Homebrew];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Hub => "Marketplace",
-            Self::Games => "Xbox 360 Games",
-            Self::Dlc => "DLC",
-            Self::Homebrew => "Homebrew",
-        }
-    }
-
-    /// The parts of the Archive's list that are this page's.
-    fn sections(self) -> &'static [Section] {
-        match self {
-            Self::Games => &[Section::All, Section::Discs, Section::Arcade, Section::Indie],
-            Self::Dlc => &[Section::AddOns, Section::Updates],
-            Self::Hub | Self::Homebrew => &[],
-        }
-    }
-}
-
-/// A part of a page's list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Tab {
-    Section(Section),
-    /// All the homebrew.
-    Everything,
-    /// The homebrew with a newer version than is installed, and how many.
-    Updates(usize),
-    /// One of the store's lists.
-    Category(String),
-}
-
-impl Tab {
-    pub fn name(&self) -> String {
-        match self {
-            Self::Section(section) => section.name().to_string(),
-            Self::Everything => "All".to_string(),
-            Self::Updates(count) => format!("Updates ({count})"),
-            Self::Category(name) => name.clone(),
-        }
-    }
-}
 
 /// Where the list is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,10 +243,12 @@ pub enum Ask {
     /// The list or the form moved: no more is to be done.
     Moved,
     Close,
-    /// The chosen title, to be offered.
-    Download(Title),
-    /// A page was chosen on the hub.
-    Enter(Page),
+    /// The title at this place, to be offered.
+    Download(usize),
+    /// Another of the store's pages.
+    Turn(Page),
+    /// The game on the console with this title id is to be started.
+    Play(u32),
     /// What is offered was accepted.
     Confirm,
     /// Why that cannot be done.
@@ -330,6 +281,8 @@ pub enum Event {
     Progress,
     /// Something to say of the game just installed.
     Note(String, &'static str),
+    /// What a game is about has been fetched.
+    About(u32, details::Info),
 }
 
 pub struct Store {
@@ -337,21 +290,28 @@ pub struct Store {
     /// The theme has the Marketplace as a tab of its own: that is where its
     /// pages are chosen, and where B on one goes back to.
     pub tabbed: bool,
-    /// The page the hub has chosen, of [`Page::CHOICES`].
-    pub hub: usize,
-    /// Where the hub's highlight is on its way there.
-    pub slide: Smooth,
+    /// What is showing: the page's own at the bottom, and what has been
+    /// opened from it.
+    pub views: Vec<View>,
+    /// The games of the Archive's list, as the store shows them.
+    pub shop: Shop,
+    /// Their pictures.
+    pub stock: Stock,
+    /// The title ids of the games on the console.
+    mine: HashSet<u32>,
+    /// Counts days, so that the front page changes with them.
+    day: u32,
+    /// The title id whose add-ons are to be shown once the list is read.
+    wanted_addons: Option<u32>,
     /// The Archive's list.
     pub titles: Vec<Title>,
     /// The homebrew store's, as last fetched.
     pub brew: Vec<Title>,
     /// The homebrew installed from here.
     pub brew_installed: Vec<Installed>,
-    /// Indices into the page's list, of those the tab and the search let
-    /// through.
+    /// The lines of the list showing, as places for
+    /// [`title_at`](Self::title_at).
     pub shown: Vec<usize>,
-    /// Which of [`tabs`](Self::tabs).
-    pub tab: usize,
     pub query: String,
     pub at: usize,
     pub first: usize,
@@ -385,7 +345,7 @@ pub struct Store {
     waiting: VecDeque<Waiting>,
     /// What went wrong with the last download, for the screen to say.
     pub trouble: Option<(String, String)>,
-    listed: Option<Receiver<(Vec<Title>, Sets)>>,
+    listed: Option<Receiver<(Vec<Title>, Sets, Shop)>>,
     /// Which of those installed are still here, being looked for.
     checked: Option<Receiver<Vec<String>>>,
     asked: Instant,
@@ -395,15 +355,18 @@ pub struct Store {
 impl Store {
     pub fn new(account: Option<Account>, installed: Vec<String>) -> Self {
         Self {
-            page: Page::Hub,
+            page: Page::Home,
             tabbed: false,
-            hub: 0,
-            slide: Smooth::new(0.0, 14.0),
+            views: vec![View::Front(Front::new(Vec::new()))],
+            shop: Shop::default(),
+            stock: Stock::default(),
+            mine: HashSet::new(),
+            day: 0,
+            wanted_addons: None,
             titles: Vec::new(),
             brew: Vec::new(),
             brew_installed: Vec::new(),
             shown: Vec::new(),
-            tab: 0,
             brew_listing: Listing::Idle,
             brew_trouble: None,
             fetched: None,
@@ -433,21 +396,6 @@ impl Store {
         }
     }
 
-    /// The list the page shows from.
-    pub fn list(&self) -> &[Title] {
-        if self.page == Page::Homebrew { &self.brew } else { &self.titles }
-    }
-
-    /// Where the page's list is.
-    pub fn listed_as(&self) -> &Listing {
-        if self.page == Page::Homebrew { &self.brew_listing } else { &self.listing }
-    }
-
-    /// The title chosen, if the list holds any.
-    pub fn chosen(&self) -> Option<&Title> {
-        self.list().get(*self.shown.get(self.at)?)
-    }
-
     /// The version installed from here of a package, if it is.
     pub fn version_installed(&self, title: &Title) -> Option<&str> {
         let package = title.brew.as_ref()?;
@@ -463,23 +411,6 @@ impl Store {
             return self.version_installed(title).is_some();
         }
         self.installed.iter().any(|file| *file == title.file)
-    }
-
-    /// The game from discs that the file at `at` of the page's list stands
-    /// for.
-    pub fn set_of(&self, at: usize) -> Option<usize> {
-        if self.page == Page::Homebrew {
-            return None;
-        }
-        self.sets.of(at).map(|(set, _)| set)
-    }
-
-    /// What the line for the file at `at` is called.
-    pub fn row_name(&self, at: usize) -> &str {
-        match self.set_of(at).and_then(|set| self.sets.get(set)) {
-            Some(set) => &set.name,
-            None => &self.list()[at].name,
-        }
     }
 
     /// Of a game from discs: how many releases it has, and the discs of the
@@ -547,25 +478,6 @@ impl Store {
         }
     }
 
-    /// The parts of the page's list.
-    pub fn tabs(&self) -> Vec<Tab> {
-        if self.page != Page::Homebrew {
-            return self.page.sections().iter().map(|&section| Tab::Section(section)).collect();
-        }
-        let mut tabs = vec![Tab::Everything];
-        let updates = self.brew.iter().filter(|title| self.has_update(title)).count();
-        if updates > 0 {
-            tabs.push(Tab::Updates(updates));
-        }
-        for package in self.brew.iter().filter_map(|title| title.brew.as_ref()) {
-            let tab = Tab::Category(package.category.clone());
-            if !tabs.contains(&tab) {
-                tabs.push(tab);
-            }
-        }
-        tabs
-    }
-
     /// Whether the title is under way or waiting.
     pub fn is_queued(&self, title: &Title) -> bool {
         self.active.as_ref().is_some_and(|active| active.title.file == title.file) || self.waiting.iter().any(|w| w.title.file == title.file)
@@ -578,38 +490,7 @@ impl Store {
 
     /// Whether anything is going on that the screen shows moving.
     pub fn busy(&self) -> bool {
-        self.active.is_some() || self.checked.is_some() || self.fetched.is_some() || self.listing == Listing::Loading || self.form.as_ref().is_some_and(|form| form.busy)
-    }
-
-    /// Picks the titles to show and keeps the choice in view.
-    pub fn refilter(&mut self) {
-        let tabs = self.tabs();
-        self.tab = self.tab.min(tabs.len().saturating_sub(1));
-        let list = self.list();
-        let holds = |title: &Title| match tabs.get(self.tab) {
-            Some(Tab::Section(section)) => section.holds(title.kind),
-            Some(Tab::Everything) => true,
-            Some(Tab::Updates(_)) => self.has_update(title),
-            Some(Tab::Category(name)) => title.brew.as_ref().is_some_and(|package| package.category == *name),
-            None => false,
-        };
-        // A game from discs is one line, whichever of its names is searched for.
-        let found = |i: usize| match self.set_of(i).and_then(|set| self.sets.get(set)) {
-            Some(set) => set.lead as usize == i && (archive::matches(&set.name, &self.query) || list[i].matches(&self.query)),
-            None => list[i].matches(&self.query),
-        };
-        self.shown = (0..list.len()).filter(|&i| holds(&list[i]) && found(i)).collect();
-        self.at = self.at.min(self.shown.len().saturating_sub(1));
-        self.scroll();
-    }
-
-    fn scroll(&mut self) {
-        if self.at < self.first {
-            self.first = self.at;
-        } else if self.at >= self.first + ROWS {
-            self.first = self.at + 1 - ROWS;
-        }
-        self.first = self.first.min(self.shown.len().saturating_sub(ROWS));
+        self.active.is_some() || self.checked.is_some() || self.fetched.is_some() || self.listing == Listing::Loading || self.stock.busy() || self.form.as_ref().is_some_and(|form| form.busy)
     }
 
     /// Called as the screen opens: the list is read the first time, and what
@@ -619,9 +500,14 @@ impl Store {
         self.offer = None;
         self.pick = None;
         self.form = None;
-        self.page = Page::Hub;
         self.tabbed = false;
         self.checked = archive::installed_later(home, games, worker);
+        self.read_list(worker);
+        self.turn_to(Page::Home);
+    }
+
+    /// Has the Archive's list read, if it has not been.
+    pub fn read_list(&mut self, worker: fn()) {
         if matches!(self.listing, Listing::Idle | Listing::Failed) {
             self.listed = archive::catalogue_later(worker);
             self.asked = Instant::now();
@@ -633,7 +519,14 @@ impl Store {
     /// that what is new and what has been updated shows.
     pub fn enter(&mut self, page: Page, home: PathBuf, places: [fn(); 3]) {
         self.turn_to(page);
-        if page == Page::Homebrew && self.fetched.is_none() {
+        if page == Page::Homebrew {
+            self.fetch_homebrew(home, places);
+        }
+    }
+
+    /// Fetches the homebrew store, unless it is being fetched.
+    pub fn fetch_homebrew(&mut self, home: PathBuf, places: [fn(); 3]) {
+        if self.fetched.is_none() {
             self.fetched = homebrew::fetch_later(home, places);
             self.fetching = Instant::now();
             self.brew_trouble = None;
@@ -641,20 +534,6 @@ impl Store {
                 self.brew_listing = if self.fetched.is_some() { Listing::Loading } else { Listing::Failed };
             }
         }
-    }
-
-    /// Shows a page as it is.
-    pub fn turn_to(&mut self, page: Page) {
-        if let Some(at) = Page::CHOICES.iter().position(|&choice| choice == page) {
-            self.hub = at;
-            self.slide.set(at as f32);
-        }
-        self.page = page;
-        self.query.clear();
-        self.tab = 0;
-        self.at = 0;
-        self.first = 0;
-        self.refilter();
     }
 
     /// Whether the store is being fetched.
@@ -979,12 +858,16 @@ impl Store {
         let mut events = Vec::new();
         if let Some(answer) = &self.listed {
             match answer.try_recv() {
-                Ok((list, sets)) => {
+                Ok((list, sets, shop)) => {
                     self.titles = list;
                     self.sets = sets;
+                    self.shop = shop;
                     self.listing = Listing::Ready;
                     self.listed = None;
-                    self.refilter();
+                    self.refresh();
+                    if let Some(id) = self.wanted_addons {
+                        self.show_addons(id);
+                    }
                     events.push(Event::Listed(self.asked.elapsed().as_millis()));
                 }
                 Err(TryRecvError::Empty) => {}
@@ -1012,6 +895,11 @@ impl Store {
         if let Some(found) = self.checked.as_ref().and_then(|answer| answer.try_recv().ok()) {
             self.installed = found;
             self.checked = None;
+            events.push(Event::Progress);
+        }
+        let (changed, words) = self.stock.poll();
+        events.extend(words.into_iter().map(|(id, info)| Event::About(id, info)));
+        if changed {
             events.push(Event::Progress);
         }
         if let Some(answer) = &self.signing {
@@ -1125,8 +1013,6 @@ impl Store {
     /// Takes in the store as fetched, keeping the tab and the title chosen
     /// where they were.
     pub fn take_catalogue(&mut self, catalogue: Catalogue) -> Event {
-        let tab = self.tabs().get(self.tab).cloned();
-        let chosen = self.chosen().map(|title| title.file.clone());
         self.brew_installed = catalogue.installed;
         let checked = match catalogue.titles {
             Ok(titles) => {
@@ -1144,18 +1030,7 @@ impl Store {
                 Err(why)
             }
         };
-        if self.page == Page::Homebrew {
-            let same = |other: &Tab| match (other, &tab) {
-                (Tab::Updates(_), Some(Tab::Updates(_))) => true,
-                _ => tab.as_ref() == Some(other),
-            };
-            self.tab = self.tabs().iter().position(same).unwrap_or(0);
-            self.refilter();
-            if let Some(at) = chosen.and_then(|file| self.shown.iter().position(|&i| self.brew[i].file == file)) {
-                self.at = at;
-                self.scroll();
-            }
-        }
+        self.refresh();
         Event::Checked(checked, self.fetching.elapsed().as_millis())
     }
 
@@ -1170,68 +1045,19 @@ impl Store {
         if self.offer.is_some() {
             return self.press_offer(button);
         }
-        let stoppable = self.stoppable();
-        if self.page == Page::Hub {
-            return match button {
-                Button::Left | Button::Up | Button::Lb | Button::Right | Button::Down | Button::Rb => {
-                    let by = if matches!(button, Button::Left | Button::Up | Button::Lb) { Page::CHOICES.len() - 1 } else { 1 };
-                    self.hub = (self.hub + by) % Page::CHOICES.len();
-                    self.slide.target = self.hub as f32;
-                    Ask::Moved
-                }
-                Button::A => Ask::Enter(Page::CHOICES[self.hub]),
-                Button::Start => Ask::Account,
-                Button::Back if stoppable => Ask::StopAll,
-                Button::B => Ask::Close,
-                _ => Ask::Nothing,
-            };
-        }
-        let count = self.shown.len();
-        match button {
-            Button::Up | Button::Down if count > 0 => {
-                self.at = if button == Button::Up { (self.at + count - 1) % count } else { (self.at + 1) % count };
-                self.scroll();
-                Ask::Moved
-            }
-            Button::Lt | Button::Rt if count > 0 => {
-                let step = self.jump(button);
-                self.at = if button == Button::Lt { self.at.saturating_sub(step) } else { (self.at + step).min(count - 1) };
-                self.scroll();
-                Ask::Moved
-            }
-            Button::Lb | Button::Rb | Button::Left | Button::Right => {
-                let tabs = self.tabs().len().max(1);
-                let by = if matches!(button, Button::Lb | Button::Left) { tabs - 1 } else { 1 };
-                self.tab = (self.tab + by) % tabs;
-                self.at = 0;
-                self.first = 0;
-                self.refilter();
-                Ask::Moved
-            }
-            Button::A => self.chosen().cloned().map_or(Ask::Nothing, Ask::Download),
-            Button::X => Ask::NextDrive,
-            Button::Y => Ask::Search,
-            // Homebrew needs no account.
-            Button::Start if self.page != Page::Homebrew => Ask::Account,
-            Button::Back if stoppable => Ask::StopAll,
-            Button::B => {
-                self.turn_to(Page::Hub);
-                if self.tabbed { Ask::Close } else { Ask::Moved }
-            }
-            _ => Ask::Nothing,
-        }
+        self.browse(button)
     }
 
     /// How far a pull of a trigger goes: a screenful, and more the longer it
     /// is held, the lists being thousands long.
-    fn jump(&mut self, button: Button) -> usize {
+    fn jump(&mut self, button: Button, screen: usize) -> usize {
         let run = match self.jumped {
             // Held, it comes again sooner than this.
             Some((last, when, run)) if last == button && when.elapsed().as_secs_f32() < 0.45 => run + 1,
             _ => 0,
         };
         self.jumped = Some((button, Instant::now(), run));
-        ROWS * (1 + run / 8).min(8)
+        screen * (1 + run / 8).min(8)
     }
 
     fn press_pick(&mut self, button: Button) -> Ask {
@@ -1303,6 +1129,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::archive::Kind;
+    use crate::shop;
 
     fn title(file: &str, name: &str, kind: Kind) -> Title {
         Title { file: file.to_string().into(), name: name.to_string().into(), kind, item: "digital_part1".into(), size: 100, game: None, brew: None }
@@ -1310,11 +1137,33 @@ mod tests {
 
     fn store() -> Store {
         let mut store = Store::new(None, vec!["b.zip".into()]);
-        store.titles = (0..25).map(|i| title(&format!("g{i}.zip"), &format!("Game {i}"), if i % 5 == 0 { Kind::AddOn } else { Kind::Arcade })).collect();
-        store.titles.push(title("b.zip", "Blob", Kind::Indie));
-        store.listing = Listing::Ready;
-        store.turn_to(Page::Games);
+        let mut titles: Vec<_> = (0..25).map(|i| title(&format!("g{i}.zip"), &format!("Game {i}"), if i % 5 == 0 { Kind::AddOn } else { Kind::Arcade })).collect();
+        titles.push(title("b.zip", "Blob", Kind::Indie));
+        list(&mut store, titles);
+        store.turn_to(Page::Arcade);
         store
+    }
+
+    /// Gives the store `titles` as its list.
+    fn list(store: &mut Store, titles: Vec<Title>) {
+        store.titles = titles;
+        store.sets = crate::discsets::group(&store.titles);
+        store.shop = Shop::new(&store.titles, &store.sets);
+        store.listing = Listing::Ready;
+    }
+
+    fn grid(store: &Store) -> &Grid {
+        match store.view() {
+            View::Grid(grid) => grid,
+            _ => panic!("not on a grid"),
+        }
+    }
+
+    fn page_of(store: &Store) -> &Game {
+        match store.view() {
+            View::Game(game) => game,
+            _ => panic!("not on a game's page"),
+        }
     }
 
     fn package(key: &str, category: &str, version: &str) -> Title {
@@ -1323,92 +1172,100 @@ mod tests {
     }
 
     #[test]
-    fn the_hub_leads_to_each_page_and_back() {
+    fn the_bumpers_turn_the_pages_and_b_goes_home() {
         let mut store = store();
-        store.turn_to(Page::Hub);
-        assert_eq!(store.press(Button::A), Ask::Enter(Page::Games));
-        store.press(Button::Right);
-        assert_eq!(store.press(Button::A), Ask::Enter(Page::Dlc));
-        store.press(Button::Right);
-        store.press(Button::Right);
-        store.press(Button::Left);
-        assert_eq!(store.press(Button::A), Ask::Enter(Page::Homebrew));
+        assert_eq!(store.press(Button::Rb), Ask::Turn(Page::Indie));
+        assert_eq!(store.press(Button::Lb), Ask::Turn(Page::Games));
+        assert_eq!(store.press(Button::B), Ask::Moved);
+        assert_eq!(store.page, Page::Home);
+        assert_eq!(store.press(Button::Lb), Ask::Turn(Page::Homebrew));
         assert_eq!(store.press(Button::B), Ask::Close);
         // Where the pages are chosen on a tab, B on one goes back to it.
         store.tabbed = true;
         store.turn_to(Page::Games);
         assert_eq!(store.press(Button::B), Ask::Close);
-        store.tabbed = false;
-        store.turn_to(Page::Dlc);
-        // The add-ons alone.
-        assert_eq!(store.shown.len(), 5);
-        assert_eq!(store.press(Button::B), Ask::Moved);
-        assert_eq!((store.page, store.hub), (Page::Hub, 1));
     }
 
     #[test]
-    fn homebrew_has_its_lists_and_shows_updates() {
+    fn a_grid_is_moved_about_and_its_tiles_opened() {
+        let mut store = store();
+        assert_eq!(grid(&store).tiles.len(), 20);
+        store.press(Button::Down);
+        store.press(Button::Right);
+        store.press(Button::Down);
+        assert_eq!(grid(&store).at, 2 * COLUMNS + 1);
+        // No further down than the last row.
+        assert_eq!(store.press(Button::Down), Ask::Nothing);
+        store.press(Button::Up);
+        store.press(Button::Up);
+        store.press(Button::Up);
+        assert!(grid(&store).on_chips);
+        store.press(Button::Down);
+        assert_eq!((grid(&store).on_chips, grid(&store).at), (false, 1));
+        assert_eq!(store.press(Button::A), Ask::Moved);
+        let product = page_of(&store).product;
+        let lead = store.shop.products[product as usize].lead as usize;
+        assert_eq!(store.press(Button::A), Ask::Download(lead));
+        // Back where the cursor was.
+        assert_eq!(store.press(Button::B), Ask::Moved);
+        assert_eq!(grid(&store).at, 1);
+    }
+
+    #[test]
+    fn homebrew_has_its_kinds_and_shows_updates() {
         let mut store = store();
         store.turn_to(Page::Homebrew);
-        assert_eq!(store.press(Button::Start), Ask::Nothing);
         let titles = vec![package("apps/a", "Apps", "2.0"), package("apps/b", "Apps", "1.0"), package("emu/c", "Emulators", "1.0")];
         let installed = vec![Installed { key: "apps/a".into(), version: "1.0".into(), folder: "x".into() }, Installed { key: "apps/b".into(), version: "1.0".into(), folder: "y".into() }];
         store.take_catalogue(Catalogue { titles: Ok(titles.clone()), installed: installed.clone() });
-        let names: Vec<_> = store.tabs().iter().map(Tab::name).collect();
+        let names: Vec<_> = grid(&store).chips.iter().map(Chip::name).collect();
         assert_eq!(names, ["All", "Updates (1)", "Apps", "Emulators"]);
-        assert_eq!(store.shown.len(), 3);
+        assert_eq!(grid(&store).tiles.len(), 3);
         assert!(store.has_update(&titles[0]) && !store.has_update(&titles[1]) && store.is_installed(&titles[1]));
-        store.press(Button::Right);
-        assert_eq!(store.chosen().unwrap().name, "apps/a");
-        // Fetched again, the choice stays; failing, the old list does.
+        store.press(Button::Up);
         store.press(Button::Right);
         store.press(Button::Down);
+        assert_eq!(grid(&store).tiles, [Tile::Package(0)]);
+        assert_eq!(store.press(Button::A), Ask::Download(store.titles.len()));
+        // Fetched again, the choice stays; failing, the old list does.
         store.take_catalogue(Catalogue { titles: Ok(titles.clone()), installed: installed.clone() });
-        assert_eq!(store.chosen().unwrap().name, "apps/b");
+        assert_eq!(grid(&store).tiles, [Tile::Package(0)]);
         store.take_catalogue(Catalogue { titles: Err("no".into()), installed });
         assert_eq!((store.brew.len(), store.brew_trouble.as_deref()), (3, Some("no")));
     }
 
     #[test]
-    fn browses_by_section_and_searches() {
+    fn a_search_finds_games_and_add_ons() {
         let mut store = store();
-        // Add-ons are not among the games.
-        assert_eq!(store.shown.len(), 21);
-        assert_eq!(store.press(Button::Rb), Ask::Moved);
-        assert_eq!((store.tab, store.shown.len()), (1, 0));
-        assert_eq!(store.press(Button::Rb), Ask::Moved);
-        assert_eq!(store.tabs()[store.tab], Tab::Section(Section::Arcade));
-        assert_eq!(store.shown.len(), 20);
-        store.query = "game 2".into();
-        store.refilter();
-        // Every word has to be there, wherever: Games 2, 12 and 21 to 24.
-        assert_eq!(store.shown.len(), 6);
-        // Back at the start by going round.
-        store.query.clear();
-        store.press(Button::Right);
-        store.press(Button::Right);
-        assert_eq!((store.tab, store.shown.len()), (0, 21));
+        store.search("game 2");
+        // Every word has to be there, wherever: Games 2, 12 and 21 to 24, and
+        // then the add-on called Game 20.
+        assert_eq!(store.shown.len(), 7);
+        assert_eq!(store.chosen().unwrap().kind, Kind::Arcade);
+        assert_eq!(store.title_at(store.shown[6]).unwrap().name, "Game 20");
+        assert_eq!(store.press(Button::B), Ask::Moved);
+        assert!(store.query.is_empty() && matches!(store.view(), View::Grid(_)));
     }
 
     #[test]
-    fn keeps_the_choice_in_view_and_wraps() {
+    fn a_list_keeps_the_choice_in_view_and_wraps() {
         let mut store = store();
+        store.search("game");
+        assert_eq!(store.shown.len(), 25);
         for _ in 0..ROWS {
             store.press(Button::Down);
         }
         assert_eq!((store.at, store.first), (ROWS, 1));
         assert_eq!(store.press(Button::Up), Ask::Moved);
-        store.press(Button::Up);
         store.at = 0;
         store.first = 0;
         store.press(Button::Up);
-        assert_eq!(store.at, 20);
-        assert_eq!(store.first, 21 - ROWS);
+        assert_eq!((store.at, store.first), (24, 25 - ROWS));
         store.press(Button::Lt);
-        assert_eq!(store.at, 20 - ROWS);
+        assert_eq!(store.at, 24 - ROWS);
         assert!(store.first <= store.at && store.at < store.first + ROWS);
         store.press(Button::Rt);
-        assert_eq!(store.at, 20);
+        assert_eq!(store.at, 24);
     }
 
     #[test]
@@ -1449,10 +1306,10 @@ mod tests {
     }
 
     #[test]
-    fn a_held_trigger_gathers_speed_and_left_and_right_change_section() {
+    fn a_held_trigger_gathers_speed() {
         let mut store = store();
-        store.titles = (0..600).map(|i| title(&format!("g{i}.zip"), "Game", Kind::Arcade)).collect();
-        store.refilter();
+        list(&mut store, (0..600).map(|i| title(&format!("g{i}.zip"), "Game", Kind::Arcade)).collect());
+        store.search("game");
         store.press(Button::Rt);
         assert_eq!(store.at, ROWS);
         for _ in 0..8 {
@@ -1463,16 +1320,12 @@ mod tests {
         // Turning back starts gently again.
         store.press(Button::Lt);
         assert_eq!(store.at, ROWS * 9);
-        assert_eq!(store.press(Button::Right), Ask::Moved);
-        assert_eq!((store.tab, store.at), (1, 0));
-        store.press(Button::Left);
-        assert_eq!(store.tab, 0);
     }
 
     #[test]
     fn a_pretended_download_stays_until_stopped() {
         let mut store = store();
-        let title = store.chosen().cloned().unwrap();
+        let title = store.titles[1].clone();
         store.pretend(title, Path::new("hdd"), Phase::Downloading, 0.5, 1e6);
         assert!(store.poll().is_empty());
         assert!(store.active.is_some());
@@ -1482,31 +1335,110 @@ mod tests {
     #[test]
     fn asks_for_what_a_button_means() {
         let mut store = store();
-        assert!(matches!(store.press(Button::A), Ask::Download(t) if t.name == "Game 1"));
+        store.search("game 1");
+        assert!(matches!(store.press(Button::A), Ask::Download(at) if store.title_at(at).unwrap().name == "Game 1"));
         assert_eq!(store.press(Button::X), Ask::NextDrive);
         assert_eq!(store.press(Button::Y), Ask::Search);
         assert_eq!(store.press(Button::Start), Ask::Account);
         assert_eq!(store.press(Button::Back), Ask::Nothing);
         assert_eq!(store.press(Button::B), Ask::Moved);
-        assert_eq!(store.press(Button::B), Ask::Close);
         assert!(store.is_installed(&title("b.zip", "Blob", Kind::Indie)));
+    }
+
+    #[test]
+    fn the_front_page_leads_to_games_and_collections() {
+        let mut store = stocked();
+        store.turn_to(Page::Home);
+        let front = |store: &Store| match store.view() {
+            View::Front(front) => (front.row, front.item()),
+            _ => panic!("not on the front page"),
+        };
+        // The large game first.
+        assert_eq!(store.press(Button::A), Ask::Moved);
+        assert!(matches!(store.view(), View::Game(_)));
+        assert_eq!(store.press(Button::B), Ask::Moved);
+        // Down to a row of cards, and into one.
+        while !matches!(front(&store).1, Some(shop::Item::Series(_))) {
+            assert_eq!(store.press(Button::Down), Ask::Moved);
+        }
+        let row = front(&store).0;
+        assert_eq!(store.press(Button::A), Ask::Moved);
+        assert_eq!(grid(&store).title, "Halo");
+        let first = grid(&store).tile();
+        assert_eq!(store.press(Button::X), Ask::Moved);
+        assert!(grid(&store).order == shop::Order::Rating && grid(&store).at == 0 && first.is_some());
+        assert_eq!(store.press(Button::B), Ask::Moved);
+        assert_eq!(front(&store).0, row);
+    }
+
+    #[test]
+    fn a_game_with_no_id_has_launchbox_s_pictures_and_facts() {
+        use crate::shopart::Piece;
+        let store = stocked();
+        let product = store.shop.products.iter().position(|product| product.id.is_none() && product.name.contains("Undead Nightmare")).expect("in the list") as u32;
+        for piece in [Piece::Front, Piece::Back, Piece::Shot(1)] {
+            assert!(matches!(store.picture_of(product, piece), Some((_, Piece::Launchbox))), "{piece:?}");
+        }
+        assert!(store.shots(product) > 0);
+        assert!(store.shop.facts(product).is_some_and(|facts| facts.ratings > 0 && facts.genres.starts_with("Action")));
+    }
+
+    #[test]
+    fn a_game_has_its_page_with_its_add_ons() {
+        let mut store = stocked();
+        let id = 0x4D53_07E6;
+        let product = store.shop.by_id(id).expect("Halo 3");
+        store.open_game(product);
+        let count = store.addons_of(id);
+        assert!(count > 0);
+        assert_eq!(store.acts(product), [Act::Get, Act::Addons(count)]);
+        // The screenshots are under the buttons, and like games under those.
+        store.press(Button::Down);
+        assert_eq!(page_of(&store).area, Area::Shots);
+        assert_eq!(store.press(Button::A), Ask::Moved);
+        store.press(Button::Right);
+        assert!(matches!(store.view(), View::Shot { at: 2, .. }));
+        store.press(Button::B);
+        store.press(Button::Down);
+        assert_eq!(page_of(&store).area, Area::Similar);
+        assert_eq!(store.press(Button::A), Ask::Moved);
+        assert_ne!(page_of(&store).product, product);
+        store.press(Button::B);
+        store.press(Button::Up);
+        store.press(Button::Up);
+        assert_eq!((page_of(&store).product, page_of(&store).area), (product, Area::Buttons));
+        // Its add-ons, listed from here.
+        store.press(Button::Right);
+        assert_eq!(store.press(Button::A), Ask::Moved);
+        assert_eq!(store.shown.len(), count);
+        assert!(matches!(store.press(Button::A), Ask::Download(at) if store.title_at(at).unwrap().kind == Kind::AddOn || store.title_at(at).unwrap().kind == Kind::Update));
+        // On the console, it can be played.
+        store.press(Button::B);
+        store.stock_up(HashSet::from([id]), 1);
+        assert_eq!(store.acts(product)[0], Act::Play(id));
+        assert_eq!(store.press(Button::Left), Ask::Moved);
+        assert_eq!(store.press(Button::A), Ask::Play(id));
+    }
+
+    #[test]
+    fn the_add_ons_of_a_game_wait_for_the_list() {
+        let mut store = Store::new(None, Vec::new());
+        store.listing = Listing::Loading;
+        store.show_addons(0x4D53_07E6);
+        assert_eq!(store.wanted_addons, Some(0x4D53_07E6));
     }
 
     /// The store with the Archive's real list, on the games page.
     fn stocked() -> Store {
         let mut store = Store::new(None, Vec::new());
-        store.titles = archive::catalogue();
-        store.sets = crate::discsets::group(&store.titles);
-        store.listing = Listing::Ready;
+        list(&mut store, archive::catalogue());
         store.turn_to(Page::Games);
         store
     }
 
     /// The line of the list that is the game called `name`, chosen.
     fn find(store: &mut Store, name: &str) -> usize {
-        store.query = name.to_string();
-        store.at = 0;
-        store.refilter();
+        store.search(name);
         let at = store.shown.iter().position(|&i| store.row_name(i) == name).unwrap_or_else(|| panic!("{name} is not listed"));
         store.at = at;
         store.set_of(store.shown[at]).expect("a game from discs")
@@ -1517,7 +1449,8 @@ mod tests {
         let mut store = stocked();
         // Every release of it under the one line.
         let set = find(&mut store, "Grand Theft Auto V");
-        assert_eq!(store.shown.iter().filter(|&&i| store.row_name(i) == "Grand Theft Auto V").count(), 1);
+        
+        assert_eq!(store.shown.iter().filter(|&&i| store.set_of(i).is_some() && store.row_name(i) == "Grand Theft Auto V").count(), 1);
         assert_eq!(store.shape(set), (2, 2));
         store.open_pick(set, "");
         let pick = store.pick.as_ref().unwrap();

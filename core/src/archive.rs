@@ -20,6 +20,7 @@ use std::time::Duration;
 use crate::covers::objects;
 use crate::discsets::{self, Sets};
 use crate::homebrew;
+use crate::shop::Shop;
 use crate::http::{self, Credentials};
 use crate::intake::{self, Intake, Journal, Kept, Sink, Way};
 use crate::iso;
@@ -84,42 +85,6 @@ impl Kind {
             Self::Dashboard => "Dashboard",
             Self::Live => "LIVE",
             Self::Extra => "Other",
-        }
-    }
-}
-
-/// A part of the list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Section {
-    /// Every game, which is all but what adds to one.
-    All,
-    Discs,
-    Arcade,
-    Indie,
-    AddOns,
-    Updates,
-}
-
-impl Section {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Discs => "Discs",
-            Self::Arcade => "Arcade",
-            Self::Indie => "Indie",
-            Self::AddOns => "Add-ons",
-            Self::Updates => "Title updates",
-        }
-    }
-
-    pub fn holds(self, kind: Kind) -> bool {
-        match self {
-            Self::All => !matches!(kind, Kind::AddOn | Kind::Update),
-            Self::Discs => kind == Kind::Image,
-            Self::Arcade => kind == Kind::Arcade,
-            Self::Indie => kind == Kind::Indie,
-            Self::AddOns => kind == Kind::AddOn,
-            Self::Updates => kind == Kind::Update,
         }
     }
 }
@@ -235,7 +200,7 @@ fn is_id(tag: &str) -> bool {
 }
 
 /// A name with its article put first again: "Zombie Game, The".
-fn article_first(base: &str) -> Cow<'_, str> {
+pub(crate) fn article_first(base: &str) -> Cow<'_, str> {
     for (article, ending) in [("The", ", The"), ("A", ", A"), ("An", ", An")] {
         if let Some(rest) = base.strip_suffix(ending) {
             return format!("{article} {rest}").into();
@@ -356,14 +321,15 @@ pub fn catalogue() -> Vec<Title> {
 }
 
 /// Reads the list on a thread of its own, and puts its discs together.
-pub fn catalogue_later(worker: fn()) -> Option<Receiver<(Vec<Title>, Sets)>> {
+pub fn catalogue_later(worker: fn()) -> Option<Receiver<(Vec<Title>, Sets, Shop)>> {
     let (send, answer) = mpsc::channel();
     std::thread::Builder::new()
         .spawn(move || {
             worker();
             let titles = catalogue();
             let sets = discsets::group(&titles);
-            let _ = send.send((titles, sets));
+            let shop = Shop::new(&titles, &sets);
+            let _ = send.send((titles, sets, shop));
         })
         .ok()?;
     Some(answer)
@@ -622,9 +588,9 @@ pub const STOPPED: &str = "Stopped";
 /// power cut loses.
 const WAY: Way = Way {
     plan: parallel::Plan {
-        connections: 16,
+        connections: 24,
         at_most: 60,
-        enough: 9_500_000,
+        enough: 11_400_000,
         chunk: 512 << 10,
         most: 4,
         window: 160,
@@ -959,7 +925,7 @@ digital_part7\t70\t\tZeta Update (World) (Title Update).zip
         let list = titles("a_part1\t7\t\tAlone - The Dark, The (USA, Europe) (En,Fr,De) (Disc 2) (Rev 1).zip\nl\t9\t45410830\tLeft 4 Dead 2 (World) (En,Ja,Zh-Hant).zip\nl\t9\t45410830\tLeft 4 Dead 2 (World) (En,Ja,Zh-Hant)\n");
         let names: Vec<_> = list.iter().map(|t| (t.name.as_ref(), t.plain_name())).collect();
         assert_eq!(names, [("Left 4 Dead 2 (World)", "Left 4 Dead 2".to_string()), ("The Alone - The Dark (USA, Europe, Disc 2, Rev 1)", "The Alone - The Dark (Disc 2)".to_string())]);
-        assert!(list.iter().all(|t| t.kind == Kind::Image && Section::Discs.holds(t.kind) && Section::All.holds(t.kind)));
+        assert!(list.iter().all(|t| t.kind == Kind::Image));
         assert_eq!(list[1].item, "a_part1");
         assert_eq!((list[0].game, list[1].game), (Some(0x4541_0830), None));
         // A folder takes more on the way than a package does.
@@ -969,10 +935,10 @@ digital_part7\t70\t\tZeta Update (World) (Title Update).zip
     }
 
     #[test]
-    fn sections_and_search() {
+    fn kinds_and_search() {
         let list = titles(LIST);
-        let count = |section: Section| list.iter().filter(|t| section.holds(t.kind)).count();
-        assert_eq!((count(Section::All), count(Section::Arcade), count(Section::Indie), count(Section::AddOns), count(Section::Updates)), (3, 2, 1, 1, 1));
+        let count = |kind: Kind| list.iter().filter(|t| t.kind == kind).count();
+        assert_eq!((count(Kind::Arcade), count(Kind::Indie), count(Kind::AddOn), count(Kind::Update)), (2, 1, 1, 1));
         assert!(list.iter().any(|t| t.matches("zombie GAME")));
         assert!(!list.iter().any(|t| t.matches("zombie plant")));
     }

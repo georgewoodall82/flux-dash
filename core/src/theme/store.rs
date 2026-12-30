@@ -1,23 +1,30 @@
-//! The Marketplace: its hub and pages, what it asks before a download, and the
-//! card that shows one while something else is on the screen.
+//! The Marketplace: its pages, what it asks before a download, and the card
+//! that shows one while something else is on the screen.
 //!
-//! What it says and where is here. Each theme has its own look for it, in the
-//! module of its name: Prism and Coverflow share one.
+//! What it says and where is here and in [`front`], [`grid`] and [`game`],
+//! laid out alike under every theme. Each theme has its own colours and walls
+//! for it, in the module of its name: Prism and Coverflow share one.
 
 mod blades;
+mod front;
+mod game;
+mod grid;
 mod modern;
 mod nxe;
+mod tile;
 
 use super::{Key, bar, card_place, clock, colours, download_bar, legend, size_text, wrap};
 use crate::app::{HEIGHT, Model, Overlay, WIDTH};
 use crate::archive::{Kind, Title};
+use crate::shop::Aisle;
 use crate::homebrew::Package;
 use crate::assets::{Face, Icon};
 use crate::config::ThemeKind;
 use crate::discsets;
 use crate::pick::{self, Line, Pick, State};
 use crate::canvas::{Canvas, Color, Rect};
-use crate::store::{self, Active, Form, Listing, Page, Phase, Room};
+use crate::art::Art;
+use crate::store::{self, Active, Form, Lines, Listing, Page, Phase, Room, View};
 
 const GREEN: u32 = 0x5ba313;
 
@@ -34,6 +41,12 @@ struct Look {
     well: Color,
     /// Lines that part things.
     rule: Color,
+    /// Stars won.
+    star: Color,
+    /// How strongly a game's wide picture shows behind its page.
+    wallpaper: f32,
+    /// What the pages are laid out in.
+    content: Rect,
     /// The main button and the words on it.
     accent: [Color; 2],
     on_accent: Color,
@@ -68,43 +81,21 @@ fn look(model: &Model) -> Look {
     }
 }
 
-/// The hub's three: what each is, and what it holds.
-fn choices(store: &store::Store) -> [(Page, Icon, Kind, [&'static str; 2], String); 3] {
-    let (games, added) = counts(store);
-    let counted = |count: usize, thing: &str| if count == 0 { "Opening the list…".to_string() } else { super::counted(count, thing) };
+/// The store's parts: what each is, and what it holds.
+fn choices(store: &store::Store) -> [(Page, Icon, Kind, [&'static str; 2], String); 6] {
+    let count = |aisle: Option<Aisle>, thing: &str| {
+        let count = store.shop.products.iter().filter(|product| aisle.is_none_or(|aisle| product.aisle == aisle)).count();
+        if count == 0 { "Opening the list…".to_string() } else { super::counted(count, thing) }
+    };
+    let added = store.shop.products.iter().map(|product| product.addons.len()).sum::<usize>() + store.shop.loose.len();
     [
-        (Page::Games, Icon::Disc, Kind::Disc, ["Discs, Arcade and Indie games", "from the Internet Archive"], counted(games, "title")),
-        (Page::Dlc, Icon::Star, Kind::AddOn, ["Add-ons and title updates", "for the games you play"], counted(added, "item")),
-        (Page::Homebrew, Icon::Homebrew, Kind::Homebrew, ["Emulators, apps, games and", "dashboards from ConsoleMods"], "Checked for updates".to_string()),
+        (Page::Home, Icon::Home, Kind::Disc, ["What is popular, and", "what to play next"], "Featured games".to_string()),
+        (Page::Games, Icon::Disc, Kind::Disc, ["Xbox 360 games, from", "the Internet Archive"], count(Some(Aisle::Games), "game")),
+        (Page::Arcade, Icon::Arcade, Kind::Arcade, ["Xbox LIVE Arcade", "games"], count(Some(Aisle::Arcade), "game")),
+        (Page::Indie, Icon::Gamepad, Kind::Indie, ["Xbox LIVE Indie", "Games"], count(Some(Aisle::Indie), "game")),
+        (Page::Addons, Icon::Star, Kind::AddOn, ["Add-ons and title updates,", "game by game"], if added == 0 { "Opening the list…".to_string() } else { super::counted(added, "item") }),
+        (Page::Homebrew, Icon::Homebrew, Kind::Homebrew, ["Emulators, apps and", "dashboards from ConsoleMods"], "Checked for updates".to_string()),
     ]
-}
-
-/// Where a page's titles come from.
-fn source(page: Page) -> &'static str {
-    match page {
-        Page::Hub => "Games, add-ons and homebrew",
-        Page::Games | Page::Dlc => "Internet Archive",
-        Page::Homebrew => "ConsoleMods.org",
-    }
-}
-
-/// Whose account the Archive's are fetched with, or how the homebrew store was
-/// left, in a word and a line: and whether all is well.
-fn standing(store: &store::Store) -> (bool, String, &'static str) {
-    if store.page == Page::Homebrew {
-        let (name, below) = if store.checking() {
-            ("Checking…".to_string(), "For what is new")
-        } else if store.brew_trouble.is_some() {
-            ("Not refreshed".to_string(), if store.brew.is_empty() { "Could not be reached" } else { "Showing the last list" })
-        } else {
-            (super::counted(store.brew.len(), "package"), "Up to date")
-        };
-        return (!store.checking() && store.brew_trouble.is_none(), name, below);
-    }
-    match &store.account {
-        Some(account) => (true, account.name.clone(), "Signed in"),
-        None => (false, "Not signed in".to_string(), "Start to sign in"),
-    }
 }
 
 /// The drive picked: its name, what is free on it and how much of it is used.
@@ -115,19 +106,6 @@ fn drive(model: &Model) -> (Icon, String, String, Option<f32>) {
     let free = volume.filter(|v| v.total > 0).map_or_else(String::new, |v| format!("{} free", size_text(v.free)));
     let used = volume.filter(|v| v.total > 0).map(|v| 1.0 - v.free as f32 / v.total as f32);
     (icon, name, free, used)
-}
-
-/// How many titles the list shows.
-fn counted_shown(store: &store::Store) -> String {
-    match (store.shown.len(), store.list().len()) {
-        (_, 0) => String::new(),
-        (shown, _) => super::counted(shown, "title"),
-    }
-}
-
-/// "7 of 1801", under lists that say where they are.
-fn place_text(store: &store::Store) -> String {
-    if store.shown.is_empty() { String::new() } else { format!("{} of {}", store.at + 1, store.shown.len()) }
 }
 
 fn icon_of(kind: Kind) -> Icon {
@@ -233,17 +211,20 @@ fn case(canvas: &mut Canvas, at: Rect, kind: Kind) {
     canvas.round_frame(at, 7.0, 1.2, Color::WHITE.alpha(0.16));
 }
 
-/// What the list says in place of titles.
+/// What is said in place of a page that has nothing to show yet.
 fn nothing(store: &store::Store) -> Option<(&'static str, String)> {
-    let brew = store.page == Page::Homebrew;
-    match store.listed_as() {
+    let brew = store.page == Page::Homebrew && !matches!(store.view(), View::List(_));
+    let listing = if brew { &store.brew_listing } else { &store.listing };
+    match listing {
         Listing::Idle | Listing::Loading if brew => Some(("Asking ConsoleMods…", "The homebrew lists are fetched afresh".to_string())),
-        Listing::Idle | Listing::Loading => Some(("Opening the list…", "Seventeen thousand titles take a moment".to_string())),
+        Listing::Idle | Listing::Loading => Some(("Opening the store…", "Seventeen thousand titles take a moment".to_string())),
         Listing::Failed if brew => Some(("The store could not be fetched", store.brew_trouble.clone().unwrap_or_else(|| "Go back and come in to try again".to_string()))),
         Listing::Failed => Some(("The list could not be opened", "Leave and come back to try again".to_string())),
-        _ if store.shown.is_empty() && store.query.is_empty() => Some(("Nothing here", "This part of the list is empty".to_string())),
-        _ if store.shown.is_empty() => Some(("No matches", format!("Nothing here is called \"{}\"", store.query))),
-        _ => None,
+        Listing::Ready => match store.view() {
+            View::List(Lines::Search) if store.shown.is_empty() => Some(("No matches", format!("Nothing here is called \"{}\"", store.query))),
+            View::List(_) if store.shown.is_empty() => Some(("Nothing here", "This list is empty".to_string())),
+            _ => None,
+        },
     }
 }
 
@@ -279,13 +260,19 @@ fn line(canvas: &mut Canvas, look: &Look, at: Rect, chosen: bool) -> (Color, Col
     }
 }
 
-fn list(canvas: &mut Canvas, model: &Model, look: &Look) {
+fn list(canvas: &mut Canvas, art: &mut Art, model: &Model, look: &Look) {
     let store = &model.store;
     for (place, &index) in store.shown.iter().enumerate().skip(store.first).take(store::ROWS) {
-        let Some(title) = store.list().get(index) else { continue };
+        let Some(title) = store.title_at(index) else { continue };
         let at = line_at(look, place - store.first);
         let (ink, quiet) = line(canvas, look, at, place == store.at);
-        badge(canvas, Rect::new(at.x + 10.0, at.cy() - 20.0, 40.0, 40.0), title.kind);
+        // A game has its tile; what adds to one, its kind's sign.
+        let icon = Rect::new(at.x + 8.0, at.cy() - 22.0, 44.0, 44.0);
+        let game = store.shop.owner(index as u32).is_none().then(|| store.shop.by_file(index as u32)).flatten();
+        match game {
+            Some(product) => tile::game(canvas, art, store, product, icon),
+            None => badge(canvas, icon.inset(2.0), title.kind),
+        }
         let set = store.set_of(index);
         // Few of the store's say how big they are.
         let size = match set {
@@ -396,21 +383,33 @@ fn heading(canvas: &mut Canvas, look: &Look, panel: Rect, name: &str, mut y: f32
 }
 
 /// The panel's picture of a title, its name and a line under it. A long name
-/// takes its room from the picture.
-fn headed(canvas: &mut Canvas, look: &Look, panel: Rect, kind: Kind, name: &str, below: &str) {
+/// takes its room from the picture. The picture is the tile of the game it is,
+/// or is for, where there is one.
+fn headed(canvas: &mut Canvas, art: &mut Art, store: &store::Store, look: &Look, kind: Kind, name: &str, below: &str) {
+    let panel = look.panel;
+    let at = store.shown.get(store.at).copied();
+    let product = at.and_then(|at| store.shop.by_file(at as u32).or_else(|| store.shop.owner(at as u32)));
     let lines = wrap(canvas, Face::Body, name, panel.w - 36.0, 3).len();
     let tall = if lines > 2 { 148.0 } else { 172.0 };
-    case(canvas, Rect::new(panel.cx() - tall * 0.355, panel.y + 18.0, tall * 0.71, tall), kind);
+    match product {
+        Some(product) => tile::game(canvas, art, store, product, Rect::new(panel.cx() - tall / 2.0, panel.y + 18.0, tall, tall)),
+        None => case(canvas, Rect::new(panel.cx() - tall * 0.355, panel.y + 18.0, tall * 0.71, tall), kind),
+    }
     let y = heading(canvas, look, panel, name, panel.y + 26.0 + tall, lines.max(1));
     let below = canvas.fit(Face::Small, below, panel.w - 36.0);
     canvas.text_mid_center(panel.cx(), y + 11.0, Face::Small, look.dim, &below);
 }
 
 /// Beside the list: more of the title chosen.
-fn details(canvas: &mut Canvas, model: &Model, look: &Look) {
+fn details(canvas: &mut Canvas, art: &mut Art, model: &Model, look: &Look) {
     let store = &model.store;
     let Some(title) = store.chosen() else { return };
     let panel = look.panel;
+    match look.theme {
+        ThemeKind::Nxe => nxe::panel(canvas, panel),
+        ThemeKind::Blades => blades::panel(canvas, panel),
+        ThemeKind::Prism | ThemeKind::Coverflow => modern::panel(canvas, panel),
+    }
     let button = Rect::new(panel.x + 20.0, panel.bottom() - 52.0, panel.w - 40.0, 38.0);
     if let Some(package) = &title.brew {
         about_package(canvas, look, panel, title, package);
@@ -420,12 +419,12 @@ fn details(canvas: &mut Canvas, model: &Model, look: &Look) {
     if let Some(&index) = store.shown.get(store.at)
         && let Some(set) = store.set_of(index)
     {
-        about_set(canvas, look, store, panel, set, store.row_name(index), button);
+        about_set(canvas, art, look, store, panel, set, store.row_name(index), button);
         return;
     }
 
     let (name, tags) = split_name(&title.name);
-    headed(canvas, look, panel, title.kind, name, tags.unwrap_or_else(|| title.kind.name()));
+    headed(canvas, art, store, look, title.kind, name, tags.unwrap_or_else(|| title.kind.name()));
     let (x, right) = (panel.x + 22.0, panel.right() - 22.0);
     let figures = panel.bottom() - 138.0;
     canvas.rect(Rect::new(x, figures, right - x, 1.5), look.rule);
@@ -437,8 +436,9 @@ fn details(canvas: &mut Canvas, model: &Model, look: &Look) {
 }
 
 /// The details panel's words for a game from discs.
-fn about_set(canvas: &mut Canvas, look: &Look, store: &store::Store, panel: Rect, set: usize, name: &str, button: Rect) {
-    headed(canvas, look, panel, Kind::Image, name, &set_line(store, set));
+#[allow(clippy::too_many_arguments)]
+fn about_set(canvas: &mut Canvas, art: &mut Art, look: &Look, store: &store::Store, panel: Rect, set: usize, name: &str, button: Rect) {
+    headed(canvas, art, store, look, Kind::Image, name, &set_line(store, set));
     let (x, right) = (panel.x + 22.0, panel.right() - 22.0);
     let figures = panel.bottom() - 138.0;
     canvas.rect(Rect::new(x, figures, right - x, 1.5), look.rule);
@@ -1127,79 +1127,143 @@ fn form_view(canvas: &mut Canvas, model: &Model, look: &Look, form: &Form) {
     }
 }
 
-/// How many of the Archive's list each of its two pages holds.
-fn counts(store: &store::Store) -> (usize, usize) {
-    let added = store.titles.iter().filter(|t| matches!(t.kind, Kind::AddOn | Kind::Update)).count();
-    (store.titles.len() - added, added)
-}
+/// The pages' names along the top, and the drive on the right.
+fn header(canvas: &mut Canvas, model: &Model, look: &Look) {
+    let store = &model.store;
+    const MIDDLE: f32 = 54.0;
+    let x = look.content.x;
+    canvas.text_mid(x, MIDDLE, Face::Heading, Color::WHITE, "Store");
+    let mut x = x + canvas.measure(Face::Heading, "Store") + 30.0;
+    for page in Page::ALL {
+        let width = canvas.measure(Face::Body, page.name()) + 30.0;
+        let at = Rect::new(x, MIDDLE - 19.0, width, 38.0);
+        let on = page == store.page;
+        let ink = if on { Color::WHITE } else { Color::WHITE.alpha(0.66) };
+        match look.theme {
+            ThemeKind::Nxe => {
+                canvas.text_mid_center(at.cx(), MIDDLE, Face::Body, ink, page.name());
+                if on {
+                    canvas.rect(Rect::new(at.x + 12.0, at.bottom() - 1.0, at.w - 24.0, 3.0), look.fill);
+                }
+            }
+            ThemeKind::Blades | ThemeKind::Prism | ThemeKind::Coverflow => {
+                if on {
+                    canvas.round_gradient(at, 19.0, look.chosen[0], look.chosen[1]);
+                }
+                canvas.text_mid_center(at.cx(), MIDDLE, Face::Body, if on { look.on_chosen } else { ink }, page.name());
+            }
+        }
+        x += width + 2.0;
+    }
 
-/// The row of button hints, where the theme keeps it.
-fn hints(canvas: &mut Canvas, look: &Look, hub: bool, keys: &[(Key, &str)]) {
-    match look.theme {
-        ThemeKind::Nxe => legend(canvas, look.list.x + 2.0, 676.0, Color::WHITE, keys),
-        ThemeKind::Blades => blades::hints(canvas, hub, keys),
-        ThemeKind::Prism | ThemeKind::Coverflow => legend(canvas, modern::LEFT, 682.0, look.dim, keys),
+    let right = look.content.right();
+    let (icon, name, free, _) = drive(model);
+    let words = if free.is_empty() { name } else { free };
+    let words = canvas.fit(Face::Small, &words, 150.0);
+    let wide = canvas.text_mid_right(right, MIDDLE, Face::Small, Color::WHITE, &words);
+    canvas.icon(icon, right - wide - 16.0, MIDDLE, 20.0, Color::WHITE);
+    let search = Rect::new(right - wide - 44.0 - 112.0, MIDDLE - 17.0, 112.0, 34.0);
+    if search.x > x + 8.0 {
+        canvas.round_rect(search, 17.0, Color::WHITE.alpha(0.12));
+        button_badge(canvas, search.x + 18.0, MIDDLE, 11.0, 'Y', Color::rgb(0xe0a40c), Color::WHITE);
+        canvas.text_mid(search.x + 36.0, MIDDLE, Face::Small, Color::WHITE, "Search");
     }
 }
 
-pub fn draw(canvas: &mut Canvas, model: &Model) {
+/// Over a list: whose it is.
+fn list_name(canvas: &mut Canvas, store: &store::Store, look: &Look, lines: Lines) {
+    let name = |product: u32| store.shop.products.get(product as usize).map_or("", |found| found.name.as_str());
+    let (name, what) = match lines {
+        Lines::Addons(product) => (name(product).to_string(), "Add-ons"),
+        Lines::Loose => ("Other add-ons".to_string(), "For games not in the list"),
+        Lines::Search => (format!("\"{}\"", store.query), "Search"),
+    };
+    let x = look.list.x + 4.0;
+    let y = look.list.y - 26.0;
+    let what = format!("{what}  ·  {}", store.shown.len());
+    let after = canvas.measure(Face::Small, &what) + 16.0;
+    let name = canvas.fit(Face::Heading, &name, look.list.w - after - 8.0);
+    let wide = canvas.text_mid(x, y, Face::Heading, look.ink, &name);
+    canvas.text_mid(x + wide + 16.0, y + 2.0, Face::Small, look.dim, &what);
+}
+
+/// The row of button hints.
+fn hints(canvas: &mut Canvas, look: &Look, keys: &[(Key, &str)]) {
+    legend(canvas, look.content.x, 690.0, Color::WHITE, keys);
+}
+
+pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
     let look = look(model);
     let store = &model.store;
-    let listing = store.page != Page::Hub && store.form.is_none();
     match look.theme {
-        ThemeKind::Nxe => nxe::backdrop(canvas, model, &look, listing),
-        ThemeKind::Blades => blades::backdrop(canvas, model, &look, listing),
-        ThemeKind::Prism | ThemeKind::Coverflow => modern::backdrop(canvas, model, &look, listing),
+        ThemeKind::Nxe => nxe::backdrop(canvas, model, &look),
+        ThemeKind::Blades => blades::backdrop(canvas, model, &look),
+        ThemeKind::Prism | ThemeKind::Coverflow => modern::backdrop(canvas, model, &look),
     }
     if let Some(form) = &store.form {
         form_view(canvas, model, &look, form);
         let keys: &[(Key, &str)] = if form.busy { &[] } else { &[(Key::A, "Type"), (Key::Start, "Sign in"), (Key::B, "Cancel")] };
-        legend(canvas, 280.0, 676.0, Color::WHITE, keys);
+        legend(canvas, 280.0, 690.0, Color::WHITE, keys);
         return;
     }
-    let stoppable = store.stoppable();
+    if let &View::Shot { product, at } = store.view() {
+        game::screenshot(canvas, art, store, product, at);
+        legend(canvas, 64.0, 694.0, Color::WHITE, &[(Key::Bumpers, ""), (Key::B, "Back")]);
+        return;
+    }
+    if let View::Game(game) = store.view() {
+        game::wallpaper(canvas, art, store, &look, game.product);
+    }
+    header(canvas, model, &look);
+    let message = nothing(store);
+    if let Some((what, more)) = &message {
+        let middle = look.content.cx();
+        let y = look.content.y;
+        canvas.icon(Icon::Gamepad, middle, y + 168.0, 72.0, look.ink.alpha(0.18));
+        canvas.text_mid_center(middle, y + 240.0, Face::Heading, look.ink, what);
+        let more = canvas.fit(Face::Body, more, look.content.w - 40.0);
+        canvas.text_mid_center(middle, y + 280.0, Face::Body, look.dim, &more);
+    }
     let account = if store.account.is_some() { "Account" } else { "Sign in" };
-    if store.page == Page::Hub {
-        // The NXE and the blades choose on a tab of their own instead.
-        modern::hub(canvas, model, &look);
-        dock(canvas, model, &look);
-        let mut keys = vec![(Key::A, "Open"), (Key::Start, account)];
-        if stoppable {
-            keys.push((Key::Back, "Stop"));
+    let mut keys = vec![(Key::A, "Open"), (Key::Bumpers, "Page"), (Key::Y, "Search")];
+    if message.is_none() {
+        match store.view() {
+            View::Front(front) => front::draw(canvas, art, store, &look, front),
+            View::Grid(grid) => {
+                grid::draw(canvas, art, store, &look, grid);
+                if grid.of == store::GridOf::Homebrew {
+                    keys[0] = (Key::A, "Install");
+                }
+                keys.push((Key::Triggers, "Jump"));
+                if matches!(grid.of, store::GridOf::Aisle(_) | store::GridOf::Collection(_)) {
+                    keys.push((Key::X, "Sort"));
+                }
+            }
+            View::Game(game) => {
+                game::draw(canvas, art, store, &look, game);
+                keys = vec![(Key::A, "Select"), (Key::Bumpers, "Page")];
+            }
+            View::List(lines) => {
+                list_name(canvas, store, &look, *lines);
+                list(canvas, art, model, &look);
+                details(canvas, art, model, &look);
+                scrollbar(canvas, &look, store, look.list.right() + 10.0);
+                keys = vec![(Key::A, "Get"), (Key::Y, "Search"), (Key::Triggers, "Jump"), (Key::X, "Drive")];
+            }
+            View::Shot { .. } => {}
         }
-        keys.push((Key::B, "Close"));
-        hints(canvas, &look, true, &keys);
-        return;
     }
-    if let Some((what, more)) = nothing(store) {
-        let middle = (look.list.x + look.panel.right()) / 2.0;
-        let y = look.list.y;
-        canvas.icon(Icon::Gamepad, middle, y + 128.0, 72.0, look.ink.alpha(0.18));
-        canvas.text_mid_center(middle, y + 200.0, Face::Heading, look.ink, what);
-        let more = canvas.fit(Face::Body, &more, look.panel.right() - look.list.x - 40.0);
-        canvas.text_mid_center(middle, y + 240.0, Face::Body, look.dim, &more);
-    } else {
-        list(canvas, model, &look);
-        details(canvas, model, &look);
-    }
-    let docked = dock(canvas, model, &look);
-    if look.theme == ThemeKind::Nxe && !docked {
-        nxe::status(canvas, model, &look);
-    }
-    let brew = store.page == Page::Homebrew;
+    dock(canvas, model, &look);
     if let Some(picking) = &store.pick {
         game_sheet(canvas, model, &look, picking);
         return;
     }
-    let mut keys = vec![(Key::A, if brew { "Install" } else { "Download" }), (Key::Y, "Search"), (Key::Bumpers, "Section"), (Key::Triggers, "Jump"), (Key::X, "Drive")];
-    if !brew {
-        keys.push((Key::Start, account));
-    }
-    if stoppable {
+    keys.push((Key::Start, account));
+    if store.stoppable() {
         keys.push((Key::Back, "Stop"));
     }
     keys.push((Key::B, "Back"));
-    hints(canvas, &look, false, &keys);
+    hints(canvas, &look, &keys);
     offer(canvas, model, &look);
 }
 
