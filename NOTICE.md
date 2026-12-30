@@ -3,12 +3,10 @@
 Flux's own source is under the [MIT licence](LICENSE). These parts of the
 repository are not Flux's, and the licence does not cover them.
 
-## Not for publishing
+## Microsoft's and FreeStyle Dash's
 
-These come from Microsoft's and FreeStyle Dash's files. They are here for
-development, on the understanding that **this repository stays private**. Take
-them out, and out of the history, before it is made public or any copy is
-given away.
+These come from Microsoft's and FreeStyle Dash's files, and are here so that
+Flux builds and looks as it should. Nobody here can license them to you.
 
 | Path | What it is |
 | --- | --- |
@@ -16,8 +14,8 @@ given away.
 | `icons/` | Card pictures from a FreeStyle Dash 3 skin. Flux draws plain icons of its own without them. |
 | `sounds/` | The NXE dashboard's sounds, FreeStyle Dash 3's `btn_focus` and `coverflow`, and the Blades dashboard's in `sounds/blades`. Flux is silent without them. |
 
-The release workflow adds `icons/` and `sounds/` to a release's zip only while
-the repository is private.
+A release holds `flux.xex` alone: the release workflow zips `icons/` and
+`sounds/` with it only in a private repository.
 
 ## Made from other people's data
 

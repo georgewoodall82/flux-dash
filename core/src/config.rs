@@ -197,8 +197,6 @@ pub struct Config {
     pub update_check: bool,
     /// A version the user said no to, as its tag.
     pub update_skip: String,
-    /// A GitHub token that may read the releases, for a private repository.
-    pub update_token: String,
 }
 
 /// Title updates kept in the dashboard's own folder.
@@ -240,7 +238,6 @@ impl Default for Config {
             emulator_pending: false,
             update_check: true,
             update_skip: String::new(),
-            update_token: String::new(),
         }
     }
 }
@@ -308,7 +305,6 @@ impl Config {
                 "emulator_pending" => config.emulator_pending = value == "1",
                 "update_check" => config.update_check = value != "0",
                 "update_skip" => config.update_skip = value.to_string(),
-                "update_token" => config.update_token = value.to_string(),
                 "ftp_password" if !value.is_empty() => config.ftp_password = value.to_string(),
                 "ftp_port" => config.ftp_port = value.parse().unwrap_or(ftp::PORT),
                 "hidden" if !value.is_empty() => config.hidden.push(value.to_string()),
@@ -358,9 +354,6 @@ impl Config {
         line("update_check", if self.update_check { "1" } else { "0" });
         if !self.update_skip.is_empty() {
             line("update_skip", &self.update_skip);
-        }
-        if !self.update_token.is_empty() {
-            line("update_token", &self.update_token);
         }
         if self.setup_done {
             line("setup", "1");
@@ -521,13 +514,12 @@ mod tests {
     #[test]
     fn update_settings_are_kept() {
         let mut config = Config::default();
-        assert!(config.update_check && config.update_skip.is_empty() && config.update_token.is_empty());
-        assert!(!config.serialize().contains("update_token") && !config.serialize().contains("update_skip"));
+        assert!(config.update_check && config.update_skip.is_empty());
+        assert!(!config.serialize().contains("update_skip"));
         config.update_check = false;
         config.update_skip = "v0.2.0".into();
-        config.update_token = "github_pat_x".into();
         let kept = Config::parse(&config.serialize());
-        assert_eq!((kept.update_check, kept.update_skip.as_str(), kept.update_token.as_str()), (false, "v0.2.0", "github_pat_x"));
+        assert_eq!((kept.update_check, kept.update_skip.as_str()), (false, "v0.2.0"));
     }
 
     #[test]

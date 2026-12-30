@@ -596,11 +596,10 @@ the CPU driver.
 
 ## Releases and updating itself
 
-- **This repository is private** (`georgewoodall82/flux-dash`), so that it can
-  hold the files in `NOTICE.md`'s first table. Making it public means removing
-  those from the tree and the history first: warn the user, and do not do it
-  on your own. The release workflow zips `sounds/` and `icons/` only while
-  the repository is private.
+- **This repository is public** (`georgewoodall82/flux-dash`). The user made it
+  so with the files in `NOTICE.md`'s first table still in it. The release
+  workflow zips `sounds/` and `icons/` only in a private repository, so a
+  release holds `flux.xex` and its checksum.
 - A release is a `vX.Y.Z` tag. `core/Cargo.toml`'s version and `VERSION` in
   `core/src/upgrade.rs` must both be that version (a test and the workflow check),
   and `CHANGELOG.md` needs a `## [X.Y.Z]` section, which is the release's notes.
@@ -614,27 +613,25 @@ the CPU driver.
   (length, `XEX2`, SHA-256), then `flux.xex` becomes `flux.xex.old` and the new one
   takes its place, read back, and Flux starts `flux.xex` again. Nothing is put in
   place unchecked. B stops it, and `tidy` deletes a leftover `.new`.
-- A private repository's release needs `update_token` in `flux.ini`. It goes only to
-  `api.github.com`, over TLS (`http::Credentials::authorization`): a redirect to
-  where GitHub keeps the file does not carry it. Never log it, never put one in a
-  test, a log, a commit or an issue. If the file is public there is no token.
+- The updater signs in to nothing: it reads the public API and takes each
+  asset from its `browser_download_url`. GitHub allows 60 such questions an hour
+  from one address.
 - Tested on the PC against a made-up GitHub (`upgrade::tests`), and on the
   console (2026-12-30) with a throwaway build that thought it was 0.0.9, asking
   an `http.server` on the PC: it fetched the program and checksum, swapped
   `flux.xex` while running, and restarted into the new one. Not yet seen: the
-  download from GitHub itself (TLS, the redirect to where it keeps files, a
-  private repository's token). To try it again, build with `VERSION`, `API` and
-  `REPOSITORY` in `upgrade.rs` changed, serve `/repos/o/r/releases/latest` and
-  the assets, and never commit that.
+  download from GitHub itself (TLS, and the redirect to where it keeps files).
+  To try it again, build with `VERSION`, `API` and `REPOSITORY` in `upgrade.rs`
+  changed, serve `/repos/o/r/releases/latest` and the assets, and never commit
+  that.
 - The `sha2` the updater uses is listed in `xenon-forge/third-party/rust/Cargo.toml`
   so that reindeer gives it an alias.
 
 ## Never publish
 
 - `console/src/scaler_data.rs`, `sounds/` and `icons/` come from Microsoft's and
-  FreeStyle Dash's files. They are committed here for development only. Warn the
-  user before this repository is pushed anywhere public, and never put them in
-  the fork.
+  FreeStyle Dash's files. They are in this repository, which is public: never
+  put them in the fork, or add more such files.
 - Anything in `dev_assets/` or `avatar/`: copyrighted files and personal data.
   Copy nothing from them into either repository.
 - Downloaded covers, game details and title updates.

@@ -528,10 +528,6 @@ nothing but the question: no identifier, and no list of games.
 
 - **It needs `flux.xex` to be the name Flux was started as**, in the folder it
   runs from. Otherwise it says so and changes nothing.
-- **A private repository** needs `update_token=` in `flux.ini`: a GitHub
-  fine-grained token that may read the repository's contents. The token goes
-  to `api.github.com` over TLS and nowhere else, not even where a redirect
-  leads. Leave it out for a public repository.
 - **If a new version does not start:** with the console's FTP, delete
   `flux.xex` and rename `flux.xex.old` to `flux.xex`. Holding the power button
   and starting Flux from Aurora again works if it will not start at all.

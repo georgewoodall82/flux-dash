@@ -21,7 +21,7 @@ what it should do.
 
 - Games, covers, title updates, trainers, system files or anything of
   Microsoft's. Not as code, not in the history, not in an issue.
-- Your `flux.ini` without taking out `ftp_password` and `update_token`.
+- Your `flux.ini` without taking out `ftp_password`.
 - A change that makes Flux call a service nobody asked it to, or send anything
   about the user.
 

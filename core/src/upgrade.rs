@@ -74,22 +74,6 @@ pub fn is_newer(tag: &str) -> bool {
     matches!((version(tag), version(VERSION)), (Some(theirs), Some(ours)) if theirs > ours)
 }
 
-fn host_of(api: &str) -> &str {
-    let rest = api.split_once("://").map_or(api, |(_, rest)| rest);
-    rest.split(['/', ':']).next().unwrap_or(rest)
-}
-
-/// What to send to the API: the token goes to its host alone, over TLS.
-fn credentials(api: &str, token: &str, file: bool) -> Credentials {
-    Credentials {
-        domain: host_of(api).to_string(),
-        authorization: if token.is_empty() { String::new() } else { format!("Bearer {token}") },
-        // A file's bytes come from the API only when asked for as such.
-        accept: if file { "application/octet-stream" } else { "application/vnd.github+json" }.to_string(),
-        ..Credentials::default()
-    }
-}
-
 /// The lines of a release's description that tell what is new: no headings
 /// of the page, no empty lines, bullets without their marks.
 fn notes_of(body: &str) -> Vec<String> {
@@ -103,14 +87,13 @@ fn notes_of(body: &str) -> Vec<String> {
 
 /// Looks at the newest release of `repository` at `api`: `None` when this
 /// build is as new as it, or newer.
-pub fn check(api: &str, repository: &str, token: &str) -> Result<Option<Release>, String> {
+pub fn check(api: &str, repository: &str) -> Result<Option<Release>, String> {
     let url = format!("{api}/repos/{repository}/releases/latest");
-    let answer = http::get_as(&url, &credentials(api, token, false), LIST_LIMIT).map_err(|e| format!("could not reach GitHub: {e}"))?;
+    let answer = http::get_as(&url, &Credentials::default(), LIST_LIMIT).map_err(|e| format!("could not reach GitHub: {e}"))?;
     match answer.status {
         200 => {}
-        404 if token.is_empty() => return Err("no release found (a private repository needs update_token in flux.ini)".into()),
-        404 => return Err("no release found, or the token cannot see it".into()),
-        401 | 403 => return Err("GitHub refused: the token is wrong or expired, or too many questions".into()),
+        404 => return Err("no release found".into()),
+        403 | 429 => return Err("GitHub has been asked too often from here: try again later".into()),
         status => return Err(format!("GitHub answered {status}")),
     }
     let json = String::from_utf8(answer.body).ok().and_then(|text| Json::parse(&text)).ok_or("GitHub's answer was not understood")?;
@@ -122,9 +105,7 @@ pub fn check(api: &str, repository: &str, token: &str) -> Result<Option<Release>
     let asset = |name: &str| assets.iter().find(|asset| asset.get("name").and_then(Json::text) == Some(name));
     let program = asset(PROGRAM).ok_or("the release has no flux.xex")?;
     let size = program.get("size").and_then(Json::number).filter(|size| (1.0..=BIGGEST as f64).contains(size)).ok_or("the release's flux.xex has no sensible size")? as u64;
-    // With a token the file is asked of the API, which is how a private
-    // repository gives it; without, the public address does.
-    let pick = |asset: &Json| asset.get(if token.is_empty() { "browser_download_url" } else { "url" }).and_then(Json::text).map(str::to_string);
+    let pick = |asset: &Json| asset.get("browser_download_url").and_then(Json::text).map(str::to_string);
     let digest = program.get("digest").and_then(Json::text).and_then(|digest| digest.strip_prefix("sha256:")).filter(|hex| is_sha256(hex));
     let checksum = match (digest, asset(SUMS).and_then(pick)) {
         (Some(hex), _) => Checksum::Known(hex.to_ascii_lowercase()),
@@ -145,20 +126,20 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Fetches the release's program to `flux.xex.new` in `home`, checked. `done`
 /// hears how much has come. Stopped, or failing, it leaves nothing.
-pub fn download(release: &Release, api: &str, token: &str, home: &Path, stop: &AtomicBool, done: &mut dyn FnMut(u64)) -> Result<PathBuf, String> {
+pub fn download(release: &Release, home: &Path, stop: &AtomicBool, done: &mut dyn FnMut(u64)) -> Result<PathBuf, String> {
     let target = home.join(FRESH);
-    let result = fetch(release, api, token, &target, stop, done);
+    let result = fetch(release, &target, stop, done);
     if result.is_err() {
         let _ = fs::remove_file(&target);
     }
     result.map(|()| target)
 }
 
-fn fetch(release: &Release, api: &str, token: &str, target: &Path, stop: &AtomicBool, done: &mut dyn FnMut(u64)) -> Result<(), String> {
+fn fetch(release: &Release, target: &Path, stop: &AtomicBool, done: &mut dyn FnMut(u64)) -> Result<(), String> {
     let expected = match &release.checksum {
         Checksum::Known(hex) => hex.clone(),
         Checksum::At(url) => {
-            let answer = http::get_as(url, &credentials(api, token, true), 4096).map_err(|e| format!("could not get the checksum: {e}"))?;
+            let answer = http::get_as(url, &Credentials::default(), 4096).map_err(|e| format!("could not get the checksum: {e}"))?;
             let text = String::from_utf8_lossy(&answer.body).into_owned();
             let first = text.split_whitespace().next().unwrap_or("");
             if answer.status != 200 || !is_sha256(first) {
@@ -167,7 +148,7 @@ fn fetch(release: &Release, api: &str, token: &str, target: &Path, stop: &Atomic
             first.to_ascii_lowercase()
         }
     };
-    let mut body = http::open(&release.program, &credentials(api, token, true), 0).map_err(|e| format!("could not download: {e}"))?;
+    let mut body = http::open(&release.program, &Credentials::default(), 0).map_err(|e| format!("could not download: {e}"))?;
     if body.status != 200 {
         return Err(format!("the download was refused ({})", body.status));
     }
@@ -279,8 +260,8 @@ mod tests {
             let digest = if with_digest { format!(r#","digest":"sha256:{sum}""#) } else { String::new() };
             let json = format!(
                 r#"{{"tag_name":"{tag}","draft":false,"prerelease":false,"body":"- A fine thing\n- Another","assets":[
-                {{"name":"flux.xex","size":{},"browser_download_url":"{base}/dl/flux.xex","url":"{base}/api/flux.xex"{digest}}},
-                {{"name":"flux.xex.sha256","size":70,"browser_download_url":"{base}/dl/sum","url":"{base}/api/sum"}}]}}"#,
+                {{"name":"flux.xex","size":{},"browser_download_url":"{base}/dl/flux.xex"{digest}}},
+                {{"name":"flux.xex.sha256","size":70,"browser_download_url":"{base}/dl/sum"}}]}}"#,
                 program.len()
             );
             vec![
@@ -339,13 +320,13 @@ mod tests {
         let bytes = program();
         for with_digest in [false, true] {
             let api = serve_release("v99.1.0", &bytes, &sha(&bytes), with_digest);
-            let release = check(&api, "o/r", "").unwrap().expect("newer");
+            let release = check(&api, "o/r").unwrap().expect("newer");
             assert_eq!((release.tag.as_str(), release.size), ("v99.1.0", bytes.len() as u64));
             assert_eq!(release.notes, ["A fine thing", "Another"]);
             let home = folder(&format!("ok{with_digest}"));
             fs::write(home.join(PROGRAM), b"XEX2 the old one").unwrap();
             let mut heard = 0;
-            let path = download(&release, &api, "", &home, &AtomicBool::new(false), &mut |n| heard = n).unwrap();
+            let path = download(&release, &home, &AtomicBool::new(false), &mut |n| heard = n).unwrap();
             assert_eq!((heard, fs::read(&path).unwrap()), (bytes.len() as u64, bytes.clone()));
             install(&home).unwrap();
             assert_eq!(fs::read(home.join(PROGRAM)).unwrap(), bytes);
@@ -359,7 +340,7 @@ mod tests {
         let bytes = program();
         for tag in [format!("v{VERSION}"), "v0.0.1".to_string(), "v99.0.0-beta".to_string(), "nightly".to_string()] {
             let api = serve_release(&tag, &bytes, &sha(&bytes), false);
-            assert_eq!(check(&api, "o/r", "").unwrap(), None, "{tag}");
+            assert_eq!(check(&api, "o/r").unwrap(), None, "{tag}");
         }
     }
 
@@ -370,8 +351,8 @@ mod tests {
         fs::write(home.join(PROGRAM), b"XEX2 the old one").unwrap();
         let go = |program: &[u8], sum: &str, stop: bool| {
             let api = serve_release("v99.2.0", program, sum, false);
-            let release = check(&api, "o/r", "").unwrap().unwrap();
-            download(&release, &api, "", &home, &AtomicBool::new(stop), &mut |_| {})
+            let release = check(&api, "o/r").unwrap().unwrap();
+            download(&release, &home, &AtomicBool::new(stop), &mut |_| {})
         };
         assert!(go(&bytes, &sha(b"something else"), false).unwrap_err().contains("checksum"));
         let junk = vec![7u8; 5000];
@@ -394,7 +375,6 @@ mod tests {
     #[test]
     fn a_missing_repository_says_so() {
         let api = serve(|_| vec![]);
-        assert!(check(&api, "o/r", "").unwrap_err().contains("update_token"));
-        assert!(check(&api, "o/r", "token").unwrap_err().contains("token"));
+        assert_eq!(check(&api, "o/r").unwrap_err(), "no release found");
     }
 }

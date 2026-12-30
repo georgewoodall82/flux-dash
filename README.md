@@ -46,10 +46,10 @@ You need an Xbox 360 that runs homebrew (RGH or JTAG) and a way to start it:
 Aurora, XeXMenu, Freestyle Dash or DashLaunch.
 
 1. Download **`flux.xex`** from the [latest release](https://github.com/georgewoodall82/flux-dash/releases/latest).
-   The zip beside it also holds the `sounds` and `icons` folders, if it has them.
 2. Make a folder on the console, such as `Hdd1:\Homebrew\Flux\`, and copy
    `flux.xex` into it (over FTP, or from a USB drive). **Keep the name
-   `flux.xex`**: the updater looks for it. Put `sounds` and `icons` beside it.
+   `flux.xex`**: the updater looks for it. It runs from that one file; without
+   `sounds` and `icons` folders beside it, it is silent and draws plain icons.
 3. Start it from Aurora, XeXMenu or Freestyle Dash.
 4. The first time, Flux offers to set the console up: to be the default
    dashboard, and to add the Original Xbox partition and emulator and the indie
@@ -69,7 +69,7 @@ window says what is new:
 **Update and restart** downloads `flux.xex`, checks it against the checksum in
 the release, puts it in place (the old one stays as `flux.xex.old`) and starts
 the new one. Settings, **Flux updates** checks by hand and turns the check off.
-The details, a private repository's token and how to go back are in
+The details and how to go back are in
 [the manual](docs/manual.md#updates).
 
 If Flux ever fails to start, hold the power button and read `boot.log` beside

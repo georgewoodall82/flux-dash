@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thanks for taking the time. The more of this you can fill in, the sooner it can be fixed.
-        **Do not post games, covers, title updates, trainers or passwords.** If you attach `flux.ini`, take out `ftp_password` and `update_token`.
+        **Do not post games, covers, title updates, trainers or passwords.** If you attach `flux.ini`, take out `ftp_password`.
   - type: input
     id: version
     attributes:

@@ -111,10 +111,10 @@ impl<P: Platform> App<P> {
             return;
         }
         let (send, answer) = mpsc::channel();
-        let (worker, token) = (self.platform.worker(), self.model.config.update_token.clone());
+        let worker = self.platform.worker();
         let started = std::thread::Builder::new().stack_size(STACK).spawn(move || {
             worker();
-            let _ = send.send(upgrade::check(upgrade::API, upgrade::REPOSITORY, &token));
+            let _ = send.send(upgrade::check(upgrade::API, upgrade::REPOSITORY));
         });
         if started.is_ok() {
             self.model.upgrade.looking = Some(answer);
@@ -146,13 +146,13 @@ impl<P: Platform> App<P> {
             return;
         }
         let home = self.platform.home_dir();
-        let (done, stop, token) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)), self.model.config.update_token.clone());
+        let (done, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
         let (send, answer) = mpsc::channel();
         let (theirs, halt, worker, size, tag) = (done.clone(), stop.clone(), self.platform.worker(), release.size, release.tag.clone());
         let started = std::thread::Builder::new().stack_size(STACK).spawn(move || {
             worker();
             upgrade::tidy(&home);
-            let result = upgrade::download(&release, upgrade::API, &token, &home, &halt, &mut |n| theirs.store(n, Ordering::Relaxed)).and_then(|_| upgrade::install(&home));
+            let result = upgrade::download(&release, &home, &halt, &mut |n| theirs.store(n, Ordering::Relaxed)).and_then(|_| upgrade::install(&home));
             let _ = send.send(result);
         });
         if started.is_err() {

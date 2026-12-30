@@ -367,7 +367,7 @@ fn read_account(email: &str, text: &str) -> Result<Account, String> {
     if let Some(cookies) = objects.iter().find(|o| field(o, "logged-in-user").is_some() && field(o, "logged-in-sig").is_some()) {
         let cookie = cookies.iter().filter(|(key, _)| key.starts_with("logged-in-")).map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("; ");
         let name = objects.iter().find_map(|o| field(o, "screenname")).filter(|name| !name.is_empty()).unwrap_or_else(|| email.to_string());
-        return Ok(Account { email: email.to_string(), name, credentials: Credentials { domain: SITE.to_string(), cookie, ..Credentials::default() } });
+        return Ok(Account { email: email.to_string(), name, credentials: Credentials { domain: SITE.to_string(), cookie } });
     }
     let why = objects.iter().find_map(|o| field(o, "error")).unwrap_or_default();
     let reason = objects.iter().find_map(|o| field(o, "reason")).unwrap_or_default();
@@ -414,7 +414,7 @@ pub fn load_account(home: &Path) -> Option<Account> {
     let line = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')).map(str::to_string);
     let (email, cookie) = (line("email")?, line("cookie")?);
     let name = line("name").unwrap_or_else(|| email.clone());
-    (!cookie.is_empty()).then(|| Account { email, name, credentials: Credentials { domain: SITE.to_string(), cookie, ..Credentials::default() } })
+    (!cookie.is_empty()).then(|| Account { email, name, credentials: Credentials { domain: SITE.to_string(), cookie } })
 }
 
 pub fn save_account(home: &Path, account: &Account) -> io::Result<()> {
@@ -1065,7 +1065,7 @@ digital_part7\t70\t\tZeta Update (World) (Title Update).zip
         let home = std::env::temp_dir().join(format!("flux-archive-account-{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(&home).unwrap();
-        let account = Account { email: "me@x.org".into(), name: "Me".into(), credentials: Credentials { domain: SITE.into(), cookie: "a=b; c=d".into(), ..Credentials::default() } };
+        let account = Account { email: "me@x.org".into(), name: "Me".into(), credentials: Credentials { domain: SITE.into(), cookie: "a=b; c=d".into() } };
         save_account(&home, &account).unwrap();
         assert_eq!(load_account(&home), Some(account));
         forget_account(&home);

@@ -54,17 +54,12 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
-/// A cookie or an `Authorization` for one site, sent to it and its subdomains
+/// A cookie for one site, sent to it and its subdomains
 /// over TLS and nowhere else, so that a redirect cannot leak it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Credentials {
     pub domain: String,
     pub cookie: String,
-    /// The whole value of the `Authorization` header, such as `Bearer ...`.
-    pub authorization: String,
-    /// What to ask for where `*/*` would not do: GitHub gives a file's bytes
-    /// only to `application/octet-stream`.
-    pub accept: String,
 }
 
 impl Credentials {
@@ -75,17 +70,6 @@ impl Credentials {
 
     fn for_host(&self, host: &str, secure: bool) -> Option<&str> {
         (self.belongs(host, secure) && !self.cookie.is_empty()).then_some(self.cookie.as_str())
-    }
-
-    fn authorization_for(&self, host: &str, secure: bool) -> Option<&str> {
-        (self.belongs(host, secure) && !self.authorization.is_empty()).then_some(self.authorization.as_str())
-    }
-
-    /// What to ask for from this host. Plain http may name one too, as it
-    /// holds no secret.
-    fn accept_for(&self, host: &str) -> &str {
-        let same = host == self.domain || host.strip_suffix(self.domain.as_str()).is_some_and(|front| front.ends_with('.'));
-        if same && !self.accept.is_empty() { &self.accept } else { "*/*" }
     }
 }
 
@@ -281,11 +265,7 @@ fn ask(link: &mut Link, url: &str, call: &Call) -> io::Result<()> {
     // the programs on a console that say what its Homebrew Store asks them to.
     let console = host == "consolemods.org" || host.ends_with(".consolemods.org");
     let agent = if console { "flux-dash (Xbox360; Xbox Live Client)" } else { "flux-dash" };
-    let accept = call.credentials.map_or("*/*", |credentials| credentials.accept_for(host));
-    let mut message = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {agent}\r\nAccept: {accept}\r\nConnection: {connection}\r\n");
-    if let Some(authorization) = call.credentials.and_then(|credentials| credentials.authorization_for(host, secure)) {
-        message.push_str(&format!("Authorization: {authorization}\r\n"));
-    }
+    let mut message = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {agent}\r\nAccept: */*\r\nConnection: {connection}\r\n");
     if let Some(cookie) = call.credentials.and_then(|credentials| credentials.for_host(host, secure)) {
         message.push_str(&format!("Cookie: {cookie}\r\n"));
     }
@@ -772,24 +752,12 @@ mod tests {
 
     #[test]
     fn cookies_go_only_to_the_site_over_tls() {
-        let credentials = Credentials { domain: "archive.org".into(), cookie: "a=b".into(), ..Credentials::default() };
+        let credentials = Credentials { domain: "archive.org".into(), cookie: "a=b".into() };
         assert_eq!(credentials.for_host("archive.org", true), Some("a=b"));
         assert_eq!(credentials.for_host("dn710209.ca.archive.org", true), Some("a=b"));
         assert_eq!(credentials.for_host("archive.org", false), None);
         assert_eq!(credentials.for_host("notarchive.org", true), None);
         assert_eq!(credentials.for_host("archive.org.evil.example", true), None);
-    }
-
-    #[test]
-    fn authorization_goes_only_to_its_site_over_tls() {
-        let credentials = Credentials { domain: "api.github.com".into(), authorization: "Bearer x".into(), accept: "application/octet-stream".into(), ..Credentials::default() };
-        assert_eq!(credentials.authorization_for("api.github.com", true), Some("Bearer x"));
-        assert_eq!(credentials.authorization_for("api.github.com", false), None);
-        // A redirect to where the file is kept does not carry it.
-        assert_eq!(credentials.authorization_for("objects.githubusercontent.com", true), None);
-        assert_eq!(credentials.authorization_for("api.github.com.evil.example", true), None);
-        assert_eq!(credentials.accept_for("api.github.com"), "application/octet-stream");
-        assert_eq!(credentials.accept_for("objects.githubusercontent.com"), "*/*");
     }
 
     #[test]
