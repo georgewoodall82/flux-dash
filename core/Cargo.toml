@@ -9,6 +9,7 @@ path = "src/lib.rs"
 [dependencies]
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 sha1 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 xbox360-7z = { path = "../xenon-forge/src/crates/xbox360-7z" }
 xbox360-draw = { path = "../xenon-forge/src/crates/xbox360-draw" }
 xbox360-god = { path = "../xenon-forge/src/crates/xbox360-god" }

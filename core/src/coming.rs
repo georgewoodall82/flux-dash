@@ -239,7 +239,7 @@ mod tests {
 
     fn signed_in() -> Store {
         let mut store = Store::new(None, Vec::new());
-        store.account = Some(crate::archive::Account { email: String::new(), name: "someone".into(), credentials: crate::http::Credentials { domain: String::new(), cookie: String::new() } });
+        store.account = Some(crate::archive::Account { email: String::new(), name: "someone".into(), credentials: crate::http::Credentials::default() });
         store
     }
 

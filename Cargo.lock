@@ -404,6 +404,7 @@ dependencies = [
  "crc32fast",
  "miniz_oxide",
  "sha1",
+ "sha2",
  "xbox360-7z",
  "xbox360-draw",
  "xbox360-god",

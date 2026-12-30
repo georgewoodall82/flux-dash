@@ -44,7 +44,7 @@ impl Platform for Host {
 
     fn arm_trainer(&mut self, trainer: Option<(PathBuf, u32, bool)>) {
         if let Some((path, cheats, menu)) = trainer {
-            println!("trainer armed: {} with cheats {cheats:08x}, menu on {}", path.display(), menu.name());
+            println!("trainer armed: {} with cheats {cheats:08x}, menu on {}", path.display(), menu);
         }
     }
 
@@ -517,6 +517,22 @@ fn main() {
         preview.shot("trainers-store-one");
         return;
     }
+    // `FLUX_PREVIEW_ONLY=update` pictures the window that offers a newer Flux,
+    // and the one Settings opens when there is none.
+    if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "update") {
+        use flux_core::app::{MenuKind, Overlay};
+        preview.settle();
+        preview.app.show_made_up_update("v0.2.0");
+        preview.settle();
+        preview.shot("update-offer");
+        preview.press(&[pad::B]);
+        preview.app.model.upgrade.found = None;
+        preview.app.model.upgrade.said = Some("Up to date".into());
+        preview.app.model.overlays.push(Overlay::Menu { kind: MenuKind::Update, selected: 1 });
+        preview.settle();
+        preview.shot("update-none");
+        return;
+    }
     // `FLUX_PREVIEW_ONLY=coming` pictures the library while games download. With
     // `FLUX_PREVIEW_ONLINE` their covers are fetched as they would be.
     if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "coming") {
@@ -526,7 +542,7 @@ fn main() {
         let find = |name: &str| titles.iter().find(|title| title.name.starts_with(name) && flux_core::coming::category(title).is_some()).cloned().unwrap_or_else(|| panic!("no {name}"));
         preview.settle();
         let store = &mut preview.app.model.store;
-        store.account = Some(flux_core::archive::Account { email: String::new(), name: "someone".into(), credentials: flux_core::http::Credentials { domain: String::new(), cookie: String::new() } });
+        store.account = Some(flux_core::archive::Account { email: String::new(), name: "someone".into(), credentials: flux_core::http::Credentials::default() });
         store.pretend(find("Portal 2 ("), &hdd, Phase::Downloading, 0.62, 10.2e6);
         if let Some(active) = &mut store.active {
             active.beside = Some(Beside { unpacking: false, done: active.total / 2, total: active.total });

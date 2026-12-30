@@ -88,6 +88,7 @@ impl Filter {
 }
 
 mod trainer_menus;
+mod update_menus;
 pub use trainer_menus::{Pending, TitleTrainers, Trainers};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +103,8 @@ pub enum MenuKind {
     Library,
     Power,
     Updates,
+    /// Flux's own updates: the one on offer, or what there is to say of them.
+    Update,
     /// The trainers of a title, and one of them by its place among them.
     Trainers,
     Trainer(usize),
@@ -165,6 +168,13 @@ pub enum Action {
     LoadIdle(usize),
     /// The next choice of the buttons that open the cheats in a game.
     ToggleTrainerMenu,
+    /// Asks GitHub for a newer Flux now.
+    CheckUpdate,
+    /// Gets the newer Flux and starts it.
+    InstallUpdate,
+    /// Says no to the version on offer.
+    SkipUpdate,
+    ToggleUpdateCheck,
     DeleteTrainer(usize),
     /// The answer to whether to play with the trainer.
     StartWithTrainer(bool),
@@ -389,6 +399,7 @@ pub struct Model {
     pub on_usb: bool,
     pub updates: Option<TitleUpdates>,
     pub trainers: Trainers,
+    pub upgrade: update_menus::Upgrade,
     /// Where the FTP server can be reached, while it runs.
     pub ftp_at: Option<String>,
     pub download: Option<Download>,
@@ -503,6 +514,7 @@ impl Model {
                 item(Icon::Clock, "Clock", if self.config.clock_24h { "24 hour" } else { "12 hour" }, Action::ToggleClock),
                 item(Icon::Network, "FTP server", if self.config.ftp { "On" } else { "Off" }, Action::Menu(MenuKind::Ftp)),
                 item(Icon::Cheat, "Trainer menu in the Guide", if self.config.trainer_menu { "On" } else { "Off" }, Action::ToggleTrainerMenu),
+                item(Icon::Refresh, "Flux updates", self.update_value(), Action::Menu(MenuKind::Update)),
             ],
             MenuKind::Appearance => vec![
                 item(Icon::Monitor, "Theme", self.config.theme.name(), Action::SwitchTheme),
@@ -555,6 +567,7 @@ impl Model {
                 })
                 .collect(),
             MenuKind::Updates => self.update_items(),
+            MenuKind::Update => self.flux_update_items(),
             MenuKind::Trainers => self.trainer_list(),
             MenuKind::Trainer(at) => self.trainer_items(*at),
             MenuKind::TrainerStart => self.trainer_start_items(),
@@ -687,6 +700,7 @@ impl Model {
             MenuKind::Library => "Library".into(),
             MenuKind::Power => "Power".into(),
             MenuKind::Updates => "Title updates".into(),
+            MenuKind::Update => self.update_title(),
             MenuKind::Trainers | MenuKind::Trainer(_) | MenuKind::TrainerStart => self.trainer_menu_title(kind),
             MenuKind::Hidden => "Hidden games".into(),
             MenuKind::Ftp => "FTP server".into(),
@@ -855,6 +869,7 @@ impl<P: Platform> App<P> {
             disc_in: Smooth::new(1.0, 3.2),
             updates: None,
             trainers: Trainers::default(),
+            upgrade: update_menus::Upgrade::default(),
             ftp_at: None,
             download: None,
             busy: None,
@@ -2491,6 +2506,10 @@ impl<P: Platform> App<P> {
                 self.model.config.trainer_menu = !self.model.config.trainer_menu;
                 self.save();
             }
+            Action::CheckUpdate => self.check_update(),
+            Action::InstallUpdate => self.install_update(),
+            Action::SkipUpdate => self.skip_update(),
+            Action::ToggleUpdateCheck => self.toggle_update_check(),
             Action::DeleteTrainer(at) => self.delete_trainer(at),
             Action::StartWithTrainer(with) => self.start_with_trainer(with),
             Action::TrainerUpdates => self.trainer_updates(),
@@ -2778,6 +2797,10 @@ impl<P: Platform> App<P> {
                     Button::Left | Button::Right if matches!(kind, MenuKind::Trainers | MenuKind::Trainer(_) | MenuKind::TrainerStart) => {
                         action = items.get(at).map(|i| i.action.clone()).filter(|action| matches!(action, Action::ToggleCheat(..)));
                     }
+                    // Among Flux's updates, only whether to look is a value.
+                    Button::Left | Button::Right if kind == MenuKind::Update => {
+                        action = items.get(at).map(|i| i.action.clone()).filter(|action| matches!(action, Action::ToggleUpdateCheck));
+                    }
                     // Among the updates, only the drive is a value.
                     Button::Left | Button::Right if kind == MenuKind::Updates => {
                         let by = if button == Button::Left { -1 } else { 1 };
@@ -2926,6 +2949,9 @@ impl<P: Platform> App<P> {
             redraw = Redraw::Yes;
         }
         if self.follow_remote(dt) {
+            redraw = Redraw::Yes;
+        }
+        if self.follow_upgrade(dt) {
             redraw = Redraw::Yes;
         }
         if self.follow_setup(dt) {

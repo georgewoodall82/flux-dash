@@ -27,6 +27,8 @@ pub mod shopart;
 pub mod splash;
 pub mod store;
 pub mod updates;
+pub mod upgrade;
+pub mod json;
 pub mod disc;
 pub mod discsets;
 pub mod drive;
