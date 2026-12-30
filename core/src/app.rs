@@ -87,6 +87,9 @@ impl Filter {
     }
 }
 
+mod trainer_menus;
+pub use trainer_menus::{Pending, TitleTrainers, Trainers};
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuKind {
     Start,
@@ -99,6 +102,11 @@ pub enum MenuKind {
     Library,
     Power,
     Updates,
+    /// The trainers of a title, and one of them by its place among them.
+    Trainers,
+    Trainer(usize),
+    /// Asks whether to start a game with its trainer.
+    TrainerStart,
     Hidden,
     Ftp,
     File(PathBuf),
@@ -146,6 +154,22 @@ pub enum Action {
     Eject,
     Rename(usize),
     Updates(usize),
+    /// The trainers for the title with this id.
+    Trainers(u32),
+    /// Downloads the trainer at this place among those shown.
+    GetTrainer(usize),
+    /// Turns a cheat of it on or off.
+    ToggleCheat(usize, usize),
+    CheatsOff(usize),
+    /// Takes a trainer with a game even with every cheat off, or stops.
+    LoadIdle(usize),
+    /// The next choice of the buttons that open the cheats in a game.
+    ToggleTrainerMenu,
+    DeleteTrainer(usize),
+    /// The answer to whether to play with the trainer.
+    StartWithTrainer(bool),
+    /// The title updates of the game whose trainer wants another.
+    TrainerUpdates,
     /// Shows the covers there are for a game.
     ChooseCover(usize),
     /// Takes the update in this file into use, or none.
@@ -364,6 +388,7 @@ pub struct Model {
     /// Whether that drive is a USB one.
     pub on_usb: bool,
     pub updates: Option<TitleUpdates>,
+    pub trainers: Trainers,
     /// Where the FTP server can be reached, while it runs.
     pub ftp_at: Option<String>,
     pub download: Option<Download>,
@@ -477,6 +502,7 @@ impl Model {
                 ),
                 item(Icon::Clock, "Clock", if self.config.clock_24h { "24 hour" } else { "12 hour" }, Action::ToggleClock),
                 item(Icon::Network, "FTP server", if self.config.ftp { "On" } else { "Off" }, Action::Menu(MenuKind::Ftp)),
+                item(Icon::Cheat, "Trainer menu in the Guide", if self.config.trainer_menu { "On" } else { "Off" }, Action::ToggleTrainerMenu),
             ],
             MenuKind::Appearance => vec![
                 item(Icon::Monitor, "Theme", self.config.theme.name(), Action::SwitchTheme),
@@ -529,6 +555,9 @@ impl Model {
                 })
                 .collect(),
             MenuKind::Updates => self.update_items(),
+            MenuKind::Trainers => self.trainer_list(),
+            MenuKind::Trainer(at) => self.trainer_items(*at),
+            MenuKind::TrainerStart => self.trainer_start_items(),
             MenuKind::Ftp => {
                 let on = if self.config.ftp { "On" } else { "Off" };
                 let at = match &self.ftp_at {
@@ -658,6 +687,7 @@ impl Model {
             MenuKind::Library => "Library".into(),
             MenuKind::Power => "Power".into(),
             MenuKind::Updates => "Title updates".into(),
+            MenuKind::Trainers | MenuKind::Trainer(_) | MenuKind::TrainerStart => self.trainer_menu_title(kind),
             MenuKind::Hidden => "Hidden games".into(),
             MenuKind::Ftp => "FTP server".into(),
             MenuKind::File(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Folder".into()),
@@ -726,6 +756,7 @@ pub struct App<P: Platform> {
     /// What games were called before they were renamed.
     own_names: HashMap<String, String>,
     asking: Option<Receiver<updates::Answer>>,
+    trainer_answer: Option<trainer_menus::Answer>,
     ftp: Option<ftp::Server>,
     fetching_update: Option<Receiver<updates::Answer>>,
     archive_update: Option<Receiver<archive::Progress>>,
@@ -823,6 +854,7 @@ impl<P: Platform> App<P> {
             disc: None,
             disc_in: Smooth::new(1.0, 3.2),
             updates: None,
+            trainers: Trainers::default(),
             ftp_at: None,
             download: None,
             busy: None,
@@ -837,7 +869,9 @@ impl<P: Platform> App<P> {
         crate::launchbox::prepare(platform.worker());
         let remote = Remote::watch(home.clone(), platform.worker());
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
-        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, tried_theirs: HashSet::new(), watcher: None, drive: None, own_names: HashMap::new(), asking: None, ftp: None, fetching_update: None, archive_update: None, coming_stale: true, landings: Vec::new(), resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false, memory_noted: None, remote, asked_for: None, remote_told: 0.0 };
+        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, tried_theirs: HashSet::new(), watcher: None, drive: None, own_names: HashMap::new(), asking: None, trainer_answer: None, ftp: None, fetching_update: None, archive_update: None, coming_stale: true, landings: Vec::new(), resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false, memory_noted: None, remote, asked_for: None, remote_told: 0.0 };
+        app.model.trainers.kept = crate::trainers::kept_titles(&home);
+        app.model.trainers.runs = app.platform.runs_trainers();
         app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
         app.rescan();
         app.resume_in = (app.model.store.restore(&home) > 0).then_some(RESUME_AFTER);
@@ -1689,6 +1723,7 @@ impl<P: Platform> App<P> {
                 let home = self.platform.home_dir();
                 self.model.store.enter(page, home, download_places(&self.platform));
             }
+            Ask::Trainers(id) => self.show_trainers(id),
             Ask::Play(id) => match self.model.games.iter().position(|game| game.title_id == Some(id) && !game.is_awaited()) {
                 Some(index) => self.perform(Action::Launch(index)),
                 None => self.model.show("That game is no longer here"),
@@ -2254,11 +2289,25 @@ impl<P: Platform> App<P> {
         if self.holding_for_ftp() {
             return;
         }
+        // With cheats on it is asked first, so that they are never a surprise.
+        if let Some(pending) = self.trainer_for(&key, &path, kind) {
+            let selected = usize::from(pending.trouble.is_some());
+            self.model.trainers.pending = Some(pending);
+            self.model.overlays.push(Overlay::Menu { kind: MenuKind::TrainerStart, selected });
+            return;
+        }
+        self.platform.arm_trainer(None);
+        self.start(key, path, kind);
+    }
+
+    /// Starts it, with whatever has been armed.
+    fn start(&mut self, key: String, path: PathBuf, kind: LaunchKind) {
         let previous = self.model.config.recent.clone();
         self.model.config.played(&key);
         self.save();
         // Returns only on failure, where the launch is not remembered.
         if let Err(error) = self.platform.launch(&path, kind) {
+            self.platform.arm_trainer(None);
             self.model.config.recent = previous;
             self.save();
             self.model.show(error);
@@ -2360,7 +2409,10 @@ impl<P: Platform> App<P> {
                 let open = !model.tray_open;
                 self.set_tray(open);
             }
-            Action::Menu(kind) => model.overlays.push(Overlay::Menu { kind, selected: 0 }),
+            Action::Menu(kind) => {
+                let selected = self.first_line(&kind);
+                self.model.overlays.push(Overlay::Menu { kind, selected });
+            }
             Action::OpenStore => self.open_store(),
             Action::OpenStorePage(page) => self.open_store_page(page),
             Action::StoreSignOut => {
@@ -2402,6 +2454,7 @@ impl<P: Platform> App<P> {
                     model.overlays.push(Overlay::Page(Page::new(index, spin)));
                     // Whether the store has add-ons for it is to be known.
                     model.store.read_list(self.platform.worker());
+                    self.look_for_trainer(index);
                 }
             }
             Action::Eject => self.set_tray(true),
@@ -2429,6 +2482,18 @@ impl<P: Platform> App<P> {
             }
             Action::Delete(index) => self.delete(index),
             Action::Updates(index) => self.show_updates(index),
+            Action::Trainers(title_id) => self.show_trainers(title_id),
+            Action::GetTrainer(at) => self.get_trainer(at),
+            Action::ToggleCheat(at, cheat) => self.toggle_cheat(at, cheat),
+            Action::CheatsOff(at) => self.cheats_off(at),
+            Action::LoadIdle(at) => self.load_idle(at),
+            Action::ToggleTrainerMenu => {
+                self.model.config.trainer_menu = !self.model.config.trainer_menu;
+                self.save();
+            }
+            Action::DeleteTrainer(at) => self.delete_trainer(at),
+            Action::StartWithTrainer(with) => self.start_with_trainer(with),
+            Action::TrainerUpdates => self.trainer_updates(),
             Action::ChooseCover(index) => self.show_covers(index),
             Action::UseUpdate(file) => self.use_update(file),
             Action::StepUpdateDrive(by) => self.step_update_drive(by),
@@ -2709,6 +2774,10 @@ impl<P: Platform> App<P> {
                     Button::Down => at = (at + 1) % count,
                     Button::A => action = items.get(at).map(|i| i.action.clone()),
                     // Values are also changed with left and right.
+                    // Among a trainer's lines, only the cheats are.
+                    Button::Left | Button::Right if matches!(kind, MenuKind::Trainers | MenuKind::Trainer(_) | MenuKind::TrainerStart) => {
+                        action = items.get(at).map(|i| i.action.clone()).filter(|action| matches!(action, Action::ToggleCheat(..)));
+                    }
                     // Among the updates, only the drive is a value.
                     Button::Left | Button::Right if kind == MenuKind::Updates => {
                         let by = if button == Button::Left { -1 } else { 1 };
@@ -2722,6 +2791,17 @@ impl<P: Platform> App<P> {
                         }
                     }
                     Button::B | Button::Start => action = Some(Action::Back),
+                    Button::X if matches!(kind, MenuKind::Trainers | MenuKind::Trainer(_)) => {
+                        let shown = match (&kind, items.get(at)) {
+                            (MenuKind::Trainer(shown), _) => Some(*shown),
+                            (_, Some(MenuItem { action: Action::Menu(MenuKind::Trainer(shown)), .. })) => Some(*shown),
+                            _ => None,
+                        };
+                        if let Some(shown) = shown {
+                            self.ask_delete_trainer(shown);
+                        }
+                        return true;
+                    }
                     // Not while one is on its way: the list is being added to.
                     Button::X if model.download.is_none() => {
                         if let Some(MenuItem { action: Action::UseUpdate(Some(file)), .. }) = items.get(at) {
@@ -2821,7 +2901,7 @@ impl<P: Platform> App<P> {
         for line in self.ftp.iter().flat_map(ftp::Server::notes) {
             self.platform.note(&line);
         }
-        if self.take_answers() {
+        if self.take_answers() | self.take_trainer() {
             redraw = Redraw::Yes;
         }
         for overlay in &mut self.model.overlays {

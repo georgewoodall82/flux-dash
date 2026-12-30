@@ -8,12 +8,14 @@ path = "src/lib.rs"
 
 [dependencies]
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+sha1 = { version = "0.10", default-features = false }
 xbox360-7z = { path = "../xenon-forge/src/crates/xbox360-7z" }
 xbox360-draw = { path = "../xenon-forge/src/crates/xbox360-draw" }
 xbox360-god = { path = "../xenon-forge/src/crates/xbox360-god" }
 xbox360-image = { path = "../xenon-forge/src/crates/xbox360-image" }
 xbox360-tls = { path = "../xenon-forge/src/crates/xbox360-tls" }
 xbox360-zip = { path = "../xenon-forge/src/crates/xbox360-zip" }
+xbox360-unxex = { path = "../xenon-forge/src/crates/xbox360-unxex" }
 
 [dev-dependencies]
 crc32fast = "1"

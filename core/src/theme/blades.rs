@@ -120,6 +120,7 @@ fn entries(model: &Model, vane: usize) -> Vec<Entry> {
                     Page::Arcade => (Icon::Arcade, "Xbox LIVE Arcade games."),
                     Page::Indie => (Icon::Gamepad, "Xbox LIVE Indie Games."),
                     Page::Addons => (Icon::Star, "Add-ons and title updates for the games you play."),
+                    Page::Trainers => (Icon::Cheat, "Cheats for your games, from the community's trainers."),
                     _ => (Icon::Homebrew, "Emulators, apps, games and dashboards from ConsoleMods."),
                 };
                 entry(icon, page.name(), "", about, act(Action::OpenStorePage(page)))

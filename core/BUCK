@@ -1,17 +1,19 @@
 rust_library(
     name = "flux-core",
-    srcs = glob(["src/**/*.rs", "assets/*.bin"]),
+    srcs = glob(["src/**/*.rs", "assets/*.bin", "assets/*.url"]),
     crate = "flux_core",
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["PUBLIC"],
     deps = [
         "xbox360//third-party/rust:miniz_oxide",
+        "xbox360//third-party/rust:sha1",
         "xbox360//src/crates/xbox360-7z:xbox360-7z",
         "xbox360//src/crates/xbox360-draw:xbox360-draw",
         "xbox360//src/crates/xbox360-god:xbox360-god",
         "xbox360//src/crates/xbox360-image:xbox360-image",
         "xbox360//src/crates/xbox360-tls:xbox360-tls",
+        "xbox360//src/crates/xbox360-unxex:xbox360-unxex",
         "xbox360//src/crates/xbox360-zip:xbox360-zip",
     ],
 )

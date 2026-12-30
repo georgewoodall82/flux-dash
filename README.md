@@ -173,7 +173,8 @@ not installed comes from the disc, or from Microsoft's store.
 **Game pages:** Y on a game opens its page: its case spins round out of the
 shelf (not from the list layout), with the maker, genre, release date, star
 rating and description from the store, and buttons to play it, make it a
-favourite, rename it, hide it, delete it, or choose its title update. Hidden
+favourite, rename it, hide it, delete it, choose its title update, or get its
+[trainers](#trainers) (Y again). Hidden
 games come back from Settings, Library, Hidden games. Delete removes the game's
 own folder or package after asking, and refuses one it cannot tell apart from
 other things.
@@ -342,6 +343,7 @@ Along the top are its pages, which LB and RB move between:
 | Arcade | Xbox LIVE Arcade games, by genre |
 | Indie | Xbox LIVE Indie Games, by genre |
 | Add-ons | The games that have add-ons or title updates, yours first |
+| Trainers | The games there are [trainers](#trainers) for, yours first |
 | Homebrew | Emulators, apps, homebrew games, dashboards and plugins from [ConsoleMods.org](https://consolemods.org) |
 
 Games are shown as tiles with the box's banner down the side. Choosing one opens
@@ -524,6 +526,37 @@ by its only `.xex`, or by the one named like the folder.
 ConsoleMods puts a browser check in front of its files. Flux says it is Flux,
 and adds the words the Homebrew Store's authors were given to let a console
 through (`Xbox Live Client`); it says so to no other site.
+
+### Trainers
+
+Cheats for a game, from the community's
+[trainer pack for Aurora](https://github.com/StonedModder/Aurora-JTAG-RGH-Trainer-Pack-Repository).
+Y on a game's page, or its **Trainers** button, lists those for it, and the
+Marketplace's **Trainers** page lists every game that has some. Each says what
+cheats it has, and which title update it was made for, before anything is
+downloaded. Turning a cheat on downloads the trainer, if it is not here, and
+remembers the choice for that game; A again turns it off, and X deletes the
+file. A download is kept only if it is the very file Flux's list was made from.
+
+A game with cheats on says so on its page, and starting it asks first: with the
+trainer, or without. Flux says if the trainer was made for another copy of the
+game, or another title update than the one in use, and offers the game's updates;
+you can try it all the same.
+
+**In the game, press the Guide button and choose Trainer**, on the Home tab
+under Xbox Home. It opens a page of its own with a checkbox for each of the
+trainer's cheats: A ticks or clears one, and B goes back. A long list scrolls,
+and goes round at either end. The button is there only while a trainer is
+running; on a Home tab signed in to Xbox LIVE it takes the place of the Beacons
+button.
+
+It can be turned off in **Settings → Trainer menu in the Guide** or in a
+trainer's own window. To start a game with nothing on and turn cheats on as you
+play, choose **Load it with every cheat off**. A trainer may also have a menu of
+its own, often on Back and Start.
+
+Trainers need DashLaunch, which loads them. One you have yourself goes in
+`Trainers/<title id>/` beside `flux.xex`.
 
 ## Controls
 

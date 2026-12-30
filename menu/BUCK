@@ -1,0 +1,35 @@
+load("@xbox360//buck:xex.bzl", "xbox360_title")
+
+# What the dashboard and the module both use.
+rust_library(
+    name = "flux-menu",
+    srcs = ["src/lib.rs"],
+    crate = "flux_menu",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["PUBLIC"],
+)
+
+# The module that shows a trainer's cheats over a game. The dashboard carries
+# it inside itself.
+xbox360_title(
+    name = "FluxMenu",
+    srcs = [
+        "src/guide.rs",
+        "src/module.rs",
+        "src/trainer.xur",
+    ],
+    crate = "flux_menu_module",
+    crate_root = "src/module.rs",
+    edition = "2024",
+    manifest = "xex.toml",
+    # Without the standard library: it is small, and takes none of the few
+    # thread-local slots the system process has.
+    std = False,
+    rewrite = False,
+    visibility = ["PUBLIC"],
+    deps = [
+        ":flux-menu",
+        "xbox360//src/crates/xbox360:xbox360",
+    ],
+)

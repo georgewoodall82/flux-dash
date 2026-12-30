@@ -10,6 +10,7 @@ use crate::archive::{self, Kind, Title};
 use crate::input::Button;
 use crate::shop::{self, Aisle, Order, Shelf, Style};
 use crate::shopart::Piece;
+use crate::trainers;
 
 /// Tiles across a grid, and rows of them in view.
 pub const COLUMNS: usize = 7;
@@ -28,11 +29,12 @@ pub enum Page {
     Arcade,
     Indie,
     Addons,
+    Trainers,
     Homebrew,
 }
 
 impl Page {
-    pub const ALL: [Self; 6] = [Self::Home, Self::Games, Self::Arcade, Self::Indie, Self::Addons, Self::Homebrew];
+    pub const ALL: [Self; 7] = [Self::Home, Self::Games, Self::Arcade, Self::Indie, Self::Addons, Self::Trainers, Self::Homebrew];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -41,6 +43,7 @@ impl Page {
             Self::Arcade => "Arcade",
             Self::Indie => "Indie",
             Self::Addons => "Add-ons",
+            Self::Trainers => "Trainers",
             Self::Homebrew => "Homebrew",
         }
     }
@@ -70,6 +73,8 @@ pub enum Tile {
     Loose,
     /// An add-on or title update a search found, among the Archive's titles.
     Addon(u32),
+    /// The trainers of the title with this id.
+    Trainers(u32),
 }
 
 /// What a grid is of.
@@ -78,6 +83,8 @@ pub enum GridOf {
     Aisle(Aisle),
     Collection(shop::Item),
     Addons,
+    /// The games there are trainers for.
+    Trainers,
     Homebrew,
     /// What the words that head it name.
     Search,
@@ -87,6 +94,8 @@ pub enum GridOf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Chip {
     All,
+    /// Those of the games on the console, and how many.
+    Mine(usize),
     Genre(usize),
     /// Homebrew with a newer version than is installed.
     Updates(usize),
@@ -101,6 +110,7 @@ impl Chip {
     pub fn name(&self) -> String {
         match self {
             Self::All => "All".to_string(),
+            Self::Mine(count) => format!("Your games ({count})"),
             Self::Genre(genre) => shop::GENRES[*genre].1.to_string(),
             Self::Updates(count) => format!("Updates ({count})"),
             Self::Category(name) => name.clone(),
@@ -368,6 +378,25 @@ impl Store {
         acts
     }
 
+    /// Whether a game with this title id is on the console.
+    pub fn owns(&self, id: u32) -> bool {
+        self.mine.contains(&id)
+    }
+
+    /// What the game with this title id is called, for its trainers.
+    pub fn trained_name(&self, id: u32) -> &str {
+        let listed = self.shop.by_id(id).map(|product| self.shop.products[product as usize].name.as_str());
+        listed.filter(|name| trainers::suits(id, name)).or_else(|| trainers::of(id).first().map(|trainer| trainer.name.as_str())).unwrap_or("")
+    }
+
+    /// The title ids there are trainers for, by their games' names.
+    fn trained(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = trainers::pack().iter().map(|trainer| trainer.title_id).collect();
+        ids.dedup();
+        ids.sort_by_cached_key(|&id| self.trained_name(id).to_lowercase());
+        ids
+    }
+
     /// How many add-ons there are for a title id.
     pub fn addons_of(&self, id: u32) -> usize {
         self.shop.by_id(id).map_or(0, |product| self.shop.products[product as usize].addons.len())
@@ -386,6 +415,11 @@ impl Store {
         let found = if grid.of == GridOf::Search { self.search_for(&grid.title) } else { Vec::new() };
         grid.chips = match &grid.of {
             GridOf::Aisle(aisle) => std::iter::once(Chip::All).chain(self.shop.genres(*aisle).into_iter().map(Chip::Genre)).collect(),
+            GridOf::Trainers => {
+                // The games on the console come first, where any has one.
+                let mine = self.mine.iter().filter(|&&id| !trainers::of(id).is_empty()).count();
+                if mine > 0 { vec![Chip::Mine(mine), Chip::All] } else { Vec::new() }
+            }
             GridOf::Homebrew => {
                 let mut chips = vec![Chip::All];
                 let updates = self.brew.iter().filter(|title| self.has_update(title)).count();
@@ -417,7 +451,7 @@ impl Store {
         };
         grid.chip = chip.and_then(|chip| grid.chips.iter().position(|c| {
             // One with a count is the same whatever the count.
-            *c == chip || matches!((c, &chip), (Chip::Updates(_), Chip::Updates(_)) | (Chip::Games(_), Chip::Games(_)) | (Chip::Addons(_), Chip::Addons(_)) | (Chip::Homebrew(_), Chip::Homebrew(_)))
+            *c == chip || matches!((c, &chip), (Chip::Updates(_), Chip::Updates(_)) | (Chip::Mine(_), Chip::Mine(_)) | (Chip::Games(_), Chip::Games(_)) | (Chip::Addons(_), Chip::Addons(_)) | (Chip::Homebrew(_), Chip::Homebrew(_)))
         })).unwrap_or(0);
         let chip = grid.chips.get(grid.chip).unwrap_or(&Chip::All);
         grid.tiles = match &grid.of {
@@ -436,6 +470,10 @@ impl Store {
             GridOf::Addons => {
                 let loose = (!self.shop.loose.is_empty()).then_some(Tile::Loose);
                 self.shop.with_addons(&self.mine).into_iter().map(Tile::Game).chain(loose).collect()
+            }
+            GridOf::Trainers => {
+                let mine = matches!(chip, Chip::Mine(_));
+                self.trained().into_iter().filter(|id| !mine || self.mine.contains(id)).map(Tile::Trainers).collect()
             }
             GridOf::Homebrew => (0..self.brew.len() as u32)
                 .filter(|&at| {
@@ -469,6 +507,7 @@ impl Store {
         match page {
             Page::Home => View::Front(Front::new(self.shop.front(self.day, &self.mine))),
             Page::Addons => View::Grid(self.grid(GridOf::Addons, "Add-ons".to_string())),
+            Page::Trainers => View::Grid(self.grid(GridOf::Trainers, "Trainers".to_string())),
             Page::Homebrew => View::Grid(self.grid(GridOf::Homebrew, "Homebrew".to_string())),
             _ => {
                 let aisle = page.aisle().unwrap_or(Aisle::Games);
@@ -747,6 +786,7 @@ impl Store {
                             // An add-on has no page: what is asked of it is
                             // asked at once.
                             Some(Tile::Addon(at)) => Ask::Download(at as usize),
+                            Some(Tile::Trainers(id)) => Ask::Trainers(id),
                             Some(Tile::Loose) => {
                                 self.open_list(Lines::Loose);
                                 Ask::Moved

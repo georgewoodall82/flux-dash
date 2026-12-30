@@ -403,14 +403,20 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
+ "sha1",
  "xbox360-7z",
  "xbox360-draw",
  "xbox360-god",
  "xbox360-image",
  "xbox360-raster",
  "xbox360-tls",
+ "xbox360-unxex",
  "xbox360-zip",
 ]
+
+[[package]]
+name = "flux-menu"
+version = "0.1.0"
 
 [[package]]
 name = "flux-preview"
@@ -1280,11 +1286,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "xbox360-unxex"
+version = "0.2.0"
+dependencies = [
+ "aes",
+ "xenon_lzx",
+]
+
+[[package]]
 name = "xbox360-zip"
 version = "0.2.0"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
+]
+
+[[package]]
+name = "xenon_lzx"
+version = "0.6.0"
+source = "git+https://github.com/landaire/acceleration?rev=4111c2f7b42421665e821b2ae06074187414733e#4111c2f7b42421665e821b2ae06074187414733e"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

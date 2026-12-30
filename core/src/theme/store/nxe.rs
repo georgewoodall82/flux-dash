@@ -113,6 +113,7 @@ fn shades(page: Page) -> [u32; 2] {
         Page::Arcade => [0xf8a51c, 0x9a3c08],
         Page::Indie => [0x3aa8e8, 0x124c86],
         Page::Addons => [0x9a78e0, 0x3b2380],
+        Page::Trainers => [0x2fc4b2, 0x0d5650],
         Page::Homebrew => [0xd64a68, 0x6a1430],
     }
 }

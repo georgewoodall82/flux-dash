@@ -1,0 +1,9 @@
+# The in-game trainer menu. Cargo builds only what it shares with the
+# dashboard, to test it; the module itself is built by buck2.
+[package]
+name = "flux-menu"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[dependencies]

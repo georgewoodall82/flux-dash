@@ -158,6 +158,11 @@ pub struct Config {
     /// Folders the user chose to search for games, as full paths.
     pub scan: Vec<String>,
     pub favourites: Vec<String>,
+    /// The trainer each title is started with: its title id, the file in the
+    /// title's trainer folder, and a bit for each cheat turned on.
+    pub trainers: Vec<(u32, String, u32)>,
+    /// The buttons that open a trainer's cheats in a game.
+    pub trainer_menu: bool,
     /// Most recent first.
     pub recent: Vec<String>,
     /// Games left out of every list.
@@ -211,6 +216,8 @@ impl Default for Config {
             clock_24h: true,
             scan: Vec::new(),
             favourites: Vec::new(),
+            trainers: Vec::new(),
+            trainer_menu: true,
             recent: Vec::new(),
             hidden: Vec::new(),
             names: Vec::new(),
@@ -268,6 +275,17 @@ impl Config {
                 "store_drive" => config.store_drive = value.to_string(),
                 "store_region" => config.store_region = value.to_string(),
                 "disc_swap" => config.disc_swap = Some(value == "1"),
+                // Once the buttons that opened a menu, or "off".
+                "trainer_menu" => config.trainer_menu = !value.eq_ignore_ascii_case("off"),
+                // No file name holds a `|`.
+                "trainer" => {
+                    let mut fields = value.split('|');
+                    if let (Some(title_id), Some(file), Some(cheats)) = (fields.next(), fields.next(), fields.next())
+                        && let (Ok(title_id), Ok(cheats)) = (u32::from_str_radix(title_id, 16), u32::from_str_radix(cheats, 16))
+                    {
+                        config.choose_trainer(title_id, file, cheats);
+                    }
+                }
                 "disc" => {
                     if let Some((game, number)) = value.rsplit_once('|')
                         && let Ok(number) = number.parse()
@@ -344,6 +362,10 @@ impl Config {
         for (game, number) in &self.discs {
             line("disc", &format!("{game}|{number}"));
         }
+        line("trainer_menu", if self.trainer_menu { "on" } else { "off" });
+        for (title_id, file, cheats) in &self.trainers {
+            line("trainer", &format!("{title_id:08X}|{file}|{cheats:X}"));
+        }
         if let Some(on) = self.disc_swap {
             line("disc_swap", if on { "1" } else { "0" });
         }
@@ -389,6 +411,27 @@ impl Config {
             }
         };
         *list = list.step(by);
+    }
+
+    /// The trainer a title is started with, and the cheats of it that are on.
+    pub fn trainer_of(&self, title_id: u32) -> Option<(&str, u32)> {
+        self.trainers.iter().find(|choice| choice.0 == title_id).map(|choice| (choice.1.as_str(), choice.2))
+    }
+
+    /// Sets it, in place of any other: one trainer runs at a time. With no
+    /// cheat on there is none.
+    pub fn set_trainer(&mut self, title_id: u32, file: &str, cheats: u32) {
+        if cheats != 0 {
+            self.choose_trainer(title_id, file, cheats);
+        } else {
+            self.trainers.retain(|choice| choice.0 != title_id);
+        }
+    }
+
+    /// Sets it even with every cheat off, to be turned on in the game.
+    pub fn choose_trainer(&mut self, title_id: u32, file: &str, cheats: u32) {
+        self.trainers.retain(|choice| choice.0 != title_id);
+        self.trainers.push((title_id, file.to_string(), cheats));
     }
 
     pub fn load(home: &Path) -> Self {
@@ -455,6 +498,25 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_keeps_one_trainer() {
+        let mut config = Config::default();
+        config.set_trainer(0x545407F2, "Trainer(RETROBYTE) 0a1b2c3d.xex", 5);
+        config.set_trainer(0x4D5307E6, "Trainer 1.xex", 1);
+        config.set_trainer(0x4D5307E6, "Trainer 2.xex", 0x8000_0000);
+        let kept = Config::parse(&config.serialize());
+        assert_eq!(kept.trainer_of(0x545407F2), Some(("Trainer(RETROBYTE) 0a1b2c3d.xex", 5)));
+        assert_eq!(kept.trainer_of(0x4D5307E6), Some(("Trainer 2.xex", 0x8000_0000)));
+        config.set_trainer(0x4D5307E6, "Trainer 2.xex", 0);
+        assert_eq!(config.trainer_of(0x4D5307E6), None);
+        // Chosen with everything off, it is kept, and so is the menu being off.
+        config.choose_trainer(0x4D5307E6, "Trainer 2.xex", 0);
+        config.trainer_menu = false;
+        assert!(!Config::parse(&config.serialize()).trainer_menu);
+        // What earlier builds wrote for the buttons that opened a menu.
+        assert!(Config::parse("trainer_menu=back+rb").trainer_menu);
+    }
 
     #[test]
     fn the_new_lists_go_round_and_the_old_ones_stop() {

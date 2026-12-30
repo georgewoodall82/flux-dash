@@ -15,6 +15,7 @@ when behaviour changes.
 | --- | --- |
 | `core/` | `flux-core`: everything that is not the console itself. Builds on the PC and the console |
 | `console/` | The console program: implements `Platform`, puts frames on screen |
+| `menu/` | The trainer menu shown over games: a system module (`module.rs`, carried inside `flux.xex`) and what it shares with `core` (`lib.rs`) |
 | `preview/` | PC program that draws screenshots with a software renderer |
 | `core/assets/` | Fonts and icons, baked by `tools/gen_assets.py` |
 | `tools/` | Xenia runner, asset and scaler generators, fake library maker, a made-up network (`netsim/`) |
@@ -57,6 +58,7 @@ In `core/src/`:
 | `iso.rs` | Making a disc image Games on Demand or a folder as it comes (`xbox360-god`) |
 | `picker.rs` | Choosing a game's cover from XboxUnity's |
 | `updates.rs` | Title updates |
+| `trainers.rs`, `app/trainer_menus.rs` | Trainers: the baked list, downloading, their windows and what is asked at launch |
 | `ftp.rs` | The FTP server |
 | `remote.rs` | Commands from another machine (`remote.txt`), and `remote-status.txt` |
 | `setup.rs`, `theme/setup.rs` | The first start: default dashboard (`launch.ini`), the Original Xbox partition and emulator, the indie update |
@@ -429,6 +431,73 @@ the CPU driver.
   same drive, folders named `disk1`, `disk2` in one parent. Flux sets it in
   memory through `launch.xex` exports 9 and 10 (`dashlaunch::Options`), once the
   user has said yes. Not yet tried on the console.
+
+## Trainers
+
+- A trainer is an XYZEngine DLL XEX (about 68 KB, development-kit keyed) that
+  holds a block of JSON about itself. `xbox360-unxex` in the fork takes it out
+  without loading the file. `core/assets/trainers.bin` is that of every trainer
+  in the pack at one commit (`trainers.url`), with each file's git checksum:
+  `python3 tools/gen_trainers.py <folder>` makes it. The trainers themselves are
+  third-party programs and are never committed.
+- `console/src/trainer.rs` starts one as the last thing before leaving: it is
+  copied to `FluxTrainer.xex`, loaded as a system module by DashLaunch
+  (`launch.xex` export 2), and its export 2 is called with `0x41554F41` and a bit
+  for each cheat. It unloads itself after about 4 s of a title that is not its
+  game, and after its game ends. Never unload it from a title: omni360 found that
+  hangs the console. All load at 0x91020000, so only one can be at a time.
+- The pack's title update numbers are taken to be the console's (the number in
+  an update's package name). This is not verified, so a mismatch only warns.
+- Xenia has no DashLaunch, so loading a trainer can only be tried on the console,
+  where the user has had one working (2026-12-30). The first trainer file
+  unpacked in Xenia stalls for 13 s while it translates the decompressor; the
+  second is instant.
+- `menu/` is loaded just before the trainer and unloads itself 10 s after the
+  trainer has gone (not while anything of its own is up in the Guide). Cheats
+  and switches come from the trainer's export 6 (count at 0xE4, then 16 bytes
+  each: flag, name, switch), as omni360 reads them; the pack's most is 28. It is
+  `no_std`, so it takes none of the system process's few thread-local slots, and
+  its thread must be in the system process or the game's start ends it.
+- `menu/src/guide.rs` points `hud.xex`'s stub for `XuiSceneCreate` at itself
+  (as omni360's plugin does), adds a Trainer button to the Home tab, and moves
+  the Guide to a page with `XuiSceneNavigateForward` from `GuideMain`. It writes
+  each step to `flux-guide.log` beside the dashboard: read that first.
+- The page is `menu/src/trainer.xur`, written by `tools/gen_guide_page.py` (XUR
+  version 8) and loaded with a `memory://address,size` path. **A page made with
+  `XuiCreateObject` is never drawn**: every call succeeds, visuals attach, and
+  the screen only dims. Loading a file is what works.
+- The Guide's pages paint their background with a vector figure and get their
+  A/B hints and clock from somewhere Flux's page does not. Flux's uses the look
+  `HUD_Bladedark` for the left panel, `RightPanelShader` for the right, and
+  labels with the looks `legend_A` and `legend_B` for the hints. Those put the
+  letter on its button only at a width of 160. A button called `legend_a` or
+  `btnB` at (147, 639), as their pages have, is not seen.
+- From `hud.xex` and XAM: `XM_DESTROY` 10, `XM_INIT` 19, `XM_KEYDOWN` 36 (key
+  code first, user at byte 12), `XM_TIMER` 39, `XM_GET_CHECK` 2000,
+  `XM_SET_CHECK` 2001, `XM_GET_ITEMCOUNT_ALL` 2012, `XM_GET_SOURCE_TEXT` 2015,
+  `XM_SET_SOURCE_TEXT` 2016, `XM_PRESS` 2021.
+- To study the Guide: `$flash_hud.xex` is in the system update package
+  `dev_assets/SystemUpdate_17559_USB/$SystemUpdate/su20076000_00000000` (an
+  STFS package; the XEX is sealed with the retail key, which is not to be
+  committed). Its scenes are an XUIZ archive at 0x20000 of the image, and hold
+  where everything on a page is. Xenia cannot run it, so work on the Guide can
+  only be tried on the console. Loading `hud.xex` or `dash.xex` in Xenia (with
+  the header's module flags set to 1) fails, but first logs each import by name,
+  which gives XUI's ordinals.
+- The Guide can be tried without a game, and photographed. In a throwaway build,
+  give the menu a made-up table of cheats, open the Guide with `XamShowGuideUI`
+  from a remote command, and have a timer in the module press buttons with
+  `XuiProcessInput` (ordinal 841), which takes the same way as the controller.
+  While the Guide is up, `Display::system_picture` is the screen with it on:
+  852x480, tiled, 864 to a row, bytes R, G, B, A. Call
+  `black_in_system_picture` first, then write it to a file. **A log of calls
+  that all succeed says nothing about what is drawn**: look at the picture.
+  Restart the dashboard afterwards, and check the test module has unloaded
+  (90 s) before a game is started.
+- On the console a title finds a module only if its XEX flags have
+  `EXPORTS_TO_TITLE`, and DashLaunch loads with an extra hold: a module that
+  unloads itself first writes 1 to the halfword at 0x40 of its handle, as the
+  trainers do. Without that its thread ends and its image stays.
 
 ## Indie games
 

@@ -37,6 +37,17 @@ impl Platform for Host {
         Err(format!("Preview cannot start {}", path.display()))
     }
 
+    /// The preview is taken to have DashLaunch, so that trainers are offered.
+    fn runs_trainers(&self) -> bool {
+        true
+    }
+
+    fn arm_trainer(&mut self, trainer: Option<(PathBuf, u32, bool)>) {
+        if let Some((path, cheats, menu)) = trainer {
+            println!("trainer armed: {} with cheats {cheats:08x}, menu on {}", path.display(), menu.name());
+        }
+    }
+
     fn set_tray(&mut self, _open: bool) -> Result<(), String> {
         Ok(())
     }
@@ -380,6 +391,8 @@ fn main() {
         preview.press(&[pad::A]);
         preview.shot("store-addons-of");
         preview.press(&[pad::B, pad::RB]);
+        preview.shot("store-trainers");
+        preview.press(&[pad::RB]);
         preview.shot("store-brew-loading");
         while preview.app.model.store.checking() {
             preview.frame(0);
@@ -442,6 +455,66 @@ fn main() {
         preview.shot("store-disc-releases");
         preview.press(&[pad::B, pad::B, pad::B, pad::B]);
         preview.shot("store-card");
+        return;
+    }
+    // `FLUX_PREVIEW_ONLY=trainers` pictures a game's trainers, from its page and
+    // from the store. The library needs a game called "Red Dead Redemption"
+    // with title id 5454082B; with `FLUX_PREVIEW_ONLINE` its first trainer is
+    // downloaded and two cheats turned on.
+    if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "trainers") {
+        use flux_core::config::ThemeKind;
+        use flux_core::store::{Listing, Page};
+        preview.settle();
+        let game = preview.app.model.games.iter().position(|game| game.name == "Red Dead Redemption").expect("the game");
+        preview.app.model.overlays.push(Overlay::Page(flux_core::page::Page::new(game, false)));
+        preview.shot("trainers-page");
+        preview.press(&[pad::Y]);
+        preview.shot("trainers-list");
+        preview.press(&[pad::A]);
+        preview.shot("trainers-one");
+        if std::env::var_os("FLUX_PREVIEW_ONLINE").is_some() {
+            preview.press(&[pad::A]);
+            let started = std::time::Instant::now();
+            while preview.app.model.trainers.fetching.is_some() && started.elapsed().as_secs() < 60 {
+                preview.frame(0);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            preview.shot("trainers-downloaded");
+            preview.press(&[pad::A]);
+            preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::A]);
+            preview.shot("trainers-on");
+            preview.press(&[pad::B, pad::B]);
+            preview.shot("trainers-page-on");
+            preview.press(&[pad::A]);
+            preview.shot("trainers-start");
+            preview.press(&[pad::A]);
+        }
+        preview.app.model.overlays.clear();
+        preview.press(&[pad::START]);
+        preview.press(&[pad::DOWN, pad::DOWN, pad::DOWN, pad::DOWN, pad::A]);
+        if matches!(preview.app.model.config.theme, ThemeKind::Nxe | ThemeKind::Blades) {
+            preview.press(&[pad::A]);
+        }
+        while preview.app.model.store.listing == Listing::Loading {
+            preview.frame(0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        preview.app.model.store.turn_to(Page::Trainers);
+        let wait = |preview: &mut Preview| {
+            // The pictures of the tiles come one by one.
+            for _ in 0..400 {
+                preview.app.draw(&mut preview.list, WIDTH, HEIGHT);
+                preview.frame(0);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        wait(&mut preview);
+        preview.shot("trainers-store-yours");
+        preview.press(&[pad::UP, pad::RIGHT, pad::DOWN, pad::RIGHT, pad::RIGHT]);
+        wait(&mut preview);
+        preview.shot("trainers-store-all");
+        preview.press(&[pad::A]);
+        preview.shot("trainers-store-one");
         return;
     }
     // `FLUX_PREVIEW_ONLY=coming` pictures the library while games download. With

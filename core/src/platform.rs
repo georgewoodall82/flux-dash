@@ -122,6 +122,17 @@ pub trait Platform {
         false
     }
 
+    /// Whether trainers can be run here: the console needs DashLaunch to
+    /// load one.
+    fn runs_trainers(&self) -> bool {
+        false
+    }
+
+    /// Has the trainer in this file loaded and started with these cheats, just
+    /// before what is launched next, with the menu those buttons open in the
+    /// game; or none.
+    fn arm_trainer(&mut self, _trainer: Option<(PathBuf, u32, bool)>) {}
+
     /// Records something worth knowing later.
     fn note(&mut self, _line: &str) {}
     /// What the first-run setup can reach of the console.

@@ -12,6 +12,7 @@ mod presenter;
 mod profile;
 mod scaler_data;
 mod sender;
+mod trainer;
 
 use std::time::{Duration, Instant};
 
@@ -413,12 +414,20 @@ fn dashboard() -> Result<Leave, String> {
             // The renderer's memory is freed first, so it must be done with it.
             display.finish_flip();
             log.line("leaving: closing the renderer");
+            let armed = app.platform.trainer.take();
+            let home = app.platform.home_dir();
             drop(app);
             drop(textures);
             drop(renderer);
             log.line("leaving: closing the display");
             drop(display);
             log.line("leaving: the display is closed");
+            // Last of all: it gives up on a title that is not its game.
+            if let Some((path, cheats, menu)) = armed
+                && let Err(why) = trainer::start(&mut log, &home, &path, cheats, menu)
+            {
+                log.line(&format!("trainer: not started, {why}"));
+            }
             return Ok(leave);
         }
         // A menu of the console's needs every frame while it is up, and one

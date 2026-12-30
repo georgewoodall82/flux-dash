@@ -840,7 +840,13 @@ fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::Me
     // An update that is here can be deleted too: a line under the list says so.
     let here = |item: &crate::app::MenuItem| matches!(item.action, Action::UseUpdate(Some(_)));
     let deletes = model.download.is_none() && items.iter().any(here);
-    let height = 92.0 + rows as f32 * 48.0 + if deletes { 36.0 } else { 0.0 };
+    // So can a trainer's file.
+    let trainers = matches!(model.overlays.last(), Some(Overlay::Menu { kind: MenuKind::Trainers | MenuKind::Trainer(_), .. }));
+    let kept = match model.overlays.last() {
+        Some(Overlay::Menu { kind: MenuKind::Trainer(at), .. }) => model.trainers.shown.as_ref().and_then(|shown| shown.entries.get(*at)).is_some_and(|entry| entry.held.is_some()),
+        _ => false,
+    };
+    let height = 92.0 + rows as f32 * 48.0 + if deletes || trainers { 36.0 } else { 0.0 };
     let widest = items.iter().map(|item| canvas.measure(Face::Body, &item.label) + canvas.measure(Face::Small, &item.value)).fold(0.0, f32::max);
     let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, (widest + 124.0).clamp(520.0, 720.0), height);
     window(canvas, rect, title, palette, skin);
@@ -852,6 +858,18 @@ fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::Me
     }
     if deletes && items.get(selected).is_some_and(here) {
         legend(canvas, rect.x + 24.0, rect.bottom() - 30.0, skin.ink, &[(Key::A, "Use"), (Key::X, "Delete")]);
+    }
+    if trainers {
+        let act = match items.get(selected).map(|item| &item.action) {
+            Some(Action::ToggleCheat(..)) => "Turn on or off",
+            Some(_) => "Select",
+            None => "",
+        };
+        let mut keys = vec![(Key::A, act), (Key::B, "Back")];
+        if kept {
+            keys.push((Key::X, "Delete file"));
+        }
+        legend(canvas, rect.x + 24.0, rect.bottom() - 30.0, skin.ink, &keys);
     }
     for (i, item) in items.iter().enumerate().skip(first).take(rows) {
         let line = Rect::new(rect.x + 12.0, rect.y + 76.0 + (i - first) as f32 * 48.0, rect.w - 24.0, 44.0);

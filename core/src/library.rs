@@ -332,8 +332,9 @@ impl Scanner {
             let before = self.games.len();
             for (child, path, is_dir) in &entries {
                 if *is_dir {
-                    // `<package>.data` holds a package's contents, never a game.
-                    if depth > 0 && !child.to_ascii_lowercase().ends_with(".data") {
+                    // `<package>.data` holds a package's contents, never a game,
+                    // and a `Trainers` folder holds programs that are not.
+                    if depth > 0 && !child.to_ascii_lowercase().ends_with(".data") && !child.eq_ignore_ascii_case("trainers") {
                         self.folder(volume, child, path, category, depth - 1, packages);
                     }
                 } else if packages && !child.contains('.') && is_package(path) {
@@ -743,14 +744,14 @@ mod tests {
     fn takes_homebrew_by_another_name_than_default() {
         let root = std::env::temp_dir().join(format!("flux-library-named-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        for path in ["Apps/XeXMenu/XeXMenu.xex", "Apps/XeXMenu/readme.txt", "Emulators/RetroArch-360/RetroArch360.xex", "Emulators/RetroArch-360/other.xex", "Homebrew/Two/a.xex", "Homebrew/Two/b.xex", "Games/Loose/thing.xex", "Homebrew/Nested/Inside/run.xex"] {
+        for path in ["Apps/XeXMenu/XeXMenu.xex", "Apps/XeXMenu/readme.txt", "Emulators/RetroArch-360/RetroArch360.xex", "Emulators/RetroArch-360/other.xex", "Homebrew/Two/a.xex", "Homebrew/Two/b.xex", "Games/Loose/thing.xex", "Homebrew/Nested/Inside/run.xex", "Homebrew/flux/flux.xex", "Homebrew/flux/Trainers/4343081C/Trainer.xex"] {
             write(&root, path, b"XEX2");
         }
         let volume = Volume { name: "Hard drive".into(), root: root.clone(), total: 0, free: 0 };
         let mut scanner = Scanner::new(&root);
         scanner.volume(&volume, &[]);
         let names: Vec<_> = scanner.finish().into_iter().map(|g| g.name).collect();
-        assert_eq!(names, ["Inside", "RetroArch-360", "XeXMenu"]);
+        assert_eq!(names, ["flux", "Inside", "RetroArch-360", "XeXMenu"]);
         let _ = fs::remove_dir_all(&root);
     }
 

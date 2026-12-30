@@ -83,18 +83,21 @@ fn look(model: &Model) -> Look {
 }
 
 /// The store's parts: what each is, and what it holds.
-fn choices(store: &store::Store) -> [(Page, Icon, Kind, [&'static str; 2], String); 6] {
+fn choices(store: &store::Store) -> [(Page, Icon, Kind, [&'static str; 2], String); 7] {
     let count = |aisle: Option<Aisle>, thing: &str| {
         let count = store.shop.products.iter().filter(|product| aisle.is_none_or(|aisle| product.aisle == aisle)).count();
         if count == 0 { "Opening the list…".to_string() } else { super::counted(count, thing) }
     };
     let added = store.shop.products.iter().map(|product| product.addons.len()).sum::<usize>() + store.shop.loose.len();
+    let mut trained: Vec<u32> = crate::trainers::pack().iter().map(|trainer| trainer.title_id).collect();
+    trained.dedup();
     [
         (Page::Home, Icon::Home, Kind::Disc, ["What is popular, and", "what to play next"], "Featured games".to_string()),
         (Page::Games, Icon::Disc, Kind::Disc, ["Xbox 360 games, from", "the Internet Archive"], count(Some(Aisle::Games), "game")),
         (Page::Arcade, Icon::Arcade, Kind::Arcade, ["Xbox LIVE Arcade", "games"], count(Some(Aisle::Arcade), "game")),
         (Page::Indie, Icon::Gamepad, Kind::Indie, ["Xbox LIVE Indie", "Games"], count(Some(Aisle::Indie), "game")),
         (Page::Addons, Icon::Star, Kind::AddOn, ["Add-ons and title updates,", "game by game"], if added == 0 { "Opening the list…".to_string() } else { super::counted(added, "item") }),
+        (Page::Trainers, Icon::Cheat, Kind::Extra, ["Cheats for your games, from", "the community's pack"], super::counted(trained.len(), "game")),
         (Page::Homebrew, Icon::Homebrew, Kind::Homebrew, ["Emulators, apps and", "dashboards from ConsoleMods"], "Checked for updates".to_string()),
     ]
 }

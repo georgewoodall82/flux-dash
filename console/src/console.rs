@@ -267,6 +267,9 @@ fn loader_path(text: &str) -> Result<CString, String> {
 
 pub struct Console {
     pub leave: Option<Leave>,
+    /// The trainer to start before leaving, its cheats and the buttons for its
+    /// menu in the game.
+    pub trainer: Option<(PathBuf, u32, bool)>,
     /// Set when something was asked of the console that `boot.log` should
     /// follow.
     pub watch: bool,
@@ -282,7 +285,7 @@ pub struct Console {
 
 impl Console {
     pub fn new() -> Self {
-        Self { leave: None, watch: false, notes: start_notes(), profile: None, avatars: Avatars::default(), audio: None }
+        Self { leave: None, trainer: None, watch: false, notes: start_notes(), profile: None, avatars: Avatars::default(), audio: None }
     }
 }
 
@@ -338,6 +341,14 @@ impl Platform for Console {
         let on = dashlaunch::Options::current().is_some_and(|options| options.set(c"autoswap", 1));
         BootLog::append().line(&format!("disc swapping: {}", if on { "turned on" } else { "DashLaunch did not take it" }));
         on
+    }
+
+    fn runs_trainers(&self) -> bool {
+        dashlaunch::LaunchData::current().is_some()
+    }
+
+    fn arm_trainer(&mut self, trainer: Option<(PathBuf, u32, bool)>) {
+        self.trainer = trainer;
     }
 
     fn launch(&mut self, path: &Path, kind: LaunchKind) -> Result<(), String> {

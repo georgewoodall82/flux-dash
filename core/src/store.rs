@@ -247,6 +247,8 @@ pub enum Ask {
     Download(usize),
     /// Another of the store's pages.
     Turn(Page),
+    /// The trainers of this title are to be shown.
+    Trainers(u32),
     /// The game on the console with this title id is to be started.
     Play(u32),
     /// What is offered was accepted.

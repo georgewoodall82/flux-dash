@@ -1,0 +1,9 @@
+# Among the console's own modules, and clear of xbdm.xex (0x91F00000) and of
+# trainers (0x91020000).
+load_address = 0x91e80000
+# A title can find a module, and call it, only if it exports to titles.
+module_flags = ["DLL", "EXPORTS_TO_TITLE"]
+version = "1.0.0.0"
+
+[exports]
+min_version = "1.0.0.0"

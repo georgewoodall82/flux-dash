@@ -84,6 +84,8 @@ pub enum Icon {
     Dot,
     Silhouette,
     OrbMark,
+    /// A bolt, for trainers' cheats.
+    Cheat,
 }
 
 #[derive(Clone, Copy, Default)]

@@ -10,8 +10,12 @@ xbox360_title(
     # The register save rewrite returns through shared helpers, which leave
     # Xenia translating from the middle of a function until it hangs.
     rewrite = False,
+    # The trainer menu that runs over games, carried inside Flux and written
+    # out when it is needed.
+    mapped_srcs = {"//menu:FluxMenu": "src/FluxMenu.xex"},
     deps = [
         "//core:flux-core",
+        "//menu:flux-menu",
         "xbox360//src/crates/xbox360:xbox360",
         "xbox360//src/crates/xbox360-audio:xbox360-audio",
         "xbox360//src/crates/xbox360-draw:xbox360-draw",

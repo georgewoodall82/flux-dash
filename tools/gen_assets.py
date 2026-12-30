@@ -376,13 +376,18 @@ def orb_mark(p):
     p.poly([(36, 30), (50, 46), (64, 30), (50, 22)], 0)
 
 
+def cheat(p):
+    # A bolt.
+    p.poly([(58, 6), (20, 56), (46, 56), (36, 94), (80, 40), (53, 40), (68, 6)])
+
+
 ICONS = [
     disc, gamepad, arcade, classic, homebrew, emulator,
     folder, file, gear, info, power, home,
     star, palette, monitor, thermometer, hdd, usb,
     person, eject, refresh, network, clock, play,
     grid, trash, glow, bokeh, rings,
-    tray_disc, ring, target, dot, silhouette, orb_mark,
+    tray_disc, ring, target, dot, silhouette, orb_mark, cheat,
 ]
 
 

@@ -1,7 +1,7 @@
 //! Drawing a game's page, over whichever theme it was opened from.
 
 use super::{Key, case, colours as colours_of, legend, prism, progress, wrap};
-use crate::app::Model;
+use crate::app::{Action, Model};
 use crate::art::Art;
 use crate::assets::Face;
 use crate::config::ThemeKind;
@@ -102,7 +102,16 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, page: &Page) {
     canvas.text(x, 126.0, Face::Body, dim, &by);
 
     // What it is, in small tags.
-    let mut tags = vec![game.category.name().to_string()];
+    // Never a surprise: what the game will start with is on its page, first,
+    // where a long genre cannot push it off.
+    let cheats = model.cheats_on(game);
+    let warned = cheats.map(|cheats| match cheats {
+        0 => "Trainer on: cheats off".to_string(),
+        1 => "Trainer on: 1 cheat".to_string(),
+        _ => format!("Trainer on: {cheats} cheats"),
+    });
+    let mut tags: Vec<String> = warned.iter().cloned().collect();
+    tags.push(game.category.name().to_string());
     tags.extend((!info.genre.is_empty()).then(|| info.genre.clone()));
     tags.extend((!info.released.is_empty()).then(|| date(&info.released)));
     tags.extend(game.disc_count());
@@ -114,8 +123,9 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, page: &Page) {
         if across + width > x + room {
             break;
         }
-        canvas.round_rect(Rect::new(across, 164.0, width, 30.0), 15.0, Color::WHITE.alpha(0.12));
-        canvas.text(across + 12.0, 167.0, Face::Small, Color::WHITE.alpha(0.90), &tag);
+        let (behind, ink) = if warned.as_ref() == Some(&tag) { (super::GOLD, Color::BLACK) } else { (Color::WHITE.alpha(0.12), Color::WHITE.alpha(0.90)) };
+        canvas.round_rect(Rect::new(across, 164.0, width, 30.0), 15.0, behind);
+        canvas.text(across + 12.0, 167.0, Face::Small, ink, &tag);
         across += width + 8.0;
     }
 
@@ -153,9 +163,11 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, page: &Page) {
 
     // The buttons.
     let choices = page::choices(model, page.game);
-    let width = ((room - 10.0 * (choices.len().saturating_sub(1)) as f32) / choices.len().max(1) as f32).min(126.0);
+    // A long row sits closer.
+    let gap = if choices.len() > 8 { 7.0 } else { 10.0 };
+    let width = ((room - gap * (choices.len().saturating_sub(1)) as f32) / choices.len().max(1) as f32).min(126.0);
     for (n, choice) in choices.iter().enumerate() {
-        let button = Rect::new(x + n as f32 * (width + 10.0), 548.0, width, 88.0);
+        let button = Rect::new(x + n as f32 * (width + gap), 548.0, width, 88.0);
         let chosen = n == page.at;
         if chosen {
             canvas.shadow(button.offset(0.0, 6.0), 12.0, 18.0, 0.45);
@@ -166,9 +178,18 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model, page: &Page) {
         }
         let ink = if chosen { Color::WHITE } else { Color::WHITE.alpha(0.78) };
         canvas.icon(choice.icon, button.cx(), button.y + 34.0, 34.0, ink);
-        let label = canvas.fit(Face::Small, choice.label, width - 2.0);
-        canvas.text_center(button.cx(), button.y + 58.0, Face::Small, ink, &label);
+        // A name too long for its button is made smaller rather than cut.
+        let scale = ((width - 4.0) / canvas.measure(Face::Small, choice.label)).clamp(0.75, 1.0);
+        canvas.sized(scale, |canvas| {
+            let label = canvas.fit(Face::Small, choice.label, width - 2.0);
+            canvas.text_center(button.cx(), button.y + 58.0, Face::Small, ink, &label);
+        });
     }
-    legend(canvas, x, 678.0, dim, &[(Key::A, "Select"), (Key::B, "Back")]);
+    let mut keys = vec![(Key::A, "Select")];
+    if choices.iter().any(|choice| matches!(choice.action, Action::Trainers(_))) {
+        keys.push((Key::Y, "Trainers"));
+    }
+    keys.push((Key::B, "Back"));
+    legend(canvas, x, 678.0, dim, &keys);
     canvas.opacity = outer;
 }

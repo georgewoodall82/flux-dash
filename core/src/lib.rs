@@ -43,6 +43,7 @@ pub mod library;
 pub mod platform;
 pub mod sound;
 pub mod theme;
+pub mod trainers;
 pub mod xenos;
 
 pub use app::{App, Redraw};

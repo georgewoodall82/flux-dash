@@ -101,6 +101,9 @@ pub fn choices(model: &Model, index: usize) -> Vec<Choice> {
     if published(game).is_some() && game.category != Category::Originals {
         list.push(choice(Icon::Refresh, "Updates", Action::Updates(index)));
     }
+    if let Some(id) = published(game).filter(|_| model.has_trainers(game)) {
+        list.push(choice(Icon::Cheat, "Trainers", Action::Trainers(id)));
+    }
     // What adds to it, from the store.
     if let Some(id) = published(game).filter(|&id| game.category != Category::Originals && model.store.addons_of(id) > 0) {
         list.push(choice(Icon::Gamepad, "Add-ons", Action::StoreAddons(id)));
@@ -137,7 +140,12 @@ impl Page {
             Button::Left => self.at = (self.at + count - 1) % count,
             Button::Right => self.at = (self.at + 1) % count,
             Button::A => return choices.get(self.at).map(|choice| choice.action.clone()),
-            Button::B | Button::Y => self.closing = true,
+            // Pressed again on the page, Y goes on to the game's trainers.
+            Button::Y => match choices.iter().find(|choice| matches!(choice.action, Action::Trainers(_))) {
+                Some(trainers) => return Some(trainers.action.clone()),
+                None => self.closing = true,
+            },
+            Button::B => self.closing = true,
             _ => {}
         }
         None

@@ -90,6 +90,31 @@ fn addon(canvas: &mut Canvas, art: &mut Art, store: &Store, at_title: u32, at: R
     canvas.round_frame(at, 2.0, 1.0, Color::WHITE.alpha(0.16));
 }
 
+/// A game there are trainers for, and how many: its picture, or its name
+/// under the trainers' sign.
+fn trained(canvas: &mut Canvas, art: &mut Art, store: &Store, id: u32, at: Rect) {
+    let name = store.trained_name(id);
+    match store.shop.by_id(id).filter(|&product| crate::trainers::suits(id, &store.shop.products[product as usize].name)) {
+        Some(product) => tile::game(canvas, art, store, product, at),
+        None => {
+            canvas.gradient_v(at, Color::rgb(0x3a4352), Color::rgb(0x1b2029));
+            canvas.icon(Icon::Cheat, at.cx(), at.y + at.h * 0.34, at.w * 0.34, Color::WHITE.alpha(0.85));
+            let lines = wrap(canvas, Face::Label, name, at.w - 16.0, 3);
+            for (n, line) in lines.iter().enumerate() {
+                canvas.text_mid_center(at.cx(), at.bottom() - 16.0 - (lines.len() - 1 - n) as f32 * 20.0, Face::Label, Color::WHITE, line);
+            }
+            canvas.round_frame(at, 2.0, 1.0, Color::WHITE.alpha(0.16));
+        }
+    }
+    // How many there are, under the trainers' sign.
+    let words = crate::trainers::of(id).len().to_string();
+    let wide = canvas.measure(Face::Label, &words) + 34.0;
+    let badge = Rect::new(at.right() - wide - 6.0, at.y + 6.0, wide, 24.0);
+    canvas.round_rect(badge, 12.0, Color::BLACK.alpha(0.82));
+    canvas.icon(Icon::Cheat, badge.x + 16.0, badge.cy(), 17.0, Color::rgb(0xf2c32a));
+    canvas.text_mid_right(badge.right() - 10.0, badge.cy(), Face::Label, Color::WHITE, &words);
+}
+
 fn draw_tile(canvas: &mut Canvas, art: &mut Art, store: &Store, grid: &Grid, n: usize, at: Rect) {
     match grid.tiles[n] {
         Tile::Game(product) => {
@@ -106,6 +131,7 @@ fn draw_tile(canvas: &mut Canvas, art: &mut Art, store: &Store, grid: &Grid, n: 
             }
         }
         Tile::Addon(title) => addon(canvas, art, store, title, at),
+        Tile::Trainers(id) => trained(canvas, art, store, id, at),
         Tile::Loose => {
             canvas.gradient_v(at, Color::rgb(0x3a4352), Color::rgb(0x1b2029));
             canvas.icon(Icon::File, at.cx(), at.y + at.h * 0.34, at.w * 0.34, Color::WHITE.alpha(0.85));
@@ -174,6 +200,10 @@ fn foot(canvas: &mut Canvas, store: &Store, look: &Look, grid: &Grid, cy: f32) {
             (title.name.to_string(), format!("{kind}  ·  {}", size_text(title.size)), None)
         }),
         Some(Tile::Loose) => ("Add-ons for games not in the list".to_string(), String::new(), None),
+        Some(Tile::Trainers(id)) => {
+            let here = if store.owns(id) { "  ·  on this console" } else { "" };
+            (store.trained_name(id).to_string(), format!("{}{here}", crate::theme::counted(crate::trainers::of(id).len(), "trainer")), None)
+        }
         None => return,
     };
     let room = right - x - 24.0;

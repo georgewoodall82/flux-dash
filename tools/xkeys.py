@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Press keys on an X display, one after another: xkeys.py <display> <key>...
 
-A key of the form click/X/Y clicks the mouse there instead."""
+A key of the form click/X/Y clicks the mouse there instead, and keys joined
+with + are held down together."""
 
 import ctypes
 import sys
@@ -36,9 +37,10 @@ for key in sys.argv[2:]:
             time.sleep(0.15)
         time.sleep(0.5)
         continue
-    code = x11.XKeysymToKeycode(display, x11.XStringToKeysym(key.encode()))
+    codes = [x11.XKeysymToKeycode(display, x11.XStringToKeysym(one.encode())) for one in key.split("+")]
     for pressed in (1, 0):
-        xtst.XTestFakeKeyEvent(display, code, pressed, 0)
+        for code in codes:
+            xtst.XTestFakeKeyEvent(display, code, pressed, 0)
         x11.XFlush(display)
-        time.sleep(0.12)
+        time.sleep(0.12 if len(codes) == 1 else 0.4)
     time.sleep(0.5)
