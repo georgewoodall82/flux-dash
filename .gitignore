@@ -21,3 +21,15 @@ dash.s
 /avatar/
 # Files used while developing, never committed
 /dev_assets/
+
+# Editors and systems
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Programs made by hand and secrets
+/dist/
+*.xex
+.env

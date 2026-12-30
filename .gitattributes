@@ -1,0 +1,7 @@
+# Binary files, so that git never changes a byte of them.
+*.bin -text
+*.xur -text
+*.wav -text
+*.png -text
+*.xex -text
+*.sh text eol=lf

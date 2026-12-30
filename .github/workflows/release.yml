@@ -1,0 +1,88 @@
+name: Release
+
+# A tag that begins with v builds flux.xex and publishes it. Run by hand it
+# builds and keeps the program as a workflow artifact, and publishes nothing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: The tag is this version
+        run: |
+          crate=$(grep -m1 -oP '^version = "\K[^"]+' core/Cargo.toml)
+          built_in=$(grep -m1 -oP '^pub const VERSION: &str = "\K[^"]+' core/src/upgrade.rs)
+          echo "core/Cargo.toml says $crate, core/src/upgrade.rs says $built_in"
+          [ "$crate" = "$built_in" ] || { echo "::error::The two versions differ"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$crate" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but the program says v$crate"
+            exit 1
+          fi
+          echo "VERSION=$crate" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test -p flux-core
+
+      - name: Build flux.xex
+        run: |
+          xenon-forge/bin/buck2 build -m release //console:flux --show-output | tee build.txt
+          mkdir dist
+          cp -L "$(tail -n 1 build.txt | cut -d ' ' -f 2-)" dist/flux.xex
+          # What the console and the updater both look at first.
+          [ "$(head -c 4 dist/flux.xex)" = XEX2 ] || { echo "::error::flux.xex is not an XEX"; exit 1; }
+          (cd dist && sha256sum flux.xex > flux.xex.sha256 && cat flux.xex.sha256)
+
+      - name: Notes from the changelog
+        run: |
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "::error::CHANGELOG.md has nothing under [$VERSION]"; exit 1; }
+          {
+            echo
+            echo "## Install"
+            echo
+            echo "Copy **flux.xex** to the console (for example \`Hdd1:\\Homebrew\\Flux\\\`) and start it."
+            echo "Flux itself offers this release to anyone already running it."
+            echo
+            echo "SHA-256: \`$(cut -d ' ' -f 1 dist/flux.xex.sha256)\`"
+          } >> notes.md
+
+      # The sounds and icons are not Flux's, and go in a zip only while the
+      # repository is private (see NOTICE.md).
+      - name: Zip with the sounds and icons
+        if: github.event.repository.private
+        run: |
+          mkdir -p pack/Flux
+          cp dist/flux.xex pack/Flux/
+          cp -r sounds icons pack/Flux/
+          (cd pack && zip -qr "../dist/flux-v$VERSION.zip" Flux)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flux-v${{ env.VERSION }}
+          path: dist/
+
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Flux $VERSION" \
+            --notes-file notes.md \
+            --verify-tag

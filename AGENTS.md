@@ -6,8 +6,10 @@ dashboard should, and it is light enough not to heat the console. The NXE,
 Coverflow and Blades themes should look like what they are named after, not like
 a modern take on it. Prism is Flux's own design and copies nothing.
 
-`README.md` describes what it does for the person using it. Keep it up to date
-when behaviour changes.
+`docs/manual.md` describes what it does for the person using it. Keep it up to
+date when behaviour changes. `README.md` is the front page (what it is, how to
+install and build): change it when those change, and keep `CHANGELOG.md` in step
+with a release.
 
 ## Layout
 
@@ -16,6 +18,8 @@ when behaviour changes.
 | `core/` | `flux-core`: everything that is not the console itself. Builds on the PC and the console |
 | `console/` | The console program: implements `Platform`, puts frames on screen |
 | `menu/` | The trainer menu shown over games: a system module (`module.rs`, carried inside `flux.xex`) and what it shares with `core` (`lib.rs`) |
+| `docs/` | `manual.md` (what it does), `BUILDING.md`, and the pictures `README.md` shows (`images/`, made by the preview) |
+| `.github/` | CI, the release workflow, issue and pull request templates |
 | `preview/` | PC program that draws screenshots with a software renderer |
 | `core/assets/` | Fonts and icons, baked by `tools/gen_assets.py` |
 | `tools/` | Xenia runner, asset and scaler generators, fake library maker, a made-up network (`netsim/`) |
@@ -58,6 +62,7 @@ In `core/src/`:
 | `iso.rs` | Making a disc image Games on Demand or a folder as it comes (`xbox360-god`) |
 | `picker.rs` | Choosing a game's cover from XboxUnity's |
 | `updates.rs` | Title updates |
+| `upgrade.rs`, `app/update_menus.rs`, `json.rs` | Flux's own updates: asking GitHub for a newer release, fetching and checking `flux.xex`, swapping it in, and the window that offers it (`json.rs` reads GitHub's answer) |
 | `trainers.rs`, `app/trainer_menus.rs` | Trainers: the baked list, downloading, their windows and what is asked at launch |
 | `ftp.rs` | The FTP server |
 | `remote.rs` | Commands from another machine (`remote.txt`), and `remote-status.txt` |
@@ -588,6 +593,36 @@ the CPU driver.
 - `xenon-forge/` is a separate repository on the `flux-dash` branch of a public
   fork. Commit there first, then commit the new submodule pointer here. Its
   `AGENTS.md` has the same commit rules.
+
+## Releases and updating itself
+
+- **This repository is private** (`georgewoodall82/flux-dash`), so that it can
+  hold the files in `NOTICE.md`'s first table. Making it public means removing
+  those from the tree and the history first: warn the user, and do not do it
+  on your own. The release workflow zips `sounds/` and `icons/` only while
+  the repository is private.
+- A release is a `vX.Y.Z` tag. `core/Cargo.toml`'s version and `VERSION` in
+  `core/src/upgrade.rs` must both be that version (a test and the workflow check),
+  and `CHANGELOG.md` needs a `## [X.Y.Z]` section, which is the release's notes.
+  The workflow builds `flux.xex` and publishes it with `flux.xex.sha256`. See
+  `docs/BUILDING.md`.
+- The updater asks `api.github.com/repos/<owner>/<name>/releases/latest` once, ten
+  seconds after the start (not while a window is open or the setup is up), and
+  offers a version newer than `VERSION` that is not `update_skip`. It needs the
+  asset `flux.xex` and a checksum (the asset's `digest`, or `flux.xex.sha256`);
+  without a checksum it refuses. A download goes to `flux.xex.new`, is checked
+  (length, `XEX2`, SHA-256), then `flux.xex` becomes `flux.xex.old` and the new one
+  takes its place, read back, and Flux starts `flux.xex` again. Nothing is put in
+  place unchecked. B stops it, and `tidy` deletes a leftover `.new`.
+- A private repository's release needs `update_token` in `flux.ini`. It goes only to
+  `api.github.com`, over TLS (`http::Credentials::authorization`): a redirect to
+  where GitHub keeps the file does not carry it. Never log it, never put one in a
+  test, a log, a commit or an issue. If the file is public there is no token.
+- Tested on the PC against a made-up GitHub (`upgrade::tests`). Replacing
+  the running `flux.xex` and restarting by itself has not been seen on the
+  console; the FTP server has replaced it while running many times.
+- The `sha2` the updater uses is listed in `xenon-forge/third-party/rust/Cargo.toml`
+  so that reindeer gives it an alias.
 
 ## Never publish
 

@@ -1,8 +1,8 @@
-# Flux
+# Flux manual
 
-A dashboard for RGH Xbox 360s, written in Rust on a fork of
-[xenon-forge](https://github.com/georgewoodall82/xenon-forge), with four themes:
-**NXE**, **Coverflow**, **Blades** and **Prism**.
+What Flux does and how to use it. To install it see the [README](../README.md); to build it, [BUILDING.md](BUILDING.md).
+
+Flux has four themes: **NXE**, **Coverflow**, **Blades** and **Prism**.
 
 While it starts, Flux shows its mark in a stream of light, in the accent colour,
 until it has looked through the drives and read the covers on the first screen.
@@ -13,45 +13,6 @@ If it stops while starting, hold the power button, then read `boot.log` beside
 `boot-previous.log`. A screen that stays plain and nearly black means the display
 works and the start-up stopped after it. A splash that stays up, still moving,
 means that reading the settings, pictures or drives is what stopped.
-
-## Build
-
-From this folder, on Linux x86_64 (Buck2 downloads the compiler itself):
-
-```bash
-xenon-forge/bin/buck2 build -m release //console:flux --show-output
-```
-
-The output line names `flux.xex`. Always build with `-m release`; debug builds
-are far too slow.
-
-Leave `rewrite = False` in `console/BUCK`: with it on, the program hangs in
-Xenia before the first frame.
-
-## Install
-
-1. Make a folder on the console, for example `Hdd1:\Apps\Flux\`.
-2. Copy `flux.xex` into it and rename it to `default.xex`.
-3. Start it from XeXMenu, Aurora or Freestyle.
-4. Once you are happy with it, you can set it as the default title in
-   DashLaunch.
-
-Settings, favourites and recently played games are saved to `flux.ini` in the
-same folder.
-
-## The picture scaler
-
-The console only shows a title's picture once the title has set up the display
-scaler, and the numbers that takes are computed by Microsoft's graphics
-library. `console/src/scaler_data.rs` holds them for 1920x1080 and 1280x720
-outputs, made by running that routine out of a console's `dash.xex`. It is
-here so that the dashboard builds as it stands. To make it again:
-
-    python3 -I tools/gen_scaler.py dash.pe dash.s
-
-`dash.pe` is the unpacked image and `dash.s` its disassembly. On any other
-output mode the dashboard uses whatever screen the last program left, which may
-show nothing.
 
 ## First start
 
@@ -281,24 +242,14 @@ The picture, developer and description are fetched along with the covers (see
 ## Card pictures
 
 The cards use FreeStyle Dash 3's icons and the console's own blank avatar
-figure. Copy the `icons` folder beside `flux.xex`; without it the cards draw
+figure. Copy the `icons` folder beside `flux.xex` (the release zip has it); without it the cards draw
 plain icons of their own.
 
 ## Sounds
 
 The dashboard makes the NXE's sounds as you move about, and Blades those of
-the console's first dashboard. Copy the `sounds` folder beside `flux.xex`;
+the console's first dashboard. Copy the `sounds` folder beside `flux.xex` (the release zip has it);
 "Sound effects" under Appearance turns them off.
-
-## Files that are not this project's
-
-These are here for development only. Take them out, and out of the history,
-before publishing the repository:
-
-- `console/src/scaler_data.rs`: numbers computed by Microsoft's code.
-- `icons`: from a FreeStyle Dash 3 skin.
-- `sounds`: from the NXE dashboard, `btn_focus` and `coverflow` from
-  FreeStyle Dash 3, and `sounds/blades` from the Blades dashboard.
 
 ## Your avatar
 
@@ -558,6 +509,34 @@ its own, often on Back and Start.
 Trainers need DashLaunch, which loads them. One you have yourself goes in
 `Trainers/<title id>/` beside `flux.xex`.
 
+## Updates
+
+Ten seconds after it starts, Flux asks GitHub whether a release newer than the
+one running has been published. If there is, a window says what is new and
+offers **Update and restart**, **Not now** and **Skip this version** (which is
+not offered again). Flux then downloads `flux.xex` from the release, checks that
+it is a program for the console, that it is the length the release says and
+that its SHA-256 is the one published, and only then puts it in place of the
+running one. The old one stays as `flux.xex.old`. Flux starts itself again. B
+stops the download, and nothing is changed. Games still downloading are kept in
+the queue and taken up again once Flux has started.
+
+**Settings, Flux updates** checks by hand and turns the check at each start on
+or off (`update_check=0` in `flux.ini` does the same). Flux sends GitHub
+nothing but the question: no identifier, and no list of games.
+
+- **It needs `flux.xex` to be the name Flux was started as**, in the folder it
+  runs from. Otherwise it says so and changes nothing.
+- **A private repository** needs `update_token=` in `flux.ini`: a GitHub
+  fine-grained token that may read the repository's contents. The token goes
+  to `api.github.com` over TLS and nowhere else, not even where a redirect
+  leads. Leave it out for a public repository.
+- **If a new version does not start:** with the console's FTP, delete
+  `flux.xex` and rename `flux.xex.old` to `flux.xex`. Holding the power button
+  and starting Flux from Aurora again works if it will not start at all.
+- Only the program is replaced. The `sounds` and `icons` folders are kept as
+  they are.
+
 ## Controls
 
 | | NXE | Coverflow |
@@ -610,32 +589,4 @@ console's temperature has not been measured.
 
 ## Development
 
-```bash
-cargo test -p flux-core
-```
-
-Screenshots on the PC, without a console or emulator:
-
-```bash
-python3 tools/fake_library.py preview/out/library
-```
-
-```bash
-cargo run -p flux-preview --release -- preview/out/library preview/out/shots
-```
-
-In Xenia (the copy in `tools/`, on a hidden display). Put the `.xex` in a
-folder with a `Library` beside it; the numbers are seconds, and
-`@6:Down,a` presses keys:
-
-```bash
-tools/run-xenia.sh preview/out/xenia-title/default.xex preview/out/xenia-run @6:Down,a 12 -- --readback_resolve=full
-```
-
-`--readback_resolve=full` lets the program see what the graphics chip drew.
-Without it every frame looks lost and is drawn four times.
-
-Xenia on Linux cannot start a game whose path has folders in it, because it
-keeps the backslashes, so launching has to be checked on a console.
-
-`tools/gen_assets.py` rebuilds the fonts and icons in `core/assets/`.
+See [BUILDING.md](BUILDING.md).

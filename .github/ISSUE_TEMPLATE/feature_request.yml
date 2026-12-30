@@ -1,0 +1,46 @@
+name: Feature request
+description: Suggest something Flux should do, or do better
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Flux aims, in order, to look beautiful, to do everything a dashboard should, and to be light enough not to heat the console. Ideas that fit those are most welcome.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do?
+      description: The problem or the wish, before the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could it work?
+      description: Buttons, screens, settings. A sketch or a screenshot of how another dashboard does it helps.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What do you do now instead?
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part?
+      options:
+        - Themes and looks
+        - Game list and details page
+        - Marketplace and downloads
+        - Title updates
+        - Trainers
+        - Homebrew and emulators
+        - File manager or FTP
+        - Setup
+        - Updating Flux
+        - Something else
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Can you help?
+      options:
+        - label: I could try a build of it on my console
+        - label: I could write it

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or help
+    url: https://github.com/georgewoodall82/flux-dash/discussions
+    about: Ask how something works. Issues are for bugs and ideas.
+  - name: Security problem
+    url: https://github.com/georgewoodall82/flux-dash/security/advisories/new
+    about: Report it privately, not as an issue.

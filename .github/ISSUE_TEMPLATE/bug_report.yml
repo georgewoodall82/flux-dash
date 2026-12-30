@@ -1,0 +1,73 @@
+name: Bug report
+description: Something does not work, looks wrong or crashes
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. The more of this you can fill in, the sooner it can be fixed.
+        **Do not post games, covers, title updates, trainers or passwords.** If you attach `flux.ini`, take out `ftp_password` and `update_token`.
+  - type: input
+    id: version
+    attributes:
+      label: Flux version
+      description: Settings, Flux updates shows it. Or the release you downloaded.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where does it happen?
+      options:
+        - Starting up or the splash screen
+        - Home screen or game list
+        - Game details page
+        - Starting a game
+        - Marketplace or downloads
+        - Title updates
+        - Trainers
+        - First-start setup
+        - File manager or FTP
+        - Updating Flux
+        - Looks or speed
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: theme
+    attributes:
+      label: Theme
+      options: [NXE, Coverflow, Blades, Prism, Not sure]
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: And what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      placeholder: |
+        1. Open ...
+        2. Press ...
+        3. See ...
+  - type: textarea
+    id: console
+    attributes:
+      label: Your console
+      description: Motherboard (Phat, Slim, Corona, Winchester), how it is hacked (RGH 1.2, RGH3, JTAG), kernel version (Settings, System Information), where Flux lives (hard drive or USB), and what starts it (Aurora, DashLaunch default, XeXMenu).
+      placeholder: "Corona 16 MB, RGH3, kernel 17559, Flux on Hdd1, started from Aurora"
+  - type: textarea
+    id: log
+    attributes:
+      label: boot.log
+      description: "`boot.log` beside `flux.xex` says what each step did, and `boot-previous.log` is the start before. After a crash, `boot-previous.log` is the one. Paste the end of it, or drag the file in."
+      render: text
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Photos of the screen are welcome.
