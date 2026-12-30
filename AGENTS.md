@@ -597,13 +597,13 @@ the CPU driver.
 ## Releases and updating itself
 
 - **This repository is public** (`georgewoodall82/flux-dash`). The user made it
-  so with the files in `NOTICE.md`'s first table still in it. The release
-  workflow zips `sounds/` and `icons/` only in a private repository, so a
-  release holds `flux.xex` and its checksum.
+  so with the files in `NOTICE.md`'s first table still in it, and wants every
+  release to have a zip with `sounds/` and `icons/` in it.
 - A release is a `vX.Y.Z` tag. `core/Cargo.toml`'s version and `VERSION` in
   `core/src/upgrade.rs` must both be that version (a test and the workflow check),
   and `CHANGELOG.md` needs a `## [X.Y.Z]` section, which is the release's notes.
-  The workflow builds `flux.xex` and publishes it with `flux.xex.sha256`. See
+  The workflow builds `flux.xex` and publishes it with `flux.xex.sha256` and
+  `flux-vX.Y.Z.zip`. The updater needs the first two as they are, loose. See
   `docs/BUILDING.md`.
 - The updater asks `api.github.com/repos/<owner>/<name>/releases/latest` once, ten
   seconds after the start (not while a window is open or the setup is up), and

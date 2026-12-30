@@ -56,16 +56,16 @@ jobs:
             echo
             echo "## Install"
             echo
-            echo "Copy **flux.xex** to the console (for example \`Hdd1:\\Homebrew\\Flux\\\`) and start it."
+            echo "Download **flux-v$VERSION.zip**, copy the \`Flux\` folder in it to the console (for example to \`Hdd1:\\Homebrew\\\`) and start \`flux.xex\`."
+            echo "The loose \`flux.xex\` is what Flux downloads to update itself."
             echo "Flux itself offers this release to anyone already running it."
             echo
             echo "SHA-256: \`$(cut -d ' ' -f 1 dist/flux.xex.sha256)\`"
           } >> notes.md
 
-      # The sounds and icons are not Flux's, and go in a zip only while the
-      # repository is private (see NOTICE.md).
+      # What a new install needs, in one folder. The sounds and icons are not
+      # Flux's (see NOTICE.md).
       - name: Zip with the sounds and icons
-        if: github.event.repository.private
         run: |
           mkdir -p pack/Flux
           cp dist/flux.xex pack/Flux/

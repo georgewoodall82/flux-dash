@@ -98,7 +98,8 @@ Do not publish the result: see [NOTICE.md](../NOTICE.md).
 ## Releases
 
 A release is a tag. The workflow in `.github/workflows/release.yml` builds
-`flux.xex`, checks it, and publishes it with its SHA-256 and the notes from
+`flux.xex`, checks it, and publishes it with its SHA-256, a zip for new
+installs (`flux.xex` with `sounds/` and `icons/`) and the notes from
 `CHANGELOG.md`.
 
 1. Raise the version in **both** `core/Cargo.toml` and `VERSION` in
@@ -113,8 +114,9 @@ A release is a tag. The workflow in `.github/workflows/release.yml` builds
    ```
 
 Each running Flux finds the new release at its next start and offers it. An
-update replaces only `flux.xex`, so keep `flux.xex` as the one file a release
-needs.
+update fetches the loose `flux.xex` and its SHA-256 and replaces only that
+file, so a release must have both, and nothing outside `flux.xex` may be needed
+by a new version.
 
 ## The toolchain fork
 

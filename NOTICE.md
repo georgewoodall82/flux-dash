@@ -14,8 +14,7 @@ Flux builds and looks as it should. Nobody here can license them to you.
 | `icons/` | Card pictures from a FreeStyle Dash 3 skin. Flux draws plain icons of its own without them. |
 | `sounds/` | The NXE dashboard's sounds, FreeStyle Dash 3's `btn_focus` and `coverflow`, and the Blades dashboard's in `sounds/blades`. Flux is silent without them. |
 
-A release holds `flux.xex` alone: the release workflow zips `icons/` and
-`sounds/` with it only in a private repository.
+Each release has a zip that holds `icons/` and `sounds/` beside `flux.xex`.
 
 ## Made from other people's data
 
