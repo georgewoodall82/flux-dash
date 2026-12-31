@@ -39,6 +39,11 @@ impl CardArt {
         Self { pictures }
     }
 
+    /// Whether none of them was there to read.
+    pub fn is_empty(&self) -> bool {
+        self.pictures.is_empty()
+    }
+
     pub fn get(&self, name: &str) -> Option<Picture> {
         self.pictures.get(name).copied()
     }

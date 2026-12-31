@@ -217,6 +217,12 @@ fn main() {
     let setup = std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "setup");
     // Settings to start with, such as `boxes=flat`.
     let mut settings = if setup { String::new() } else { "setup=1\n".to_string() };
+    // The made-up library has no sounds or icons, and a window saying so would
+    // take the presses meant for what is behind it.
+    let missing = std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "missing");
+    if !missing {
+        settings.push_str("warn_missing=0\n");
+    }
     // The scenarios' button presses are for the NXE unless a theme is named.
     settings.push_str("theme=nxe\n");
     settings.push_str(&std::env::var("FLUX_PREVIEW_INI").unwrap_or_default());
@@ -249,6 +255,17 @@ fn main() {
             shown.tasks = [Kind::Dashboard, Kind::Partition, Kind::Emulator, Kind::Indie].into_iter().zip(states).map(|(kind, state)| Task { kind, state }).collect();
             preview.shot(name);
         }
+        return;
+    }
+
+    // `FLUX_PREVIEW_ONLY=missing` pictures what is said where there are no
+    // sounds or icons.
+    if missing {
+        preview.settle();
+        preview.shot("missing");
+        // "Don't warn me again", which stops it for good.
+        preview.press(&[pad::DOWN, pad::A]);
+        preview.shot("missing-dismissed");
         return;
     }
 

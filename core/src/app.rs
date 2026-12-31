@@ -114,6 +114,8 @@ pub enum MenuKind {
     Ftp,
     File(PathBuf),
     Confirm { question: String, action: Box<Action> },
+    /// Says that the folders of sounds and icons are not all beside Flux.
+    Missing,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -175,6 +177,8 @@ pub enum Action {
     /// Says no to the version on offer.
     SkipUpdate,
     ToggleUpdateCheck,
+    /// Says no more about missing sounds and icons.
+    HideMissing,
     DeleteTrainer(usize),
     /// The answer to whether to play with the trainer.
     StartWithTrainer(bool),
@@ -399,6 +403,11 @@ pub struct Model {
     pub on_usb: bool,
     pub updates: Option<TitleUpdates>,
     pub trainers: Trainers,
+    /// Whether no sound, or no picture for a card, was beside Flux.
+    no_sounds: bool,
+    no_icons: bool,
+    /// Whether that is still to be said.
+    warn_missing: bool,
     pub upgrade: update_menus::Upgrade,
     /// Where the FTP server can be reached, while it runs.
     pub ftp_at: Option<String>,
@@ -594,11 +603,29 @@ impl Model {
                     _ => None,
                 })
                 .unwrap_or_default(),
+            MenuKind::Missing => self.missing_items(),
             MenuKind::Confirm { action, .. } => vec![
                 item(Icon::Refresh, "Cancel", "", Action::Back),
                 item(Icon::Play, "Yes", "", (**action).clone()),
             ],
         }
+    }
+
+    fn missing_items(&self) -> Vec<MenuItem> {
+        let copy = match (self.no_sounds, self.no_icons) {
+            (true, false) => "Copy the sounds folder beside flux.xex",
+            (false, true) => "Copy the icons folder beside flux.xex",
+            _ => "Copy sounds and icons beside flux.xex",
+        };
+        let zip = format!("They are in flux-v{}.zip, at", crate::upgrade::VERSION);
+        let from = format!("github.com/{}/releases", crate::upgrade::REPOSITORY);
+        vec![
+            item(Icon::Folder, copy, "", Action::Nothing),
+            item(Icon::Info, &zip, "", Action::Nothing),
+            item(Icon::Network, &from, "", Action::Nothing),
+            item(Icon::Play, "OK", "", Action::Back),
+            item(Icon::Dot, "Don't warn me again", "", Action::HideMissing),
+        ]
     }
 
     fn update_items(&self) -> Vec<MenuItem> {
@@ -705,6 +732,11 @@ impl Model {
             MenuKind::Hidden => "Hidden games".into(),
             MenuKind::Ftp => "FTP server".into(),
             MenuKind::File(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Folder".into()),
+            MenuKind::Missing => match (self.no_sounds, self.no_icons) {
+                (true, false) => "Sounds are missing".into(),
+                (false, true) => "Icons are missing".into(),
+                _ => "Sounds and icons are missing".into(),
+            },
             MenuKind::Confirm { question, .. } => question.clone(),
         }
     }
@@ -877,6 +909,9 @@ impl<P: Platform> App<P> {
             saving: 0,
             on_usb: platform.on_usb(),
             setup: None,
+            no_sounds: false,
+            no_icons: false,
+            warn_missing: false,
             starts_flux: setup::starts_flux(&platform.console_setup()),
         };
         // Copies of pictures are saved by it as well as downloads.
@@ -902,7 +937,14 @@ impl<P: Platform> App<P> {
         }
         app.read_profile(store);
         app.load_card_art(store);
-        app.platform.load_sounds(sound::load(&home.join("sounds")));
+        let sounds = sound::load(&home.join("sounds"));
+        app.model.no_sounds = sounds.is_empty();
+        app.model.no_icons = app.model.card_art.is_empty();
+        app.model.warn_missing = app.model.config.warn_missing && (app.model.no_sounds || app.model.no_icons);
+        if app.model.warn_missing {
+            app.platform.note(&format!("missing beside flux.xex:{}{}", if app.model.no_sounds { " sounds" } else { "" }, if app.model.no_icons { " icons" } else { "" }));
+        }
+        app.platform.load_sounds(sounds);
         app
     }
 
@@ -2511,6 +2553,11 @@ impl<P: Platform> App<P> {
             Action::InstallUpdate => self.install_update(),
             Action::SkipUpdate => self.skip_update(),
             Action::ToggleUpdateCheck => self.toggle_update_check(),
+            Action::HideMissing => {
+                model.config.warn_missing = false;
+                model.overlays.retain(|o| !matches!(o, Overlay::Menu { kind: MenuKind::Missing, .. }));
+                changed = true;
+            }
             Action::DeleteTrainer(at) => self.delete_trainer(at),
             Action::StartWithTrainer(with) => self.start_with_trainer(with),
             Action::TrainerUpdates => self.trainer_updates(),
@@ -2926,6 +2973,13 @@ impl<P: Platform> App<P> {
             self.platform.note(&line);
         }
         if self.take_answers() | self.take_trainer() {
+            redraw = Redraw::Yes;
+        }
+        // Said once a start, when the first setup is out of the way.
+        if self.model.warn_missing && self.model.overlays.is_empty() && self.model.setup.is_none() {
+            self.model.warn_missing = false;
+            // With "OK" chosen.
+            self.model.overlays.push(Overlay::Menu { kind: MenuKind::Missing, selected: 3 });
             redraw = Redraw::Yes;
         }
         for overlay in &mut self.model.overlays {

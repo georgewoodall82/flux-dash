@@ -259,6 +259,10 @@ The dashboard makes the NXE's sounds as you move about, and Blades those of
 the console's first dashboard. Copy the `sounds` folder beside `flux.xex` (the release zip has it);
 "Sound effects" under Appearance turns them off.
 
+If Flux starts and finds no sounds, or no card pictures, it says which folder to
+copy beside `flux.xex`. "Don't warn me again" stops that (`warn_missing=0` in
+`flux.ini`).
+
 ## Your avatar
 
 The avatar of the signed-in profile and its idle animation are loaded through

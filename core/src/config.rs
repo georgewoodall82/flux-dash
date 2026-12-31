@@ -143,6 +143,8 @@ pub struct Config {
     pub boxes: BoxStyle,
     /// Samples of each pixel on the console, which smooth edges: 1, 2 or 4.
     pub smoothing: u8,
+    /// Whether to say at the start that the sounds or icons are missing.
+    pub warn_missing: bool,
     /// Sounds as the controller moves about.
     pub sounds: bool,
     /// Fetch missing covers from the internet.
@@ -211,6 +213,7 @@ impl Default for Config {
             prism_list: GameList::Posters,
             boxes: BoxStyle::Solid,
             smoothing: 1,
+            warn_missing: true,
             sounds: true,
             download_covers: true,
             theme: ThemeKind::Prism,
@@ -304,6 +307,7 @@ impl Config {
                 "old_default" => config.old_default = value.to_string(),
                 "emulator_pending" => config.emulator_pending = value == "1",
                 "update_check" => config.update_check = value != "0",
+                "warn_missing" => config.warn_missing = value != "0",
                 "update_skip" => config.update_skip = value.to_string(),
                 "ftp_password" if !value.is_empty() => config.ftp_password = value.to_string(),
                 "ftp_port" => config.ftp_port = value.parse().unwrap_or(ftp::PORT),
@@ -352,6 +356,7 @@ impl Config {
         }
         line("ftp", if self.ftp { "1" } else { "0" });
         line("update_check", if self.update_check { "1" } else { "0" });
+        line("warn_missing", if self.warn_missing { "1" } else { "0" });
         if !self.update_skip.is_empty() {
             line("update_skip", &self.update_skip);
         }
@@ -565,7 +570,7 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        let mut config = Config { theme: ThemeKind::Coverflow, nxe_list: GameList::Nxe, smoothing: 2, accent: 3, rest_after: 0, ..Config::default() };
+        let mut config = Config { theme: ThemeKind::Coverflow, nxe_list: GameList::Nxe, smoothing: 2, warn_missing: false, accent: 3, rest_after: 0, ..Config::default() };
         config.scan.push(r"\Device\Mass0\My Games".into());
         config.toggle_favourite(r"\Device\Mass0\Games\A = B\default.xex");
         config.played("x");
