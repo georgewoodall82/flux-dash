@@ -14,6 +14,7 @@ mod scaler_data;
 mod sender;
 mod trainer;
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use flux_core::config::Config;
@@ -141,13 +142,26 @@ fn start_screen(display: &mut Display) {
     }
 }
 
+/// Has frames drawn at 720p again from the next start: for a console that
+/// could not draw them at the output's own size.
+fn give_up_full_resolution(log: &mut BootLog) {
+    let home = Path::new(console::HOME);
+    let mut config = Config::load(home);
+    config.full_resolution = false;
+    let saved = config.save(home).is_ok();
+    log.line(&format!("1080p turned off for the next start: {}", if saved { "saved" } else { "could not be saved" }));
+}
+
 /// Waits for the GPU to finish the first frame. A GPU that never does would
 /// leave the dashboard waiting on it for ever.
-fn check_first_frame(display: &mut Display, log: &mut BootLog) {
+fn check_first_frame(display: &mut Display, log: &mut BootLog, full: bool) {
     let sent = Instant::now();
     while !display.ring().pipeline_drained() {
         if sent.elapsed() > FIRST_FRAME_LIMIT {
             log.line("the GPU never finished the first frame; leaving");
+            if full {
+                give_up_full_resolution(log);
+            }
             // Dropping the display would wait for the GPU as well.
             xbox360::title::return_to_dashboard();
         }
@@ -219,14 +233,17 @@ fn dashboard() -> Result<Leave, String> {
     before.extend(register_lines("before"));
     log_all(&mut log, &before);
     let (width, height) = output_size();
-    let scaler = scaler_data::for_output(width, height);
+    // Read ahead of the rest of the settings: it sizes the frames.
+    let full = Config::load(Path::new(console::HOME)).full_resolution && (width, height) == (1920, 1080);
+    let scaler = scaler_data::for_output(width, height, full);
     log.line(&format!("opening the display for {width}x{height}, scaler {}", if scaler.is_some() { "ready" } else { "not known" }));
     let mut display = Display::new(scaler).map_err(|e| format!("display: {e}"))?;
     let size = display.size();
     log.line(&format!("display open, {}x{}", size.width, size.height));
     start_screen(&mut display);
     let mut gpu = Gpu::new().map_err(|e| format!("GPU: {e}"))?;
-    let platform = Console::new();
+    let mut platform = Console::new();
+    platform.full_resolution = size.height > 720;
     let mut splash = Splash::new(Config::load(&platform.home_dir()).accent);
     let mut list = DrawList::new();
 
@@ -235,7 +252,7 @@ fn dashboard() -> Result<Leave, String> {
     splash.draw(&mut list, size.width, size.height, 0.0, 0.0);
     gpu.render(&mut display, &list).map_err(|e| format!("frame: {e}"))?;
     log.line("first frame sent to the GPU");
-    check_first_frame(&mut display, &mut log);
+    check_first_frame(&mut display, &mut log, full);
     let mut after = screen_lines("after").to_vec();
     after.extend(register_lines("after"));
     if let Some(took) = display.takeover() {
@@ -247,7 +264,7 @@ fn dashboard() -> Result<Leave, String> {
     // Twice if need be: an emulator may skip the first draw of a new kind.
     let split = quad_split(&mut display, &mut gpu, &mut log).or_else(|| quad_split(&mut display, &mut gpu, &mut log));
     gpu.set_quads(split);
-    display.set_system_scalers(scaler_data::for_menus(width, height));
+    display.set_system_scalers(scaler_data::for_menus(width, height, full));
 
     // From here the frames go out from another core: the splash's, while this
     // one reads all that the dashboard needs.

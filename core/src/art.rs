@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Instant, UNIX_EPOCH};
 use std::num::NonZeroU32;
 
+use crate::covers;
 use crate::theme::WRAP_SPINE;
 use xbox360_draw::draw::{Rgba8, TextureId};
 use xbox360_draw::dxt::Dxt1;
@@ -59,12 +60,20 @@ pub struct Picture {
     pub tint: [u8; 3],
     /// The share of its height that a cover's banner takes at the top, or 0.
     pub banner: f32,
+    /// What its front looks like, to know another picture of the same.
+    look: Option<covers::Look>,
 }
 
 impl Picture {
     /// A picture drawn from the one texture at any size.
     pub fn new(texture: TextureId, width: f32, height: f32) -> Self {
-        Self { texture, width, height, smaller: [None; 2], tint: NO_TINT, banner: 0.0 }
+        Self { texture, width, height, smaller: [None; 2], tint: NO_TINT, banner: 0.0, look: None }
+    }
+
+    /// Whether the fronts of this picture and of `other` are to all appearance
+    /// the same.
+    pub fn same_printing(&self, other: &Self) -> bool {
+        matches!((&self.look, &other.look), (Some(mine), Some(theirs)) if covers::same_printing(mine, theirs))
     }
 
     /// The texture to draw when the whole picture would cover `width` by
@@ -119,6 +128,7 @@ struct Levels {
     smaller: Vec<Pixels>,
     tint: [u8; 3],
     banner: f32,
+    look: Option<covers::Look>,
 }
 
 /// What a picture with no colour to speak of gives.
@@ -156,6 +166,25 @@ fn tint(pixels: &Pixels) -> [u8; 3] {
             [channel(c >> 11, 31), channel((c >> 5) & 63, 63), channel(c & 31, 31)]
         })),
     }
+}
+
+/// What the front of a picture looks like, from a copy of it that is `width`
+/// by `height` before its padding.
+fn look(pixels: &Pixels, width: u32, height: u32) -> Option<covers::Look> {
+    let decoded;
+    let image = match pixels {
+        Pixels::Plain(image) => image,
+        Pixels::Packed(picture) => {
+            decoded = picture.decode();
+            &decoded
+        }
+    };
+    let across = image.width().get() as usize;
+    let (width, height) = ((width.min(image.width().get())) as usize, height.min(image.height().get()) as usize);
+    covers::look_of(width, height, |x, y| {
+        let pixel = image.pixels()[y * across + x];
+        [pixel.red(), pixel.green(), pixel.blue()]
+    })
 }
 
 enum Entry {
@@ -344,12 +373,12 @@ fn levels(image: Image) -> Levels {
         let (half, quarter) = (padded(half), padded(quarter));
         if let (Some(full), Some(half), Some(quarter)) = (Dxt1::compress(&image), Dxt1::compress(&half), Dxt1::compress(&quarter)) {
             let (full, half, quarter) = (Pixels::Packed(full), Pixels::Packed(half), Pixels::Packed(quarter));
-            return Levels { width, height, banner, tint: tint(&quarter), full: Some(full), smaller: vec![half, quarter] };
+            return Levels { width, height, banner, look: look(&half, width / 2, height / 2), tint: tint(&quarter), full: Some(full), smaller: vec![half, quarter] };
         }
         smaller = vec![Pixels::Plain(half), Pixels::Plain(quarter)];
     }
     let full = Pixels::Plain(image);
-    Levels { width, height, banner, tint: tint(smaller.last().unwrap_or(&full)), full: Some(full), smaller }
+    Levels { width, height, banner, look: smaller.first().map_or_else(|| look(&full, width, height), |half| look(half, width / 2, height / 2)), tint: tint(smaller.last().unwrap_or(&full)), full: Some(full), smaller }
 }
 
 // A saved cover is a header, then the blocks of the half, the quarter and the
@@ -463,7 +492,7 @@ fn read_saved(path: &Path, stamp: (u32, u64), want_full: bool, limit: [u32; 2]) 
     let half = read(copy_size(width, height, 2))?;
     let quarter = read(copy_size(width, height, 4))?;
     let full = if want_full { Some(read((width, height))?) } else { None };
-    Some(Levels { width, height, banner, full, tint: tint(&quarter), smaller: vec![half, quarter] })
+    Some(Levels { width, height, banner, full, look: look(&half, width / 2, height / 2), tint: tint(&quarter), smaller: vec![half, quarter] })
 }
 
 /// Where a picture comes from.
@@ -933,7 +962,7 @@ impl Art {
             // Forgotten while it was being loaded.
             _ => return false,
         }
-        let Some(Levels { width, height, full, smaller, tint, banner }) = levels else {
+        let Some(Levels { width, height, full, smaller, tint, banner, look }) = levels else {
             self.entries.insert(key, Entry::Missing);
             return false;
         };
@@ -951,7 +980,7 @@ impl Art {
             None => half.map(|texture| (texture, [None, quarter])),
         };
         let entry = match picture {
-            Some((texture, smaller)) => Entry::Ready { picture: Picture { texture, width: width as f32, height: height as f32, smaller, tint, banner }, used: self.frame, full: whole, asked: false, stale: false },
+            Some((texture, smaller)) => Entry::Ready { picture: Picture { texture, width: width as f32, height: height as f32, smaller, tint, banner, look }, used: self.frame, full: whole, asked: false, stale: false },
             None => Entry::Missing,
         };
         self.entries.insert(key, entry);

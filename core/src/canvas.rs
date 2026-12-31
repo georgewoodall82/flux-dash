@@ -284,6 +284,8 @@ pub struct Canvas<'a> {
     pub text_scale: f32,
     mirror: Option<Mirror>,
     pub clip: Option<ClipRect>,
+    /// Set while what is drawn has been placed to the pixel already.
+    placed: bool,
     /// Logical to screen pixels: scale and offset.
     scale: f32,
     origin: [f32; 2],
@@ -314,6 +316,7 @@ impl<'a> Canvas<'a> {
             text_scale: 1.0,
             mirror: None,
             clip: None,
+            placed: false,
             scale: 1.0,
             origin: [0.0, 0.0],
             vertices: Vec::new(),
@@ -331,6 +334,47 @@ impl<'a> Canvas<'a> {
     /// Screen pixels to a logical one.
     pub fn scale(&self) -> f32 {
         self.scale
+    }
+
+    /// A pixel of the screen, in logical units.
+    fn pixel(&self) -> f32 {
+        1.0 / self.scale.max(0.001)
+    }
+
+    /// Flat pieces to a quarter turn of a corner of `radius`, enough for it to
+    /// look round at the size it has on the screen.
+    fn steps(&self, radius: f32) -> usize {
+        (((radius * self.scale).max(0.0).sqrt() * 1.4).ceil() as usize).clamp(3, 20)
+    }
+
+    /// Whether edges are moved onto whole pixels: where the screen is not the
+    /// logical size, for what lies flat on it.
+    fn snaps(&self) -> bool {
+        self.scale != 1.0 && !self.placed && self.still() && self.mirror.is_none()
+    }
+
+    /// `rect` with its edges between pixels, as one half way across a pixel is
+    /// drawn as two faint rows.
+    fn snapped(&self, rect: Rect) -> Rect {
+        if !self.snaps() {
+            return rect;
+        }
+        let edges = |from: f32, length: f32, origin: f32| {
+            let start = (origin + from * self.scale).round();
+            let end = (origin + (from + length) * self.scale).round();
+            // What is there at all keeps a pixel.
+            let end = if length > 0.0 { end.max(start + 1.0) } else { end };
+            ((start - origin) / self.scale, (end - start) / self.scale)
+        };
+        let ((x, w), (y, h)) = (edges(rect.x, rect.w, self.origin[0]), edges(rect.y, rect.h, self.origin[1]));
+        Rect::new(x, y, w, h)
+    }
+
+    /// Where to cut a shape that a feather goes round, and by how much its
+    /// corners shrink: half a pixel in, so that the fade lies across its edge.
+    fn under_feather(&self, rect: Rect) -> (Rect, f32) {
+        let half = if self.snaps() { self.pixel() / 2.0 } else { 0.0 };
+        (rect.inset(half), half)
     }
 
     fn vertex(&mut self, x: f32, y: f32, u: f32, v: f32, color: Color) -> u32 {
@@ -445,12 +489,13 @@ impl<'a> Canvas<'a> {
         }
         let base = self.vertices.len() as u32;
         let columns = if self.card.is_some() || self.warp.is_some() { columns.max(((rect.w / 16.0) as usize).clamp(1, CARD_STRIPS)) } else { columns };
+        let at = self.snapped(rect);
         for i in 0..=columns {
             let t = i as f32 / columns as f32;
-            let x = rect.x + rect.w * t;
+            let (x, asked) = (at.x + at.w * t, rect.x + rect.w * t);
             let u = uv[0] + (uv[2] - uv[0]) * t;
-            self.vertex(x, rect.y, u, uv[1], color(x, rect.y));
-            self.vertex(x, rect.bottom(), u, uv[3], color(x, rect.bottom()));
+            self.vertex(x, at.y, u, uv[1], color(asked, rect.y));
+            self.vertex(x, at.bottom(), u, uv[3], color(asked, rect.bottom()));
         }
         for i in 0..columns as u32 {
             let a = base + i * 2;
@@ -550,7 +595,8 @@ impl<'a> Canvas<'a> {
     /// A rounded rectangle shaded from top to bottom through `stops`, each a
     /// height from 0 to 1 and its color, in order and covering both ends.
     pub fn bands(&mut self, rect: Rect, radius: f32, stops: &[(f32, Color)]) {
-        const CORNER_STEPS: usize = 4;
+        let rect = self.snapped(rect);
+        let corner_steps = self.steps(radius);
         let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
         let color_at = |t: f32| {
             let after = stops.iter().position(|&(at, _)| at >= t).unwrap_or(stops.len() - 1);
@@ -558,8 +604,8 @@ impl<'a> Canvas<'a> {
             a.1.mix(b.1, ((t - a.0) / (b.0 - a.0).max(0.0001)).clamp(0.0, 1.0))
         };
         let mut heights: Vec<f32> = stops.iter().map(|&(t, _)| rect.y + rect.h * t).collect();
-        for step in 0..=CORNER_STEPS {
-            let offset = radius * step as f32 / CORNER_STEPS as f32;
+        for step in 0..=corner_steps {
+            let offset = radius * step as f32 / corner_steps as f32;
             heights.push(rect.y + offset);
             heights.push(rect.bottom() - offset);
         }
@@ -581,7 +627,8 @@ impl<'a> Canvas<'a> {
     pub fn icon_in(&mut self, icon: Icon, rect: Rect, top: Color, bottom: Color, flipped: bool) {
         let [u0, v0, u1, v1] = self.assets.icon_uv(icon);
         let uv = if flipped { [u0, v1, u1, v0] } else { [u0, v0, u1, v1] };
-        self.image_part(rect, self.assets.icon_texture, uv, top, bottom);
+        let texture = self.assets.icons(rect.w.max(rect.h) * self.scale);
+        self.image_part(rect, texture, uv, top, bottom);
     }
 
     pub fn rect(&mut self, rect: Rect, color: Color) {
@@ -602,10 +649,6 @@ impl<'a> Canvas<'a> {
 
     /// The outline of a rounded rectangle with the outward normal of each
     /// point, clockwise from the top left corner.
-    fn outline(rect: Rect, radius: f32) -> Vec<([f32; 2], [f32; 2])> {
-        Self::outline_in(rect, radius, ((radius / 3.0) as usize).clamp(2, 10))
-    }
-
     fn outline_in(rect: Rect, radius: f32, steps: usize) -> Vec<([f32; 2], [f32; 2])> {
         Self::outline_corners(rect, [radius; 4], steps)
     }
@@ -636,8 +679,9 @@ impl<'a> Canvas<'a> {
     /// Fills the outline and fades it to nothing over `fringe` pixels
     /// outward.
     fn fill_outline(&mut self, rect: Rect, radius: f32, fringe: f32, color: impl Fn(f32, f32) -> Color) {
+        let rect = self.snapped(rect);
         let inset = fringe.min(1.0) / 2.0;
-        let points = Self::outline(rect.inset(inset), radius - inset);
+        let points = Self::outline_in(rect.inset(inset), radius - inset, self.steps(radius));
         let count = points.len() as u32;
         let center = self.vertex(rect.cx(), rect.cy(), 0.0, 0.0, color(rect.cx(), rect.cy()));
         let inner = center + 1;
@@ -659,12 +703,12 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn round_rect(&mut self, rect: Rect, radius: f32, color: Color) {
-        self.fill_outline(rect, radius, 1.0, |_, _| color);
+        self.fill_outline(rect, radius, self.pixel(), |_, _| color);
     }
 
     pub fn round_gradient(&mut self, rect: Rect, radius: f32, top: Color, bottom: Color) {
         let height = rect.h.max(1.0);
-        self.fill_outline(rect, radius, 1.0, |_, y| top.mix(bottom, ((y - rect.y) / height).clamp(0.0, 1.0)));
+        self.fill_outline(rect, radius, self.pixel(), |_, y| top.mix(bottom, ((y - rect.y) / height).clamp(0.0, 1.0)));
     }
 
     /// A rounded rectangle shaded from top to bottom, its edge smooth at any
@@ -676,10 +720,13 @@ impl<'a> Canvas<'a> {
     /// `smooth_round` with a radius for each corner, clockwise from the top
     /// left one.
     pub fn smooth_corners(&mut self, rect: Rect, radii: [f32; 4], top: Color, bottom: Color) {
+        let rect = self.snapped(rect);
         let height = rect.h.max(1.0);
         let color = |y: f32| top.mix(bottom, ((y - rect.y) / height).clamp(0.0, 1.0));
         let center = self.vertex(rect.cx(), rect.cy(), 0.0, 0.0, color(rect.cy()));
-        let points = Self::outline_corners(rect, radii, 4);
+        let steps = self.steps(radii.into_iter().fold(0.0, f32::max));
+        let (inner, half) = self.under_feather(rect);
+        let points = Self::outline_corners(inner, radii.map(|radius| radius - half), steps);
         let around: Vec<u32> = points.iter().map(|&([x, y], _)| self.vertex(x, y, 0.0, 0.0, color(y))).collect();
         for i in 0..around.len() {
             self.triangles.push([center, around[i], around[(i + 1) % around.len()]]);
@@ -698,16 +745,24 @@ impl<'a> Canvas<'a> {
 
     /// The border of a rounded rectangle, `width` pixels wide.
     pub fn round_frame(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
-        let steps = ((radius / 3.0) as usize).clamp(2, 10);
+        // How far the fade goes outside and inside each edge: on whole pixels
+        // it lies across the edge, so that the line is as sharp as it can be.
+        let (rect, width, out, within) = if self.snaps() {
+            let width = (width * self.scale).round().max(1.0) / self.scale;
+            (self.snapped(rect), width, self.pixel() / 2.0, self.pixel() / 2.0)
+        } else {
+            (rect, width, 0.6, 0.0)
+        };
+        let steps = self.steps(radius);
         let outer = Self::outline_in(rect, radius, steps);
         let inner = Self::outline_in(rect.inset(width), (radius - width).max(0.0), steps);
         let count = outer.len() as u32;
         let base = self.vertices.len() as u32;
         for ((o, n), (i, _)) in outer.iter().zip(&inner) {
-            self.vertex(o[0] + n[0] * 0.6, o[1] + n[1] * 0.6, 0.0, 0.0, color.alpha(0.0));
-            self.vertex(o[0], o[1], 0.0, 0.0, color);
-            self.vertex(i[0], i[1], 0.0, 0.0, color);
-            self.vertex(i[0] - n[0] * 0.6, i[1] - n[1] * 0.6, 0.0, 0.0, color.alpha(0.0));
+            let at = |p: &[f32; 2], by: f32| [p[0] + n[0] * by, p[1] + n[1] * by];
+            for ([x, y], colour) in [(at(o, out), color.alpha(0.0)), (at(o, -within), color), (at(i, within), color), (at(i, -out), color.alpha(0.0))] {
+                self.vertex(x, y, 0.0, 0.0, colour);
+            }
         }
         for i in 0..count {
             let (a, b) = (base + i * 4, base + ((i + 1) % count) * 4);
@@ -787,11 +842,12 @@ impl<'a> Canvas<'a> {
         let n = points.len() as f32;
         let center = points.iter().fold([0.0, 0.0], |c, p| [c[0] + p[0] / n, c[1] + p[1] / n]);
         let c = self.vertex(center[0], center[1], 0.0, 0.0, color);
+        let fade = self.pixel();
         for p in points {
             let (dx, dy) = (p[0] - center[0], p[1] - center[1]);
             let length = (dx * dx + dy * dy).sqrt().max(0.001);
             self.vertex(p[0], p[1], 0.0, 0.0, color);
-            self.vertex(p[0] + dx / length, p[1] + dy / length, 0.0, 0.0, color.alpha(0.0));
+            self.vertex(p[0] + dx / length * fade, p[1] + dy / length * fade, 0.0, 0.0, color.alpha(0.0));
         }
         let count = points.len() as u32;
         for i in 0..count {
@@ -806,10 +862,14 @@ impl<'a> Canvas<'a> {
     /// The part `uv` of `texture` (left, top, right, bottom) over `rect` with
     /// its corners rounded off and its edge smooth.
     pub fn rounded_image(&mut self, rect: Rect, radius: f32, texture: TextureId, uv: [f32; 4], tint: Color) {
+        let rect = self.snapped(rect);
         let at = |x: f32, y: f32| [uv[0] + (uv[2] - uv[0]) * (x - rect.x) / rect.w, uv[1] + (uv[3] - uv[1]) * (y - rect.y) / rect.h];
         let [u, v] = at(rect.cx(), rect.cy());
         let center = self.vertex(rect.cx(), rect.cy(), u, v, tint);
-        let around: Vec<u32> = Self::outline_corners(rect, [radius; 4], 5)
+        let steps = self.steps(radius);
+        // MSAA needs no feather, and so nothing cut off for one.
+        let (inner, half) = if self.smoothed { (rect, 0.0) } else { self.under_feather(rect) };
+        let around: Vec<u32> = Self::outline_corners(inner, [radius - half; 4], steps)
             .iter()
             .map(|&([x, y], _)| {
                 let [u, v] = at(x, y);
@@ -829,14 +889,14 @@ impl<'a> Canvas<'a> {
     /// texture, the part `uv` of it (left, top, right, bottom) is printed on
     /// the disc, turned by `angle`.
     pub fn disc(&mut self, [cx, cy]: [f32; 2], radius: f32, hole: f32, texture: Option<TextureId>, uv: [f32; 4], angle: f32, tint: Color) {
-        const STEPS: usize = 40;
+        let count = (self.steps(radius) * 4).max(40);
         let (uc, vc) = ((uv[0] + uv[2]) / 2.0, (uv[1] + uv[3]) / 2.0);
         let (du, dv) = ((uv[2] - uv[0]) / 2.0, (uv[3] - uv[1]) / 2.0);
         let (turn_sin, turn_cos) = angle.sin_cos();
-        let mut outer = Vec::with_capacity(STEPS);
-        let mut inner = Vec::with_capacity(STEPS);
-        for i in 0..STEPS {
-            let (sin, cos) = (i as f32 / STEPS as f32 * std::f32::consts::TAU).sin_cos();
+        let mut outer = Vec::with_capacity(count);
+        let mut inner = Vec::with_capacity(count);
+        for i in 0..count {
+            let (sin, cos) = (i as f32 / count as f32 * std::f32::consts::TAU).sin_cos();
             // Where on the print this direction is, before it was turned.
             let (px, py) = (cos * turn_cos + sin * turn_sin, sin * turn_cos - cos * turn_sin);
             for (ring, distance) in [(&mut outer, radius), (&mut inner, hole)] {
@@ -844,8 +904,8 @@ impl<'a> Canvas<'a> {
                 ring.push(self.vertex(cx + cos * distance, cy + sin * distance, uc + px * du * part, vc + py * dv * part, tint));
             }
         }
-        for i in 0..STEPS {
-            let j = (i + 1) % STEPS;
+        for i in 0..count {
+            let j = (i + 1) % count;
             self.triangles.push([inner[i], outer[i], outer[j]]);
             self.triangles.push([inner[i], outer[j], inner[j]]);
         }
@@ -885,7 +945,16 @@ impl<'a> Canvas<'a> {
 
     /// A line a pixel wide from `a` to `b`, fading to nothing either side, so
     /// that many of them close together do not ripple.
-    pub fn hairline(&mut self, a: [f32; 2], b: [f32; 2], color: Color) {
+    pub fn hairline(&mut self, mut a: [f32; 2], mut b: [f32; 2], color: Color) {
+        if self.snaps() {
+            for axis in [0, 1] {
+                if a[axis] == b[axis] {
+                    let row = (self.origin[axis] + a[axis] * self.scale).floor() + 0.5;
+                    a[axis] = (row - self.origin[axis]) / self.scale;
+                    b[axis] = a[axis];
+                }
+            }
+        }
         let length = length(b[0] - a[0], b[1] - a[1]).max(0.001);
         let pixel = 1.0 / self.scale.max(0.001);
         let out = [(a[1] - b[1]) / length * pixel, (b[0] - a[0]) / length * pixel];
@@ -901,18 +970,18 @@ impl<'a> Canvas<'a> {
     pub fn icon(&mut self, icon: Icon, cx: f32, cy: f32, size: f32, color: Color) {
         let uv = self.assets.icon_uv(icon);
         self.grid(Rect::centered(cx, cy, size, size), uv, 1, |_, _| color);
-        self.flush(Some(self.assets.icon_texture));
+        self.flush(Some(self.assets.icons(size * self.scale)));
     }
 
     /// A soft round spot of light, `w` by `h`.
     pub fn glow(&mut self, cx: f32, cy: f32, w: f32, h: f32, color: Color) {
         let uv = self.assets.icon_uv(Icon::Glow);
         self.grid(Rect::centered(cx, cy, w, h), uv, 1, |_, _| color);
-        self.flush(Some(self.assets.icon_texture));
+        self.flush(Some(self.assets.icons(w.max(h) * self.scale)));
     }
 
     pub fn measure(&self, face: Face, text: &str) -> f32 {
-        self.assets.measure(face, text) * self.text_scale
+        self.assets.measure(face, text, self.text_scale)
     }
 
     /// Whether what is drawn lies flat on the screen, where lettering is put
@@ -924,24 +993,26 @@ impl<'a> Canvas<'a> {
 
     /// Draws one line with its top at `y` and returns its width.
     pub fn text(&mut self, x: f32, y: f32, face: Face, color: Color, text: &str) -> f32 {
-        let font = self.assets.face(face);
-        let scale = self.assets.scale(face) * self.text_scale;
-        let baseline = y + font.ascent as f32 * scale;
-        let snap = self.still() && scale == 1.0 && self.scale == 1.0;
+        let (font, unit) = self.assets.lettering(face, self.text_scale);
+        let baseline = y + self.assets.face(face).ascent * self.text_scale;
+        // A glyph that is a texel to a pixel, or all but, is put on whole
+        // pixels and drawn exactly so.
+        let exact = self.still() && (unit * self.scale - 1.0).abs() < 0.02;
+        let size = if exact { self.pixel() } else { unit };
         let (atlas_w, atlas_h) = self.assets.font_atlas_size();
         let mut pen = x;
         // Letters have soft edges of their own.
         let soft = std::mem::replace(&mut self.soft, false);
+        let placed = std::mem::replace(&mut self.placed, true);
         for ch in text.chars() {
             let glyph = font.glyph(ch);
             if glyph.w > 0 {
-                let mut left = pen + glyph.xoff as f32 * scale;
-                let mut top = baseline + glyph.yoff as f32 * scale;
-                if snap {
-                    left = (left + 0.5).floor();
-                    top = (top + 0.5).floor();
+                let (mut left, mut top) = (pen + glyph.xoff as f32 * unit, baseline + glyph.yoff as f32 * unit);
+                if exact {
+                    let whole = |at: f32, origin: f32| ((origin + at * self.scale + 0.5).floor() - origin) / self.scale;
+                    (left, top) = (whole(left, self.origin[0]), whole(top, self.origin[1]));
                 }
-                let rect = Rect::new(left, top, glyph.w as f32 * scale, glyph.h as f32 * scale);
+                let rect = Rect::new(left, top, glyph.w as f32 * size, glyph.h as f32 * size);
                 let uv = [
                     glyph.x as f32 / atlas_w,
                     glyph.y as f32 / atlas_h,
@@ -950,9 +1021,10 @@ impl<'a> Canvas<'a> {
                 ];
                 self.grid(rect, uv, 1, |_, _| color);
             }
-            pen += glyph.advance * scale;
+            pen += glyph.advance * unit;
         }
         self.soft = soft;
+        self.placed = placed;
         self.flush(Some(self.assets.font_texture));
         pen - x
     }
@@ -960,11 +1032,11 @@ impl<'a> Canvas<'a> {
     /// One letter with the middle of its shape at (`cx`, `cy`), for a badge
     /// round it: a line of text is centred by its box, which sits a letter low.
     pub fn letter(&mut self, cx: f32, cy: f32, face: Face, color: Color, letter: char) {
-        let font = self.assets.face(face);
-        let scale = self.assets.scale(face) * self.text_scale;
+        let (font, unit) = self.assets.lettering(face, self.text_scale);
         let glyph = font.glyph(letter);
-        let x = cx - (glyph.xoff as f32 + glyph.w as f32 / 2.0) * scale;
-        let y = cy - (font.ascent as f32 + glyph.yoff as f32 + glyph.h as f32 / 2.0) * scale;
+        let ascent = self.assets.face(face).ascent * self.text_scale;
+        let x = cx - (glyph.xoff as f32 + glyph.w as f32 / 2.0) * unit;
+        let y = cy - ascent - (glyph.yoff as f32 + glyph.h as f32 / 2.0) * unit;
         self.text(x, y, face, color, letter.encode_utf8(&mut [0; 4]));
     }
 
@@ -972,9 +1044,9 @@ impl<'a> Canvas<'a> {
     /// Its box has more above the letters than below, so centring that sits
     /// words low.
     pub fn top_for(&self, face: Face, cy: f32) -> f32 {
-        let font = self.assets.face(face);
+        let (font, unit) = self.assets.lettering(face, self.text_scale);
         let capital = font.glyph('H');
-        cy - (font.ascent as f32 + capital.yoff as f32 + capital.h as f32 / 2.0) * self.assets.scale(face) * self.text_scale
+        cy - self.assets.face(face).ascent * self.text_scale - (capital.yoff as f32 + capital.h as f32 / 2.0) * unit
     }
 
     /// One line with the middle of its letters at `cy`, from `x`.

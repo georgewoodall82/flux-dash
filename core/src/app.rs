@@ -138,6 +138,9 @@ pub enum Action {
     ToggleClock,
     ToggleBoxes,
     NextSmoothing,
+    ToggleResolution,
+    /// Starts Flux again, for what is only read as it starts.
+    RestartFlux,
     /// The game list this many on.
     StepGameList(isize),
     ToggleSounds,
@@ -397,6 +400,8 @@ pub struct Model {
     pub saving: usize,
     /// Whether that drive is a USB one.
     pub on_usb: bool,
+    /// [`Config::full_resolution`] as it was when the screen was set up.
+    started_full: bool,
     pub updates: Option<TitleUpdates>,
     pub trainers: Trainers,
     pub upgrade: update_menus::Upgrade,
@@ -523,6 +528,12 @@ impl Model {
                 item(Icon::Person, "Avatar", if self.config.avatar { "On" } else { "Off" }, Action::ToggleAvatar),
                 item(Icon::Grid, "Game boxes", self.config.boxes.name(), Action::ToggleBoxes),
                 item(Icon::Monitor, "Smooth edges", match self.config.smoothing { 1 => "Off", 2 => "2x", _ => "4x" }, Action::NextSmoothing),
+                item(Icon::Monitor, "Draw at 1080p", match (self.config.full_resolution, self.config.full_resolution == self.started_full) {
+                    (true, true) => "On",
+                    (false, true) => "Off",
+                    (true, false) => "On at next start",
+                    (false, false) => "Off at next start",
+                }, Action::ToggleResolution),
                 item(Icon::Rings, "Sound effects", if self.config.sounds { "On" } else { "Off" }, Action::ToggleSounds),
             ],
             MenuKind::Library => {
@@ -845,6 +856,7 @@ impl<P: Platform> App<P> {
         let config = Config::load(&home);
         let info = platform.system_info();
         let clock = platform.local_time();
+        let started_full = config.full_resolution;
         let model = Model {
             config,
             games: Vec::new(),
@@ -876,6 +888,7 @@ impl<P: Platform> App<P> {
             store: Store::new(archive::load_account(&home), Vec::new()),
             saving: 0,
             on_usb: platform.on_usb(),
+            started_full,
             setup: None,
             starts_flux: setup::starts_flux(&platform.console_setup()),
         };
@@ -884,7 +897,8 @@ impl<P: Platform> App<P> {
         crate::launchbox::prepare(platform.worker());
         let remote = Remote::watch(home.clone(), platform.worker());
         let art = Art::new(platform.loaders(), platform.home_dir().join("Cache"));
-        let mut app = Self { smoothed: false, aisle: None, platform, model, assets: Assets::new(store), art, downloads: None, fetch_again: false, tried_theirs: HashSet::new(), watcher: None, drive: None, own_names: HashMap::new(), asking: None, trainer_answer: None, ftp: None, fetching_update: None, archive_update: None, coming_stale: true, landings: Vec::new(), resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false, memory_noted: None, remote, asked_for: None, remote_told: 0.0 };
+        let assets = Assets::new(store, platform.full_resolution());
+        let mut app = Self { smoothed: false, aisle: None, platform, model, assets, art, downloads: None, fetch_again: false, tried_theirs: HashSet::new(), watcher: None, drive: None, own_names: HashMap::new(), asking: None, trainer_answer: None, ftp: None, fetching_update: None, archive_update: None, coming_stale: true, landings: Vec::new(), resume_in: None, changing: None, listed: None, choosing: None, changed_cover: None, changing_since: Instant::now(), deleting_update: false, deleting: None, loading: None, loads_noted: 0, input: Input::default(), card_art_grey: None, avatar_wanted: true, actor: None, poll: 0.0, profile_poll: 0.0, on_market: false, memory_noted: None, remote, asked_for: None, remote_told: 0.0 };
         app.model.trainers.kept = crate::trainers::kept_titles(&home);
         app.model.trainers.runs = app.platform.runs_trainers();
         app.watcher = app.platform.disc_root().and_then(|root| disc::Watcher::start(root, app.platform.worker()));
@@ -2564,6 +2578,22 @@ impl<P: Platform> App<P> {
             Action::NextSmoothing => {
                 model.config.next_smoothing();
                 changed = true;
+            }
+            Action::ToggleResolution => {
+                model.config.full_resolution ^= true;
+                changed = true;
+                if model.config.full_resolution != model.started_full {
+                    let question = format!("Restart Flux now to draw at {}?", if model.config.full_resolution { "1080p" } else { "720p" });
+                    model.overlays.push(Overlay::Menu { kind: MenuKind::Confirm { question, action: Box::new(Action::RestartFlux) }, selected: 0 });
+                }
+            }
+            Action::RestartFlux => {
+                self.save();
+                let own = self.platform.home_dir().join(crate::upgrade::PROGRAM);
+                if let Err(why) = self.platform.launch(&own, LaunchKind::Xex) {
+                    self.platform.note(&format!("could not restart: {why}"));
+                    self.model.show("Restart Flux to use it");
+                }
             }
             Action::ToggleAvatar => {
                 model.config.avatar ^= true;

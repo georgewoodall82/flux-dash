@@ -118,9 +118,28 @@ dashboard can move and delete files in the library, so give it a throwaway copy.
 | `FLUX_PREVIEW_ONLY` | One scenario: `splash`, `page`, `disc`, `download`, `blades`, `prism`, `covers`, `store` or `coming` (games on their way, in the theme and layout of `FLUX_PREVIEW_INI`; `FLUX_PREVIEW_KEYS=down` for lists) |
 | `FLUX_PREVIEW_KEYS` | For `page` and `covers`: buttons that reach a game, such as `right,right` |
 | `FLUX_PREVIEW_UPDATE` | For `page`: also download a title update and use it |
+| `FLUX_PREVIEW_1080P` | Draw at 1080p, as the console does with "Draw at 1080p" on |
 
-The preview has no anti-aliasing and draws at 1080p. The console draws 1280x720
-and scales it up, so judge looks from a Xenia screenshot.
+The preview has no anti-aliasing and draws at 720p, or at 1080p with
+`FLUX_PREVIEW_1080P`. The console draws 720p and scales it up unless "Draw at
+1080p" is on, so judge looks from a Xenia screenshot.
+
+## Sharpness at 1080p
+
+Themes lay out a 1280x720 screen and `Canvas` scales it by 1.5, so anything
+made for 720p comes out soft. What keeps it sharp:
+
+- `core/assets/fonts_hd.bin` holds every glyph 1.5 times as large, and
+  `Canvas::text` puts a texel on each pixel. Text scaled with `Canvas::sized`
+  uses the nearest baked size of its weight (`BETWEEN` in `tools/gen_assets.py`);
+  add one there if a theme takes to a new size.
+- Rectangles, pictures and frames are moved onto whole pixels where they lie
+  flat (`Canvas::snapped`), and their faded edges are one screen pixel wide.
+- Corners are cut into pieces by their size on the screen (`Canvas::steps`).
+- Icons have smaller copies, made at start-up (`Assets::icons`).
+- Prism's selected card is larger than Microsoft's 219x300 picture, so it draws
+  the wrap there instead when the two look the same printing
+  (`covers::same_printing`).
 
 ## Xenia
 
@@ -143,6 +162,9 @@ the CPU driver.
   been wrong on hardware while looking right here.
 - It has no avatar system and no internet, and cannot start a game from a
   folder.
+- It cannot report a 1080p screen. To see "Draw at 1080p" (`full_resolution=1`),
+  have `output_size()` in `console/src/main.rs` answer (1920, 1080) in a
+  throwaway build.
 - Its kernel pool, where all of Rust's memory comes from, gives each allocation
   a page or more. Tens of thousands of small ones hang it ("BaseHeap::Alloc
   failed" in its log), which is why `archive::Title` borrows its words from the

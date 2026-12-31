@@ -165,6 +165,13 @@ Games are shown as **3D** cases or **Flat** fronts, under Settings, Appearance,
 "Smooth edges", under Appearance, is how many samples the console takes of each
 pixel: 4x (the default), 2x or off. It has no effect in Xenia or the preview.
 
+"Draw at 1080p", under Appearance, is for a console set to 1080p: Flux draws
+1920x1080 frames where it otherwise draws 1280x720 and has the console scale
+them up, with letters and icons made for that size, which is sharper and asks
+more of it. It is off unless you turn it on,
+and is read as Flux starts, so it offers to restart (`full_resolution=1` in
+`flux.ini` does the same).
+
 "Game list", under Appearance, picks how a library is laid out, for the theme
 in use. **A** or **Right** goes to the next, **Left** to the one before.
 

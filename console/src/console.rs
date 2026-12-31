@@ -126,7 +126,7 @@ const INDIE_LAUNCHERS: [&str; 2] = [r"\Device\Harddisk0\SystemExtPartition\32000
 /// How long the console may take to end the title for a package's game.
 const PACKAGE_WAIT: Duration = Duration::from_secs(30);
 /// Where the dashboard was started from.
-const HOME: &str = r"game:\";
+pub const HOME: &str = r"game:\";
 
 /// What to do once the dashboard has let go of the screen.
 pub enum Leave {
@@ -266,6 +266,8 @@ fn loader_path(text: &str) -> Result<CString, String> {
 }
 
 pub struct Console {
+    /// Whether frames are 1920x1080.
+    pub full_resolution: bool,
     pub leave: Option<Leave>,
     /// The trainer to start before leaving, its cheats and the buttons for its
     /// menu in the game.
@@ -285,11 +287,15 @@ pub struct Console {
 
 impl Console {
     pub fn new() -> Self {
-        Self { leave: None, trainer: None, watch: false, notes: start_notes(), profile: None, avatars: Avatars::default(), audio: None }
+        Self { full_resolution: false, leave: None, trainer: None, watch: false, notes: start_notes(), profile: None, avatars: Avatars::default(), audio: None }
     }
 }
 
 impl Platform for Console {
+    fn full_resolution(&self) -> bool {
+        self.full_resolution
+    }
+
     fn volumes(&self) -> Vec<Volume> {
         let mut volumes: Vec<Volume> = DRIVES
             .iter()

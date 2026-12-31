@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Works out what a 1280x720 title passes to VdInitializeScalerCommandBuffer
-for each output mode, by running the routine in the console's own dashboard,
+"""Works out what a title passes to VdInitializeScalerCommandBuffer for each
+output mode, with frames of 1280x720 and, on a 1080p output, of 1920x1080, by running the routine in the console's own dashboard,
 and writes it as console/src/scaler_data.rs.
 
 Usage: gen_scaler.py <dash.pe> <dash.s>
@@ -18,6 +18,8 @@ from ppcrun import BASE, Machine, single
 
 SCALER_ROUTINE = BASE + 0x1BEE58
 SOURCE = (1280, 720)
+# Frames as large as a 1080p output, which are shown as they are.
+FULL_SOURCE = (1920, 1080)
 # The size of the picture the console draws its menus into, seen at 1080p.
 MENU_SOURCE = (852, 480)
 # Output width, height, refresh rate, video standard and pixel clock in MHz,
@@ -132,7 +134,9 @@ def main():
         '',
     ]
     names = []
-    for mode, kind, source in ((mode, kind, source) for mode in MODES for kind, source in (('OUTPUT', SOURCE), ('MENU', MENU_SOURCE))):
+    wanted = [(mode, kind, source) for mode in MODES for kind, source in (('OUTPUT', SOURCE), ('MENU', MENU_SOURCE))]
+    wanted += [(mode, 'FULL', FULL_SOURCE) for mode in MODES if mode[:2] == FULL_SOURCE]
+    for mode, kind, source in wanted:
         got = run(image, listing, mode, source)
         check(got, mode, source)
         name = f'{kind}_{mode[0]}X{mode[1]}'
@@ -147,23 +151,29 @@ def main():
             lines.append(f'    {key}: [{words(got[key])}],')
         lines.append('};')
         lines.append('')
-    lines.append('/// The set-up for an output of `width` x `height`, if there is one.')
-    lines.append('pub fn for_output(width: u32, height: u32) -> Option<&\'static Scaler> {')
+    w, h = FULL_SOURCE
+    lines.append('/// The set-up for an output of `width` x `height`, if there is one. With')
+    lines.append('/// `full`, frames are the size of the output where there is a set-up for that.')
+    lines.append('pub fn for_output(width: u32, height: u32, full: bool) -> Option<&\'static Scaler> {')
     lines.append('    match (width, height) {')
-    for (w, h), name in names:
-        lines.append(f'        ({w}, {h}) => Some(&{name}),')
+    lines.append(f'        ({w}, {h}) if full => Some(&FULL_{w}X{h}),')
+    for (width, height), name in names:
+        lines.append(f'        ({width}, {height}) => Some(&{name}),')
     lines.append('        _ => None,')
     lines.append('    }')
     lines.append('}')
     lines.append('')
-    for (w, h), _ in names:
-        lines.append(f'static MENUS_{w}X{h}: [&Scaler; 1] = [&MENU_{w}X{h}];')
+    for (width, height), _ in names:
+        lines.append(f'static MENUS_{width}X{height}: [&Scaler; 1] = [&MENU_{width}X{height}];')
+    lines.append('/// With full frames the system may also draw a picture of the usual size.')
+    lines.append(f'static FULL_MENUS_{w}X{h}: [&Scaler; 2] = [&MENU_{w}X{h}, &OUTPUT_{w}X{h}];')
     lines.append('')
     lines.append('/// The set-ups for the pictures of the console\'s menus on that output.')
-    lines.append('pub fn for_menus(width: u32, height: u32) -> &\'static [&\'static Scaler] {')
+    lines.append('pub fn for_menus(width: u32, height: u32, full: bool) -> &\'static [&\'static Scaler] {')
     lines.append('    match (width, height) {')
-    for (w, h), _ in names:
-        lines.append(f'        ({w}, {h}) => &MENUS_{w}X{h},')
+    lines.append(f'        ({w}, {h}) if full => &FULL_MENUS_{w}X{h},')
+    for (width, height), _ in names:
+        lines.append(f'        ({width}, {height}) => &MENUS_{width}X{height},')
     lines.append('        _ => &[],')
     lines.append('    }')
     lines.append('}')

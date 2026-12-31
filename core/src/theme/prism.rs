@@ -370,6 +370,17 @@ fn picture(canvas: &mut Canvas, art: &mut Art, index: usize, game: &Game, rect: 
         if id >> 16 != 0x5855 {
             front.banner = covers::STORE_BANNER;
         }
+        // A wrap's front has near twice the detail of the store's picture, so
+        // where that would be stretched a wrap that looks the same is drawn.
+        if height > front.height * 1.05
+            && let Some(mut wrap) = art.get(index, game, across, height)
+            && theme::is_wrap(wrap)
+            && wrap.same_printing(&front)
+        {
+            wrap.banner = front.banner;
+            card(canvas, wrap, wrap.sized(across, height), WRAP_SPINE[1], rect, radius);
+            return;
+        }
         card(canvas, front, front.sized(width, height), 0.0, rect, radius);
         return;
     }

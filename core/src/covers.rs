@@ -321,13 +321,20 @@ fn store_front(sources: &Sources, title_id: u32) -> Result<Option<Vec<u8>>, Stri
 fn sketch(bytes: &[u8]) -> Option<Vec<f32>> {
     let image = xbox360_image::decode(bytes).ok()?;
     let (width, height) = (image.width().get() as usize, image.height().get() as usize);
+    let pixels = image.pixels();
+    sketch_of(width, height, |x, y| {
+        let pixel = pixels[y * width + x];
+        [pixel.red(), pixel.green(), pixel.blue()]
+    })
+}
+
+fn sketch_of(width: usize, height: usize, pixel: impl Fn(usize, usize) -> [u8; 3]) -> Option<Vec<f32>> {
     let left = if width > height { (width as f32 * WRAP_SPINE[1]) as usize } else { 0 };
     let top = (height as f32 * STORE_BANNER) as usize;
     let (across, down) = (width - left, height - top);
     if across < CELLS[0] || down < CELLS[1] {
         return None;
     }
-    let pixels = image.pixels();
     let mut cells = Vec::with_capacity(CELLS[0] * CELLS[1] * 3);
     for row in 0..CELLS[1] {
         let rows = top + down * row / CELLS[1]..top + down * (row + 1) / CELLS[1];
@@ -335,8 +342,8 @@ fn sketch(bytes: &[u8]) -> Option<Vec<f32>> {
             let columns = left + across * column / CELLS[0]..left + across * (column + 1) / CELLS[0];
             let mut sum = [0u32; 3];
             for y in rows.clone() {
-                for pixel in &pixels[y * width + columns.start..y * width + columns.end] {
-                    for (total, channel) in sum.iter_mut().zip([pixel.red(), pixel.green(), pixel.blue()]) {
+                for x in columns.clone() {
+                    for (total, channel) in sum.iter_mut().zip(pixel(x, y)) {
                         *total += u32::from(channel);
                     }
                 }
@@ -353,6 +360,25 @@ fn sketch(bytes: &[u8]) -> Option<Vec<f32>> {
     }
     cells.iter_mut().for_each(|cell| *cell /= length);
     Some(cells)
+}
+
+/// A [`sketch`] small enough to be kept with a picture that is loaded.
+pub(crate) type Look = [i8; CELLS[0] * CELLS[1] * 3];
+
+/// The [`Look`] of a picture `width` by `height`, its pixels given.
+pub(crate) fn look_of(width: usize, height: usize, pixel: impl Fn(usize, usize) -> [u8; 3]) -> Option<Look> {
+    let cells = sketch_of(width, height, pixel)?;
+    // Few are past a fifth, so this spends the byte on the small ones.
+    Some(std::array::from_fn(|at| (cells[at] * 600.0).round() as i8))
+}
+
+/// As [`ALIKE`], for two that can be swapped without it being seen: the same
+/// printing, with no sticker or rating box of another country's.
+const SAME_PRINTING: f32 = 0.85;
+
+pub(crate) fn same_printing(a: &Look, b: &Look) -> bool {
+    let product = |a: &Look, b: &Look| a.iter().zip(b).map(|(&a, &b)| i32::from(a) * i32::from(b)).sum::<i32>() as f32;
+    product(a, b) >= SAME_PRINTING * (product(a, a) * product(b, b)).sqrt()
 }
 
 fn alike(a: &[f32], b: &[f32]) -> bool {

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Bake the fonts and icons the dashboard embeds.
 
-Writes core/assets/fonts.bin and core/assets/icons.bin. Both hold 8-bit
+Writes core/assets/fonts.bin, core/assets/fonts_hd.bin (the same glyphs for a
+1080p screen) and core/assets/icons.bin. Both hold 8-bit
 coverage; the dashboard expands it to premultiplied white textures and tints
 it with vertex colors. Needs Pillow and the Open Sans fonts.
 
-Format of fonts.bin (little endian):
+Format of the font files (little endian):
     "FNT1", u16 atlas width, u16 atlas height, u16 face count
-    per face: u8 weight, u8 pixel size, i16 ascent, i16 line height, u16 glyphs
+    per face: u8 weight, u8 logical size, i16 ascent, i16 line height, u16 glyphs
         per glyph: u32 codepoint, u16 x, u16 y, u8 w, u8 h, i8 xoff, i8 yoff,
                    u16 advance in 1/64 pixel
     atlas width * height coverage bytes
@@ -31,22 +32,26 @@ LIGHT, REGULAR, SEMIBOLD, BOLD = 0, 1, 2, 3
 WEIGHT_FILES = {LIGHT: "OpenSans-Light.ttf", REGULAR: "OpenSans-Regular.ttf", SEMIBOLD: "OpenSans-Semibold.ttf", BOLD: "OpenSans-Bold.ttf"}
 FACES = [(LIGHT, 30), (LIGHT, 56), (REGULAR, 17), (REGULAR, 22), (SEMIBOLD, 17), (SEMIBOLD, 26), (SEMIBOLD, 44), (BOLD, 60)]
 CHARS = [chr(c) for c in range(32, 127)] + [chr(c) for c in range(160, 256)] + list("–—‘’“”•…€™")
-ATLAS_WIDTH = 1024
-ATLAS_HEIGHT = 1536
+# Sizes the themes scale text to, baked so that it is not stretched. They
+# follow FACES, whose order is that of `Face`.
+BETWEEN = [(REGULAR, 19), (REGULAR, 24), (REGULAR, 27), (REGULAR, 29), (REGULAR, 33)]
+# Name, texels to a logical pixel, atlas width.
+FONTS = [("fonts.bin", 1.0, 1024), ("fonts_hd.bin", 1.5, 2048)]
+ATLAS_HEIGHT = 4096
 
 
-def bake_fonts():
-    atlas = Image.new("L", (ATLAS_WIDTH, ATLAS_HEIGHT), 0)
+def bake_fonts(name, density, atlas_width):
+    atlas = Image.new("L", (atlas_width, ATLAS_HEIGHT), 0)
     x, y, row = 1, 1, 0
     faces = []
-    for weight, size in FACES:
-        font = ImageFont.truetype(str(FONT_DIR / WEIGHT_FILES[weight]), size)
+    for weight, size in FACES + BETWEEN:
+        font = ImageFont.truetype(str(FONT_DIR / WEIGHT_FILES[weight]), size * density)
         ascent, descent = font.getmetrics()
         glyphs = []
         for ch in CHARS:
             left, top, right, bottom = font.getbbox(ch, anchor="ls")
             width, height = max(right - left, 0), max(bottom - top, 0)
-            if x + width + 1 > ATLAS_WIDTH:
+            if x + width + 1 > atlas_width:
                 x, y, row = 1, y + row + 1, 0
             if y + height + 1 > ATLAS_HEIGHT:
                 sys.exit("font atlas is full")
@@ -61,10 +66,10 @@ def bake_fonts():
                 row = max(row, height)
         faces.append(struct.pack("<BBhhH", weight, size, ascent, ascent + descent, len(glyphs)) + b"".join(glyphs))
     used = y + row + 2
-    atlas = atlas.crop((0, 0, ATLAS_WIDTH, used))
-    header = struct.pack("<4sHHH", b"FNT1", ATLAS_WIDTH, used, len(faces))
-    (OUT / "fonts.bin").write_bytes(header + b"".join(faces) + atlas.tobytes())
-    print(f"fonts.bin: atlas {ATLAS_WIDTH}x{used}")
+    atlas = atlas.crop((0, 0, atlas_width, used))
+    header = struct.pack("<4sHHH", b"FNT1", atlas_width, used, len(faces))
+    (OUT / name).write_bytes(header + b"".join(faces) + atlas.tobytes())
+    print(f"{name}: atlas {atlas_width}x{used}")
 
 
 # Icons are drawn at SCALE times the cell size on a 100x100 design grid and
@@ -408,5 +413,6 @@ def bake_icons():
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    bake_fonts()
+    for font in FONTS:
+        bake_fonts(*font)
     bake_icons()

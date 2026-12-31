@@ -95,6 +95,11 @@ pub trait Platform {
         false
     }
 
+    /// Whether frames are drawn at 1920x1080, which wants its own letters.
+    fn full_resolution(&self) -> bool {
+        false
+    }
+
     /// Whether covers may be fetched from the internet.
     fn online(&self) -> bool {
         false

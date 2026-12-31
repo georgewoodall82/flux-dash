@@ -9,6 +9,12 @@ use xbox360_draw::texture::TextureStore;
 use crate::case_art::CaseArt;
 
 static FONTS: &[u8] = include_bytes!("../assets/fonts.bin");
+/// The same, with every glyph one and a half times as large, for 1080p.
+static FONTS_HD: &[u8] = include_bytes!("../assets/fonts_hd.bin");
+/// Texels of `FONTS_HD` to a logical pixel.
+const HD: f32 = 1.5;
+/// Copies of the icons, each half the size of the one before.
+const ICON_LEVELS: usize = 4;
 static ICONS: &[u8] = include_bytes!("../assets/icons.bin");
 
 /// A font weight and the size it is drawn at.
@@ -101,9 +107,12 @@ pub struct Glyph {
 }
 
 pub struct Font {
-    pub ascent: i16,
-    pub line_height: i16,
-    size: u8,
+    /// In logical pixels, as `line_height` and `size` are. A glyph's own
+    /// numbers are in texels.
+    pub ascent: f32,
+    pub line_height: f32,
+    size: f32,
+    weight: u8,
     glyphs: Vec<Glyph>,
 }
 
@@ -145,29 +154,46 @@ fn coverage_texture(store: &mut dyn TextureStore, width: u16, height: u16, cover
     store.create_texture(image).expect("memory for the asset atlases")
 }
 
+/// A coverage picture `width` across at half the size.
+fn halved(coverage: &[u8], width: usize) -> Vec<u8> {
+    let height = coverage.len() / width;
+    let at = |x: usize, y: usize| u32::from(coverage[y * width + x]);
+    (0..height / 2)
+        .flat_map(|y| (0..width / 2).map(move |x| (x * 2, y * 2)))
+        .map(|(x, y)| ((at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1) + 2) / 4) as u8)
+        .collect()
+}
+
 pub struct Assets {
+    /// The faces of [`Face`] in order, then sizes between them for text that
+    /// is scaled.
     fonts: Vec<Font>,
+    /// Texels of the font atlas to a logical pixel.
+    density: f32,
     font_atlas: (u16, u16),
     font_coverage: &'static [u8],
     icon_coverage: &'static [u8],
     icon_atlas: (u16, u16),
     icon_cell: u16,
     pub font_texture: TextureId,
-    pub icon_texture: TextureId,
+    /// The icons whole, then smaller.
+    icon_textures: [TextureId; ICON_LEVELS],
     pub cases: CaseArt,
 }
 
 impl Assets {
-    pub fn new(store: &mut dyn TextureStore) -> Self {
-        let mut reader = Reader(FONTS);
+    /// With `sharp`, the letters are those made for a 1080p screen.
+    pub fn new(store: &mut dyn TextureStore, sharp: bool) -> Self {
+        let (fonts, density) = if sharp { (FONTS_HD, HD) } else { (FONTS, 1.0) };
+        let mut reader = Reader(fonts);
         assert_eq!(reader.take(4), b"FNT1", "fonts.bin was not made by gen_assets.py");
         let font_atlas = (reader.u16(), reader.u16());
         let fonts = (0..reader.u16())
             .map(|_| {
-                let _weight = reader.u8();
-                let size = reader.u8();
-                let ascent = reader.u16() as i16;
-                let line_height = reader.u16() as i16;
+                let weight = reader.u8();
+                let size = f32::from(reader.u8());
+                let ascent = f32::from(reader.u16() as i16) / density;
+                let line_height = f32::from(reader.u16() as i16) / density;
                 let glyphs = reader.u16();
                 let mut glyphs: Vec<Glyph> = (0..glyphs)
                     .map(|_| Glyph {
@@ -182,7 +208,7 @@ impl Assets {
                     })
                     .collect();
                 glyphs.sort_by_key(|g| g.code);
-                Font { ascent, line_height, size, glyphs }
+                Font { ascent, line_height, size, weight, glyphs }
             })
             .collect();
         let font_coverage = reader.0;
@@ -194,33 +220,54 @@ impl Assets {
         let icon_cell = reader.u16();
         let _count = reader.u16();
         let icon_coverage = reader.0;
-        let icon_texture = coverage_texture(store, icon_atlas.0, icon_atlas.1, icon_coverage);
+        // A picture drawn much smaller than it is comes out jagged.
+        let (mut size, mut level) = (icon_atlas, icon_coverage.to_vec());
+        let icon_textures = std::array::from_fn(|at| {
+            if at > 0 {
+                level = halved(&level, usize::from(size.0));
+                size = (size.0 / 2, size.1 / 2);
+            }
+            coverage_texture(store, size.0, size.1, &level)
+        });
 
         let cases = CaseArt::new(store);
 
-        Self { fonts, font_atlas, font_coverage, icon_coverage, icon_atlas, icon_cell, font_texture, icon_texture, cases }
+        Self { fonts, density, font_atlas, font_coverage, icon_coverage, icon_atlas, icon_cell, font_texture, icon_textures, cases }
     }
 
     pub fn face(&self, face: Face) -> &Font {
         &self.fonts[face_index(face)]
     }
 
-    /// Faces are drawn at their baked size.
-    pub fn scale(&self, _face: Face) -> f32 {
-        1.0
-    }
-
     pub fn line_height(&self, face: Face) -> f32 {
-        f32::from(self.face(face).line_height)
+        self.face(face).line_height
     }
 
     pub fn size(&self, face: Face) -> f32 {
-        f32::from(self.face(face).size)
+        self.face(face).size
     }
 
-    pub fn measure(&self, face: Face, text: &str) -> f32 {
-        let font = self.face(face);
-        text.chars().map(|ch| font.glyph(ch).advance).sum::<f32>() * self.scale(face)
+    /// The baked glyphs to draw `face` with when it is `scale` times its size,
+    /// and the logical pixels a texel of them then covers: the nearest size of
+    /// the same weight.
+    pub fn lettering(&self, face: Face, scale: f32) -> (&Font, f32) {
+        let own = self.face(face);
+        let wanted = own.size * scale;
+        let off = |font: &Font| (font.size / wanted).max(wanted / font.size);
+        let nearest = self.fonts.iter().filter(|font| font.weight == own.weight).min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or(own);
+        (nearest, wanted / (nearest.size * self.density))
+    }
+
+    pub fn measure(&self, face: Face, text: &str, scale: f32) -> f32 {
+        let (font, unit) = self.lettering(face, scale);
+        text.chars().map(|ch| font.glyph(ch).advance).sum::<f32>() * unit
+    }
+
+    /// The icons to draw from when one is `pixels` across on the screen.
+    pub fn icons(&self, pixels: f32) -> TextureId {
+        let ratio = f32::from(self.icon_cell) / pixels.max(1.0);
+        let level = (1..ICON_LEVELS).rev().find(|&level| ratio >= (1 << level) as f32).unwrap_or(0);
+        self.icon_textures[level]
     }
 
     pub fn font_atlas_size(&self) -> (f32, f32) {

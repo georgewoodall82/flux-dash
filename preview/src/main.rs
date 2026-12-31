@@ -20,6 +20,10 @@ struct Host {
 }
 
 impl Platform for Host {
+    fn full_resolution(&self) -> bool {
+        frame_size().1 > 720
+    }
+
     fn volumes(&self) -> Vec<Volume> {
         let gib = 1 << 30;
         ["Hard drive", "USB 1"]
@@ -133,8 +137,10 @@ fn load_avatar(home: &Path, height: u32) -> Option<Box<Puppet>> {
     })?
 }
 
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 720;
+/// The size frames are drawn at: 720p, or 1080p with `FLUX_PREVIEW_1080P`.
+fn frame_size() -> (u32, u32) {
+    if std::env::var_os("FLUX_PREVIEW_1080P").is_some() { (1920, 1080) } else { (1280, 720) }
+}
 
 struct Preview {
     app: App<Host>,
@@ -153,7 +159,7 @@ impl Preview {
     /// Lets animations and loading finish, drawing as the console would.
     fn settle(&mut self) {
         for _ in 0..60 {
-            self.app.draw(&mut self.list, WIDTH, HEIGHT);
+            self.app.draw(&mut self.list, frame_size().0, frame_size().1);
             self.frame(0);
             // Pictures are decoded on a thread of their own.
             while self.app.busy() {
@@ -177,15 +183,16 @@ impl Preview {
 
     /// A picture of the screen as it is.
     fn snap(&mut self, name: &str) {
-        self.app.draw(&mut self.list, WIDTH, HEIGHT);
+        self.app.draw(&mut self.list, frame_size().0, frame_size().1);
         self.write(name);
     }
 
     /// Writes what is in the list as a picture.
     fn write(&mut self, name: &str) {
-        let mut target = RenderTarget::new(&mut self.pixels, WIDTH, HEIGHT, WIDTH).expect("target layout");
+        let (width, height) = frame_size();
+        let mut target = RenderTarget::new(&mut self.pixels, width, height, width).expect("target layout");
         self.renderer.render(&self.list, &mut target);
-        let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+        let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
         ppm.extend(self.pixels.iter().flat_map(|p| [p.red(), p.green(), p.blue()]));
         std::fs::write(self.out.join(format!("{name}.ppm")), ppm).expect("write a screenshot");
         let triangles: usize = self.list.commands().iter().map(|c| c.triangles().len()).sum();
@@ -218,7 +225,7 @@ fn main() {
     let hdd = root.join("hdd");
     let mut renderer = SoftwareRenderer::new();
     let app = App::new(Host { root, avatar: None }, &mut renderer);
-    let size = NonZeroU32::new(WIDTH * HEIGHT).expect("pixels").get() as usize;
+    let size = NonZeroU32::new(frame_size().0 * frame_size().1).expect("pixels").get() as usize;
     let mut preview = Preview { app, renderer, list: DrawList::new(), pixels: vec![Rgba8::default(); size], out };
 
     // `FLUX_PREVIEW_ONLY=setup` pictures the first-run setup. The jobs are not
@@ -251,11 +258,11 @@ fn main() {
         let mut splash = Splash::new(preview.app.model.config.accent);
         preview.settle();
         for (name, time, leaving) in [("splash-1", 0.35, 0.0), ("splash-2", 0.8, 0.0), ("splash-3", 2.4, 0.0), ("splash-leaving", 2.6, 0.45)] {
-            preview.app.draw(&mut preview.list, WIDTH, HEIGHT);
+            preview.app.draw(&mut preview.list, frame_size().0, frame_size().1);
             if leaving == 0.0 {
                 preview.list.clear();
             }
-            splash.draw(&mut preview.list, WIDTH, HEIGHT, time, leaving);
+            splash.draw(&mut preview.list, frame_size().0, frame_size().1, time, leaving);
             preview.write(name);
         }
         return;
@@ -505,7 +512,7 @@ fn main() {
         let wait = |preview: &mut Preview| {
             // The pictures of the tiles come one by one.
             for _ in 0..400 {
-                preview.app.draw(&mut preview.list, WIDTH, HEIGHT);
+                preview.app.draw(&mut preview.list, frame_size().0, frame_size().1);
                 preview.frame(0);
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -640,7 +647,7 @@ fn main() {
         // Opening: pictures part way, without waiting for it to finish.
         preview.frame(pad::Y);
         for frame in 1..=24 {
-            preview.app.draw(&mut preview.list, WIDTH, HEIGHT);
+            preview.app.draw(&mut preview.list, frame_size().0, frame_size().1);
             preview.frame(0);
             if [3, 7, 11, 15, 19].contains(&frame) {
                 preview.snap(&format!("page-open-{frame:02}"));
@@ -671,14 +678,14 @@ fn main() {
             preview.frame(0);
             let mut pictured = false;
             while preview.app.model.download.is_some() {
-                preview.app.draw(&mut preview.list, WIDTH, HEIGHT);
+                preview.app.draw(&mut preview.list, frame_size().0, frame_size().1);
                 preview.frame(0);
                 // Part way: in the list, and with the list closed.
                 if !pictured && preview.app.model.download.as_ref().is_some_and(|d| d.fraction() > 0.25) {
                     pictured = true;
                     preview.snap("update-progress");
                     preview.frame(pad::B);
-                    preview.app.draw(&mut preview.list, WIDTH, HEIGHT);
+                    preview.app.draw(&mut preview.list, frame_size().0, frame_size().1);
                     preview.snap("update-progress-closed");
                     preview.frame(0);
                     preview.frame(pad::A);
@@ -703,7 +710,7 @@ fn main() {
         preview.press(&[pad::B]);
         preview.frame(pad::B);
         for _ in 0..4 {
-            preview.app.draw(&mut preview.list, WIDTH, HEIGHT);
+            preview.app.draw(&mut preview.list, frame_size().0, frame_size().1);
             preview.frame(0);
         }
         preview.snap("page-closing");
