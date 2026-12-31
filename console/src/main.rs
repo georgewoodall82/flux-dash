@@ -14,6 +14,7 @@ mod scaler_data;
 mod sender;
 mod trainer;
 
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -142,14 +143,19 @@ fn start_screen(display: &mut Display) {
     }
 }
 
-/// Has frames drawn at 720p again from the next start: for a console that
-/// could not draw them at the output's own size.
+/// Left beside the dashboard by a console that could not draw at 1080p: with it
+/// there, frames are 720p.
+const KEPT_TO_720P: &str = "draw-at-720p.txt";
+
+/// Has frames drawn at 720p from the next start.
 fn give_up_full_resolution(log: &mut BootLog) {
-    let home = Path::new(console::HOME);
-    let mut config = Config::load(home);
-    config.full_resolution = false;
-    let saved = config.save(home).is_ok();
-    log.line(&format!("1080p turned off for the next start: {}", if saved { "saved" } else { "could not be saved" }));
+    let kept = Path::new(console::HOME).join(KEPT_TO_720P);
+    let why = "The graphics chip did not finish a 1080p frame. Delete this file to try 1080p again.\r\n";
+    let saved = std::fs::File::create(kept).and_then(|mut file| {
+        file.write_all(why.as_bytes())?;
+        file.sync_all()
+    });
+    log.line(&format!("720p from the next start: {}", if saved.is_ok() { "saved" } else { "could not be saved" }));
 }
 
 /// Waits for the GPU to finish the first frame. A GPU that never does would
@@ -233,8 +239,12 @@ fn dashboard() -> Result<Leave, String> {
     before.extend(register_lines("before"));
     log_all(&mut log, &before);
     let (width, height) = output_size();
-    // Read ahead of the rest of the settings: it sizes the frames.
-    let full = Config::load(Path::new(console::HOME)).full_resolution && (width, height) == (1920, 1080);
+    // Frames are as large as the output, up to 1080p.
+    let kept_down = (width, height) == (1920, 1080) && Path::new(console::HOME).join(KEPT_TO_720P).exists();
+    if kept_down {
+        log.line(&format!("drawing at 720p because of {KEPT_TO_720P}"));
+    }
+    let full = (width, height) == (1920, 1080) && !kept_down;
     let scaler = scaler_data::for_output(width, height, full);
     log.line(&format!("opening the display for {width}x{height}, scaler {}", if scaler.is_some() { "ready" } else { "not known" }));
     let mut display = Display::new(scaler).map_err(|e| format!("display: {e}"))?;

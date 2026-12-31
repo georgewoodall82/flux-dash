@@ -143,9 +143,6 @@ pub struct Config {
     pub boxes: BoxStyle,
     /// Samples of each pixel on the console, which smooth edges: 1, 2 or 4.
     pub smoothing: u8,
-    /// Frames of 1920x1080 on a console set to 1080p, in place of 1280x720
-    /// scaled up. Read as the console starts.
-    pub full_resolution: bool,
     /// Sounds as the controller moves about.
     pub sounds: bool,
     /// Fetch missing covers from the internet.
@@ -213,8 +210,7 @@ impl Default for Config {
             blades_list: GameList::List,
             prism_list: GameList::Posters,
             boxes: BoxStyle::Solid,
-            smoothing: 4,
-            full_resolution: false,
+            smoothing: 1,
             sounds: true,
             download_covers: true,
             theme: ThemeKind::Prism,
@@ -272,7 +268,6 @@ impl Config {
                 "prism_list" if value.eq_ignore_ascii_case("list") => config.prism_list = GameList::List,
                 "boxes" => config.boxes = if value.eq_ignore_ascii_case("flat") { BoxStyle::Flat } else { BoxStyle::Solid },
                 "smoothing" => config.smoothing = byte.filter(|n| SMOOTHING.contains(n)).unwrap_or(config.smoothing),
-                "full_resolution" => config.full_resolution = value == "1",
                 "sounds" => config.sounds = value != "0",
                 "download_covers" => config.download_covers = value != "0",
                 "accent" => config.accent = byte.unwrap_or(config.accent),
@@ -340,7 +335,6 @@ impl Config {
         line("prism_list", &self.prism_list.name().to_lowercase());
         line("boxes", &self.boxes.name().to_lowercase());
         line("smoothing", &self.smoothing.to_string());
-        line("full_resolution", if self.full_resolution { "1" } else { "0" });
         line("sounds", if self.sounds { "1" } else { "0" });
         line("download_covers", if self.download_covers { "1" } else { "0" });
         line("accent", &self.accent.to_string());
@@ -571,7 +565,7 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        let mut config = Config { theme: ThemeKind::Coverflow, nxe_list: GameList::Nxe, smoothing: 2, full_resolution: true, accent: 3, rest_after: 0, ..Config::default() };
+        let mut config = Config { theme: ThemeKind::Coverflow, nxe_list: GameList::Nxe, smoothing: 2, accent: 3, rest_after: 0, ..Config::default() };
         config.scan.push(r"\Device\Mass0\My Games".into());
         config.toggle_favourite(r"\Device\Mass0\Games\A = B\default.xex");
         config.played("x");

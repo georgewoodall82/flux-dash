@@ -118,11 +118,11 @@ dashboard can move and delete files in the library, so give it a throwaway copy.
 | `FLUX_PREVIEW_ONLY` | One scenario: `splash`, `page`, `disc`, `download`, `blades`, `prism`, `covers`, `store` or `coming` (games on their way, in the theme and layout of `FLUX_PREVIEW_INI`; `FLUX_PREVIEW_KEYS=down` for lists) |
 | `FLUX_PREVIEW_KEYS` | For `page` and `covers`: buttons that reach a game, such as `right,right` |
 | `FLUX_PREVIEW_UPDATE` | For `page`: also download a title update and use it |
-| `FLUX_PREVIEW_1080P` | Draw at 1080p, as the console does with "Draw at 1080p" on |
+| `FLUX_PREVIEW_1080P` | Draw at 1080p, as a console set to 1080p does |
 
 The preview has no anti-aliasing and draws at 720p, or at 1080p with
-`FLUX_PREVIEW_1080P`. The console draws 720p and scales it up unless "Draw at
-1080p" is on, so judge looks from a Xenia screenshot.
+`FLUX_PREVIEW_1080P`. The console draws 1080p where its output is set to that,
+and 720p otherwise, so judge looks from a Xenia screenshot.
 
 ## Sharpness at 1080p
 
@@ -162,9 +162,8 @@ the CPU driver.
   been wrong on hardware while looking right here.
 - It has no avatar system and no internet, and cannot start a game from a
   folder.
-- It cannot report a 1080p screen. To see "Draw at 1080p" (`full_resolution=1`),
-  have `output_size()` in `console/src/main.rs` answer (1920, 1080) in a
-  throwaway build.
+- It cannot report a 1080p screen. To see 1080p drawing, have `output_size()` in
+  `console/src/main.rs` answer (1920, 1080) in a throwaway build.
 - Its kernel pool, where all of Rust's memory comes from, gives each allocation
   a page or more. Tens of thousands of small ones hang it ("BaseHeap::Alloc
   failed" in its log), which is why `archive::Title` borrows its words from the
