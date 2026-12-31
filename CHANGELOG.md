@@ -2,6 +2,15 @@
 
 Flux's releases. The notes under a version are what its release says.
 
+## [0.2.1] - 2026-12-31
+
+- A warning when the sounds or icons are missing
+- Tidier menus, windows and pop-up messages
+- Coverflow shows a game's year and developer
+- Blades' full-screen views show their buttons
+- Long game names fit better on Prism
+- First-start setup ends with a checklist
+
 ## [0.2.0] - 2026-12-31
 
 - Draws at 1080p on a console set to 1080p
@@ -28,5 +37,6 @@ The first release.
 - Update checks: Flux asks GitHub for a newer release and, if you say yes,
   downloads, checks and installs it and restarts.
 
+[0.2.1]: https://github.com/georgewoodall82/flux-dash/releases/tag/v0.2.1
 [0.2.0]: https://github.com/georgewoodall82/flux-dash/releases/tag/v0.2.0
 [0.1.0]: https://github.com/georgewoodall82/flux-dash/releases/tag/v0.1.0

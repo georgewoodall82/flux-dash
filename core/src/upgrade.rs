@@ -20,7 +20,7 @@ use crate::json::Json;
 /// Where Flux's releases are, as `owner/name`.
 pub const REPOSITORY: &str = "georgewoodall82/flux-dash";
 /// This build's version, which a test keeps the same as `Cargo.toml`'s.
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.2.1";
 pub const API: &str = "https://api.github.com";
 /// The program, and the file that holds its checksum, as release assets.
 pub const PROGRAM: &str = "flux.xex";
