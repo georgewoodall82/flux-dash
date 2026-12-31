@@ -2,6 +2,15 @@
 
 Flux's releases. The notes under a version are what its release says.
 
+## [0.2.0] - 2026-12-31
+
+- Draws at 1080p on a console set to 1080p
+- Text made for 1080p, placed on exact pixels
+- Rounder corners and sharper edges
+- Icons are no longer jagged when small
+- A sharper cover on Prism's selected game
+- Smooth edges is off on new installs
+
 ## [0.1.0] - 2026-12-30
 
 The first release.
@@ -19,4 +28,5 @@ The first release.
 - Update checks: Flux asks GitHub for a newer release and, if you say yes,
   downloads, checks and installs it and restarts.
 
+[0.2.0]: https://github.com/georgewoodall82/flux-dash/releases/tag/v0.2.0
 [0.1.0]: https://github.com/georgewoodall82/flux-dash/releases/tag/v0.1.0
