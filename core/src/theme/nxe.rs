@@ -1037,6 +1037,7 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
                 // The aisle's far end is high up: keep it under the names.
                 if list == GameList::Aisle {
                     stage.dy += 45.0;
+                    stage.k = 0.76;
                 }
                 shelf::draw(canvas, art, model, &games, pos, depth, stage);
             }

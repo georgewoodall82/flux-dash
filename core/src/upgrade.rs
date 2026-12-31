@@ -78,6 +78,8 @@ pub fn is_newer(tag: &str) -> bool {
 /// of the page, no empty lines, bullets without their marks.
 fn notes_of(body: &str) -> Vec<String> {
     body.lines()
+        // How to install, which the release page ends on, is no news to this one.
+        .take_while(|line| !line.trim_start_matches(['#', ' ']).trim().eq_ignore_ascii_case("install"))
         .filter(|line| !line.trim().starts_with("**Full Changelog"))
         .map(|line| line.trim().trim_start_matches(['#', '-', '*', '+', ' ']).trim().replace(['`', '*'], ""))
         .filter(|line| !line.is_empty())
@@ -313,6 +315,7 @@ mod tests {
     #[test]
     fn notes_are_plain_lines() {
         assert_eq!(notes_of("## New\r\n\r\n- One **bold**\r\n* Two `code`\r\n\r\n**Full Changelog**: x"), ["New", "One bold", "Two code"]);
+        assert_eq!(notes_of("- One\n\n## Install\n\nCopy it."), ["One"]);
     }
 
     #[test]

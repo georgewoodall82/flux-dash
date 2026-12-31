@@ -410,7 +410,15 @@ fn done(canvas: &mut Canvas, palette: Palette, setup: &Setup) {
     canvas.glow(cx, cy, 440.0, 440.0, color.alpha(0.30 * eased(since, 0.5, 0.8)));
     canvas.circle(cx, cy, 70.0 * eased(since, 0.45, 0.4), color.alpha(0.16));
     arc(canvas, cx, cy, 80.0, 8.0, 0.0, eased(since, 0.0, 0.7), color);
-    tick(canvas, cx, cy, 92.0, ((since - 0.55) / 0.45).clamp(0.0, 1.0), Color::WHITE);
+    let drawn = ((since - 0.55) / 0.45).clamp(0.0, 1.0);
+    if good {
+        tick(canvas, cx, cy, 92.0, drawn, Color::WHITE);
+    } else {
+        stroke(canvas, [cx, cy - 34.0], [cx, cy + 8.0], 12.0, drawn, Color::WHITE);
+        if drawn >= 1.0 {
+            canvas.circle(cx, cy + 34.0, 7.0, Color::WHITE);
+        }
+    }
     // A burst as the tick lands.
     let burst = ((since - 0.95) / 0.9).clamp(0.0, 1.0);
     if burst > 0.0 && burst < 1.0 {
@@ -423,27 +431,45 @@ fn done(canvas: &mut Canvas, palette: Palette, setup: &Setup) {
     }
     let heading = if good { "You're all set" } else { "Nearly there" };
     rise(canvas, since, 0.6, |canvas, drop| canvas.text_center(MIDDLE, 312.0 + drop, Face::Hero, Color::WHITE, heading));
-    let mut lines: Vec<(String, Color)> = Vec::new();
-    for (kind, why) in &failed {
-        lines.push((format!("{}: {why}", task_name(*kind, setup.take_over)), BAD));
-    }
+    // What was done, a line each: what failed first.
+    let mut lines: Vec<(bool, &str, &str)> = failed.iter().map(|&(kind, why)| (false, task_name(kind, setup.take_over), why)).collect();
     for task in &setup.tasks {
-        if let State::Done(note) = task.state {
-            lines.push((format!("{}: {note}", task_name(task.kind, setup.take_over)), white(0.66)));
+        if let State::Done(note) = &task.state {
+            lines.push((true, task_name(task.kind, setup.take_over), note));
         }
     }
-    if !good {
-        lines.push(("Settings, Set up this console, tries again.".into(), white(0.5)));
-    } else if setup.tasks.is_empty() {
-        lines.push(("Nothing needed changing.".into(), white(0.66)));
+    lines.truncate(4);
+    let tall = lines.len() as f32 * 38.0;
+    if !lines.is_empty() {
+        rise(canvas, since, 0.75, |canvas, drop| canvas.round_rect(Rect::new(ROW_LEFT, 398.0 + drop, ROW_WIDTH, tall + 8.0), 18.0, white(0.05)));
     }
-    for (at, (text, color)) in lines.iter().take(5).enumerate() {
+    for (at, &(ok, name, note)) in lines.iter().enumerate() {
         rise(canvas, since, 0.75 + at as f32 * 0.07, |canvas, drop| {
-            let line = theme::wrap(canvas, Face::Body, text, 1100.0, 1);
-            canvas.text_center(MIDDLE, 404.0 + at as f32 * 32.0 + drop, Face::Body, *color, line.first().map_or("", String::as_str));
+            let cy = 421.0 + at as f32 * 38.0 + drop;
+            let cx = ROW_LEFT + 34.0;
+            if ok {
+                tick(canvas, cx, cy, 24.0, 1.0, GOOD);
+            } else {
+                stroke(canvas, [cx - 7.0, cy - 7.0], [cx + 7.0, cy + 7.0], 3.5, 1.0, BAD);
+                stroke(canvas, [cx + 7.0, cy - 7.0], [cx - 7.0, cy + 7.0], 3.5, 1.0, BAD);
+            }
+            let across = canvas.text_mid(ROW_LEFT + 64.0, cy, Face::Body, Color::WHITE, name);
+            let line = theme::wrap(canvas, Face::Small, note, ROW_WIDTH - 112.0 - across, 1);
+            canvas.text_mid_right(ROW_LEFT + ROW_WIDTH - 24.0, cy, Face::Small, if ok { white(0.6) } else { BAD }, line.first().map_or("", String::as_str));
         });
     }
-    rise(canvas, since, 1.1, |canvas, drop| button(canvas, palette, MIDDLE, 610.0 + drop, "Start using Flux", true, time));
+    let after = if !good {
+        Some("Settings, Set up this console, tries again.")
+    } else {
+        setup.tasks.is_empty().then_some("Nothing needed changing.")
+    };
+    // Under a list and a word on it, the button moves down to make room.
+    let button_y = if after.is_some() && !lines.is_empty() { 642.0 } else { 610.0 };
+    if let Some(after) = after {
+        let y = if lines.is_empty() { 420.0 } else { 414.0 + tall };
+        rise(canvas, since, 1.0, |canvas, drop| canvas.text_center(MIDDLE, y + drop, Face::Body, white(0.6), after));
+    }
+    rise(canvas, since, 1.1, |canvas, drop| button(canvas, palette, MIDDLE, button_y + drop, "Start using Flux", true, time));
 }
 
 pub fn draw(canvas: &mut Canvas, model: &Model, setup: &Setup) {

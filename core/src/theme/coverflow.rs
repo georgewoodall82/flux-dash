@@ -352,9 +352,14 @@ pub fn draw(canvas: &mut Canvas, art: &mut Art, model: &Model) {
         if let Some(discs) = game.disc_count() {
             detail.push_str(&format!("  ·  {discs}"));
         }
-        if let Some(id) = game.title_id.filter(|&id| id != 0) {
-            detail.push_str(&format!("  ·  {id:08X}"));
+        let info = crate::page::info(art, game);
+        if info.released.len() >= 4 {
+            detail.push_str(&format!("  ·  {}", &info.released[..4]));
         }
+        if !info.developer.is_empty() {
+            detail.push_str(&format!("  ·  {}", info.developer));
+        }
+        let detail = canvas.fit(Face::Small, &detail, 900.0);
         canvas.text_center(WIDTH / 2.0, 616.0, Face::Small, dim_white, &detail);
     } else {
         let (title, hint) = if model.scanning.is_some() {

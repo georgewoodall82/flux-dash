@@ -300,6 +300,10 @@ fn list(canvas: &mut Canvas, art: &mut Art, model: &Model, look: &Look) {
             (None, Some(_)) => (title.name.as_ref(), None),
             (None, None) => split_name(&title.name),
         };
+        let name = match store.view() {
+            View::List(Lines::Addons(product)) => store.shop.products.get(*product as usize).map_or(name, |found| crate::shop::without_game(name, &found.name)),
+            _ => name,
+        };
         let x = at.x + 64.0;
         let room = edge - x;
         let name = canvas.fit(Face::Body, name, room);

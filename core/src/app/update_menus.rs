@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use super::{Action, App, MenuItem, MenuKind, Model, Overlay, item};
+use super::{Action, App, MenuItem, MenuKind, Model, Overlay, item, note};
 use crate::archive::STACK;
 use crate::assets::Icon;
 use crate::platform::{LaunchKind, Platform};
@@ -60,7 +60,7 @@ impl Model {
             let state = if fetching.finished { "Restarting".to_string() } else { format!("{}%", done * 100 / fetching.size.max(1)) };
             let mut items = vec![item(Icon::Refresh, &format!("Getting Flux {}", fetching.tag), state, Action::Nothing)];
             if !fetching.finished {
-                items.push(item(Icon::Info, "B stops it", "", Action::Nothing));
+                items.push(note("B stops it"));
             }
             return items;
         }
@@ -71,9 +71,12 @@ impl Model {
                 item(Icon::Ring, "Skip this version", "", Action::SkipUpdate),
             ];
             if self.store.active.is_some() {
-                items.push(item(Icon::Info, "The download carries on afterwards", "", Action::Nothing));
+                items.push(note("The download carries on afterwards"));
             }
-            items.extend(release.notes.iter().map(|line| item(Icon::Dot, line, "", Action::Nothing)));
+            if !release.notes.is_empty() {
+                items.push(note("What's new"));
+                items.extend(release.notes.iter().map(|line| note(&format!("•  {line}"))));
+            }
             return items;
         }
         let checking = upgrade.looking.is_some();

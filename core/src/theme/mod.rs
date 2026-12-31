@@ -846,12 +846,19 @@ fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::Me
         Some(Overlay::Menu { kind: MenuKind::Trainer(at), .. }) => model.trainers.shown.as_ref().and_then(|shown| shown.entries.get(*at)).is_some_and(|entry| entry.held.is_some()),
         _ => false,
     };
-    let height = 92.0 + rows as f32 * 48.0 + if deletes || trainers { 36.0 } else { 0.0 };
+    // Notes are shorter lines, with room after the last before what can be chosen.
+    let tall = |at: usize| match (items[at].note, items.get(at + 1).is_some_and(|next| !next.note)) {
+        (true, true) => 40.0,
+        (true, false) => 30.0,
+        _ => 48.0,
+    };
+    let body: f32 = (first..first + rows).map(tall).sum();
+    let height = 92.0 + body + if deletes || trainers { 36.0 } else { 0.0 };
     let widest = items.iter().map(|item| canvas.measure(Face::Body, &item.label) + canvas.measure(Face::Small, &item.value)).fold(0.0, f32::max);
     let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, (widest + 124.0).clamp(520.0, 720.0), height);
     window(canvas, rect, title, palette, skin);
     if rows < items.len() {
-        let track = Rect::new(rect.right() - 8.0, rect.y + 76.0, 4.0, rows as f32 * 48.0 - 4.0);
+        let track = Rect::new(rect.right() - 8.0, rect.y + 76.0, 4.0, body - 4.0);
         let step = track.h / items.len() as f32;
         canvas.round_rect(track, 2.0, skin.ink.alpha(0.12));
         canvas.round_rect(Rect::new(track.x, track.y + first as f32 * step, track.w, rows as f32 * step), 2.0, palette.base);
@@ -871,8 +878,15 @@ fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::Me
         }
         legend(canvas, rect.x + 24.0, rect.bottom() - 30.0, skin.ink, &keys);
     }
+    let mut top = rect.y + 76.0;
     for (i, item) in items.iter().enumerate().skip(first).take(rows) {
-        let line = Rect::new(rect.x + 12.0, rect.y + 76.0 + (i - first) as f32 * 48.0, rect.w - 24.0, 44.0);
+        let line = Rect::new(rect.x + 12.0, top, rect.w - 24.0, 44.0);
+        top += tall(i);
+        if item.note {
+            let text = canvas.fit(Face::Small, &item.label, line.w - 36.0);
+            canvas.text(line.x + 18.0, line.y + 4.0, Face::Small, skin.ink.alpha(0.82), &text);
+            continue;
+        }
         let (ink, ink_dim) = row(canvas, line, i == selected, palette, skin);
         canvas.icon(item.icon, line.x + 28.0, line.cy(), 26.0, ink);
         let room = line.w - 74.0 - canvas.measure(Face::Small, &item.value) - 16.0;
@@ -888,12 +902,22 @@ fn menu(canvas: &mut Canvas, model: &Model, title: &str, items: &[crate::app::Me
     }
 }
 
+/// `text` cut to fit `width` from its start, so that its end is kept.
+fn fit_end(canvas: &Canvas, face: Face, text: &str, width: f32) -> String {
+    if canvas.measure(face, text) <= width {
+        return text.to_string();
+    }
+    let mut starts = text.char_indices().map(|(at, _)| at).skip(1);
+    starts.find_map(|at| Some(format!("…{}", &text[at..])).filter(|cut| canvas.measure(face, cut) <= width)).unwrap_or_default()
+}
+
 fn file_window(canvas: &mut Canvas, model: &Model, manager: &FileManager) {
     let palette = colours(model);
     let skin = skin(model);
     let rect = Rect::new(190.0, 64.0, 900.0, 592.0);
     let start = if manager.picking { "Choose a game folder" } else { "File Manager" };
     let title = manager.dir.as_ref().map_or_else(|| start.to_string(), |d| d.display().to_string());
+    let title = fit_end(canvas, Face::Heading, &title, rect.w - 64.0);
     window(canvas, rect, &title, palette, skin);
     if let Some(error) = &manager.error {
         canvas.text_center(rect.cx(), rect.y + 260.0, Face::Body, skin.dim, error);
@@ -935,9 +959,11 @@ fn file_window(canvas: &mut Canvas, model: &Model, manager: &FileManager) {
 fn system_window(canvas: &mut Canvas, model: &Model) {
     let palette = colours(model);
     let skin = skin(model);
-    let rect = Rect::new(240.0, 90.0, 800.0, 540.0);
-    window(canvas, rect, "System Information", palette, skin);
     let info = &model.info;
+    let readings = if info.temperatures.is_some() { 136.0 } else { 0.0 };
+    let height = 82.0 + 3.0 * 36.0 + 8.0 + readings + model.volumes.len().min(4) as f32 * 34.0 + 18.0;
+    let rect = Rect::centered(WIDTH / 2.0, HEIGHT / 2.0, 800.0, height);
+    window(canvas, rect, "System Information", palette, skin);
     let mut y = rect.y + 82.0;
     let address = info.address.map_or_else(|| "Not connected".to_string(), |[a, b, c, d]| format!("{a}.{b}.{c}.{d}"));
     for (label, value) in [("Console", info.console.as_str()), ("Kernel", &info.kernel), ("Network", &address)] {
@@ -1198,7 +1224,10 @@ pub fn draw_overlays(canvas: &mut Canvas, art: &mut Art, model: &Model) {
     if let Some((message, left)) = &model.toast {
         let width = canvas.measure(Face::Body, message) + 90.0;
         // Above the download under way on Get Games.
-        let rect = Rect::centered(WIDTH / 2.0, if in_store { 566.0 } else { 610.0 }, width, 48.0);
+        // Lower still over a menu, whose lines would be under it.
+        let in_menu = matches!(model.overlays.last(), Some(Overlay::Menu { .. }));
+        let y = if in_menu { 693.0 } else if in_store { 566.0 } else { 610.0 };
+        let rect = Rect::centered(WIDTH / 2.0, y, width, 48.0);
         canvas.opacity = (left * 3.0).min(1.0);
         canvas.shadow(rect.offset(0.0, 6.0), 24.0, 18.0, 0.45);
         canvas.round_rect(rect, 24.0, Color::rgb(0x262b31).alpha(0.96));

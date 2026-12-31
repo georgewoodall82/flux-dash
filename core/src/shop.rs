@@ -248,6 +248,15 @@ pub(crate) fn key(name: &str) -> String {
     name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
+/// An add-on's name without the game's at its front, where the game is named
+/// above already. "The Elder Scrolls V - Skyrim" goes before "Elder Scrolls V,
+/// The - Skyrim - Dawnguard".
+pub(crate) fn without_game<'a>(addon: &'a str, game: &str) -> &'a str {
+    let bare = |name: &str| key(&name.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.eq_ignore_ascii_case("the")).collect::<Vec<_>>().join(" "));
+    let game = bare(game);
+    addon.match_indices(" - ").find(|&(at, _)| bare(&addon[..at]) == game).map_or(addon, |(at, dash)| &addon[at + dash.len()..])
+}
+
 /// A file's name without its ending and what its brackets say.
 fn plain(file: &str) -> &str {
     let mut base = file.strip_suffix(".zip").unwrap_or(file).trim();
@@ -735,6 +744,17 @@ impl Shop {
 mod tests {
     use super::*;
     use crate::{archive, discsets};
+
+    #[test]
+    fn an_add_on_drops_the_name_over_it() {
+        let skyrim = "The Elder Scrolls V - Skyrim";
+        assert_eq!(without_game("Elder Scrolls V, The - Skyrim - Dawnguard", skyrim), "Dawnguard");
+        assert_eq!(without_game("Halo Reach - Noble Map Pack", "Halo - Reach"), "Noble Map Pack");
+        assert_eq!(without_game("Halo - Reach - Bonus Content", "Halo - Reach"), "Bonus Content");
+        // Nothing is left of it, or it is some other game's.
+        assert_eq!(without_game("Skyrim", skyrim), "Skyrim");
+        assert_eq!(without_game("Halo 3 - Heroic Map Pack", "Halo - Reach"), "Halo 3 - Heroic Map Pack");
+    }
 
     fn shop() -> (Vec<Title>, Shop) {
         let titles = archive::catalogue();

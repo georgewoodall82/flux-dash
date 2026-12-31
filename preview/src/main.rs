@@ -255,6 +255,85 @@ fn main() {
             shown.tasks = [Kind::Dashboard, Kind::Partition, Kind::Emulator, Kind::Indie].into_iter().zip(states).map(|(kind, state)| Task { kind, state }).collect();
             preview.shot(name);
         }
+        let shown = preview.app.model.setup.as_mut().expect("setup is up");
+        shown.since = 0.0;
+        shown.tasks[2].state = State::Failed("Could not reach ConsoleMods".into());
+        preview.shot("setup-failed");
+        return;
+    }
+
+    // `FLUX_PREVIEW_ONLY=script` does what `FLUX_PREVIEW_KEYS` says, in turn:
+    // buttons, `shot=name`, `wait` for what is being fetched, and `do=` a few things.
+    if std::env::var("FLUX_PREVIEW_ONLY").is_ok_and(|only| only == "script") {
+        use flux_core::app::Action;
+        use flux_core::store::{Listing, Page};
+        let wait = |preview: &mut Preview| {
+            for _ in 0..200 {
+                preview.app.draw(&mut preview.list, frame_size().0, frame_size().1);
+                preview.frame(0);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let started = std::time::Instant::now();
+            while started.elapsed().as_secs() < 90 && (preview.app.model.store.listing == Listing::Loading || preview.app.model.downloading.is_some() || preview.app.model.scanning.is_some()) {
+                preview.app.draw(&mut preview.list, frame_size().0, frame_size().1);
+                preview.frame(0);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            preview.settle();
+        };
+        wait(&mut preview);
+        for token in std::env::var("FLUX_PREVIEW_KEYS").unwrap_or_default().split(',') {
+            let button = match token {
+                "up" => pad::UP,
+                "down" => pad::DOWN,
+                "left" => pad::LEFT,
+                "right" => pad::RIGHT,
+                "a" => pad::A,
+                "b" => pad::B,
+                "x" => pad::X,
+                "y" => pad::Y,
+                "start" => pad::START,
+                "lb" => pad::LB,
+                "rb" => pad::RB,
+                "" => continue,
+                "wait" => {
+                    wait(&mut preview);
+                    continue;
+                }
+                "do=system" => {
+                    preview.app.perform(Action::SystemInfo);
+                    continue;
+                }
+                "do=layout" => {
+                    preview.app.perform(Action::StepGameList(1));
+                    continue;
+                }
+                "do=close" => {
+                    preview.app.model.overlays.clear();
+                    continue;
+                }
+                page if page.starts_with("page=") => {
+                    let page = match &page[5..] {
+                        "home" => Page::Home,
+                        "homebrew" => Page::Homebrew,
+                        "trainers" => Page::Trainers,
+                        other => panic!("no page {other}"),
+                    };
+                    preview.app.model.store.turn_to(page);
+                    continue;
+                }
+                find if find.starts_with("search=") => {
+                    preview.app.model.store.search(&find[7..]);
+                    continue;
+                }
+                shot if shot.starts_with("shot=") => {
+                    preview.shot(&shot[5..]);
+                    continue;
+                }
+                other => panic!("no step {other}"),
+            };
+            preview.press(&[button]);
+        }
         return;
     }
 

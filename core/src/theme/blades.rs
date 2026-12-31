@@ -11,7 +11,7 @@ use crate::config::GameList;
 use crate::input::Button;
 use crate::library::Category;
 use crate::store::Page;
-use crate::theme::{self, coverflow, listing, nxe, shelf, store};
+use crate::theme::{self, Key, coverflow, listing, nxe, shelf, store};
 
 /// The blades from left to right.
 const NAMES: [&str; 6] = ["marketplace", "home", "games", "apps", "files", "system"];
@@ -147,7 +147,7 @@ fn entries(model: &Model, vane: usize) -> Vec<Entry> {
             library(model, Icon::Classic, category(Category::Originals), "Games from the first Xbox."),
         ],
         3 => vec![
-            library(model, Icon::Homebrew, category(Category::Homebrew), "Programs made by people, for fun."),
+            library(model, Icon::Homebrew, category(Category::Homebrew), "Apps made by people, for fun."),
             library(model, Icon::Emulator, category(Category::Emulators), "Other machines, on this one."),
         ],
         4 => {
@@ -784,7 +784,7 @@ fn content(canvas: &mut Canvas, art: &mut Art, model: &Model, vane: usize, at: f
         let heading = canvas.fit(Face::Heading, &item.label, width / 1.12);
         canvas.sized(1.12, |canvas| { canvas.text(side, 270.0, Face::Heading, ink, &heading); });
         let mut y = 306.0;
-        for line in theme::wrap(canvas, Face::Body, item.about, width, 4) {
+        for line in theme::wrap(canvas, Face::Body, item.about, width / 1.1, 4) {
             canvas.sized(1.1, |canvas| { canvas.text(side, y, Face::Body, ink, &line); });
             y += 33.0;
         }
@@ -811,7 +811,14 @@ fn showcase(canvas: &mut Canvas, art: &mut Art, model: &Model, filter: Filter, g
     let name = canvas.fit(Face::Title, &model.games[games[cursor]].name, 1100.0);
     canvas.text_center(WIDTH / 2.0, 578.0, Face::Title, Color::WHITE, &name);
     let game = &model.games[games[cursor]];
-    if let Some(coming) = game.coming.as_ref().filter(|coming| game.is_awaited() || coming.moving()) {
+    let awaited = game.is_awaited();
+    let play = if awaited { "Details" } else { "Play" };
+    let mut keys = vec![(Key::A, play), (Key::B, "Back"), (Key::X, "Favourite")];
+    if !awaited {
+        keys.insert(2, (Key::Y, "Details"));
+    }
+    theme::legend(canvas, 90.0, 690.0, Color::WHITE.alpha(0.66), &keys);
+    if let Some(coming) = game.coming.as_ref().filter(|coming| awaited || coming.moving()) {
         theme::progress::caption(canvas, coming, WIDTH / 2.0 - 230.0, 640.0, 460.0, true, Color::WHITE.alpha(0.66));
         return;
     }

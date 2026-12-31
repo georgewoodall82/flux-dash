@@ -529,8 +529,10 @@ fn words(canvas: &mut Canvas, art: &mut Art, model: &Model, index: usize, x: f32
     } else {
         info.about.clone()
     };
-    // The name, as large as it goes on two lines.
-    let lines = theme::wrap(canvas, Face::Hero, &game.name, width, 2);
+    // The name large where it goes on one line, and smaller where it does not,
+    // on two if it must.
+    let (face, step) = if canvas.measure(Face::Hero, &game.name) <= width { (Face::Hero, 70.0) } else { (Face::Title, 52.0) };
+    let lines = theme::wrap(canvas, face, &game.name, width, 2);
     // How far it has got takes the place of some of what it is about.
     let coming = game.coming.as_ref().filter(|coming| game.is_awaited() || coming.moving());
     let room = if coming.is_none() { 3 } else if lines.len() > 1 { 1 } else { 2 };
@@ -568,9 +570,9 @@ fn words(canvas: &mut Canvas, art: &mut Art, model: &Model, index: usize, x: f32
         across += chip(canvas, across, y, &tag, star) + 8.0;
     }
 
-    y -= 12.0 + 70.0 * lines.len() as f32;
+    y -= 12.0 + step * lines.len() as f32;
     for (n, line) in lines.iter().enumerate() {
-        canvas.text_shadowed(x - 3.0, y + 70.0 * n as f32 - 6.0, Face::Hero, Color::WHITE, line);
+        canvas.text_shadowed(x - if step > 60.0 { 3.0 } else { 1.0 }, y + step * n as f32 - 6.0, face, Color::WHITE, line);
     }
     let maker = if info.developer.is_empty() { game.category.name() } else { &info.developer };
     let maker = canvas.fit(Face::Label, &maker.to_uppercase(), width - 20.0);

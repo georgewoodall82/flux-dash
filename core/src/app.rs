@@ -230,6 +230,8 @@ pub struct MenuItem {
     pub action: Action,
     /// How far along what the line stands for is, from 0 to 1.
     pub progress: Option<f32>,
+    /// Something to read, not to choose: it is drawn as text and passed over.
+    pub note: bool,
 }
 
 /// Where the updates on the console start in their list: under the drive and
@@ -246,7 +248,12 @@ fn offered_name(offer: &Offer, fits: bool) -> String {
 }
 
 fn item(icon: Icon, label: &str, value: impl Into<String>, action: Action) -> MenuItem {
-    MenuItem { label: label.into(), value: value.into(), icon, action, progress: None }
+    MenuItem { label: label.into(), value: value.into(), icon, action, progress: None, note: false }
+}
+
+/// A line of a menu that only says something.
+fn note(text: &str) -> MenuItem {
+    MenuItem { note: true, ..item(Icon::Dot, text, "", Action::Nothing) }
 }
 
 pub enum Overlay {
@@ -620,11 +627,11 @@ impl Model {
         let zip = format!("They are in flux-v{}.zip, at", crate::upgrade::VERSION);
         let from = format!("github.com/{}/releases", crate::upgrade::REPOSITORY);
         vec![
-            item(Icon::Folder, copy, "", Action::Nothing),
-            item(Icon::Info, &zip, "", Action::Nothing),
-            item(Icon::Network, &from, "", Action::Nothing),
+            note(copy),
+            note(&zip),
+            note(&from),
             item(Icon::Play, "OK", "", Action::Back),
-            item(Icon::Dot, "Don't warn me again", "", Action::HideMissing),
+            item(Icon::Ring, "Don't warn me again", "", Action::HideMissing),
         ]
     }
 
@@ -2837,8 +2844,15 @@ impl<P: Platform> App<P> {
                 let count = items.len().max(1);
                 let mut action = None;
                 match button {
-                    Button::Up => at = (at + count - 1) % count,
-                    Button::Down => at = (at + 1) % count,
+                    Button::Up | Button::Down => {
+                        let step = if button == Button::Up { count - 1 } else { 1 };
+                        for _ in 0..count {
+                            at = (at + step) % count;
+                            if !items.get(at).is_some_and(|item| item.note) {
+                                break;
+                            }
+                        }
+                    }
                     Button::A => action = items.get(at).map(|i| i.action.clone()),
                     // Values are also changed with left and right.
                     // Among a trainer's lines, only the cheats are.
