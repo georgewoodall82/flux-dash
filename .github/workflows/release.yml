@@ -72,7 +72,7 @@ jobs:
           cp -r sounds icons pack/Flux/
           (cd pack && zip -qr "../dist/flux-v$VERSION.zip" Flux)
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: flux-v${{ env.VERSION }}
           path: dist/
